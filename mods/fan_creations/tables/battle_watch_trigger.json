@@ -1,0 +1,15 @@
+[
+ {"id": 7100001, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0,1,2", "hurt_judge": "1"},
+ {"id": 7100002, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0,1,2", "hurt_judge": "1"},
+ {"id": 7100003, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0,1,2", "hurt_judge": "1"},
+ {"id": 7100004, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 105204},
+ {"id": 7100005, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 119101},
+ {"id": 7100006, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0,1,2", "hurt_judge": "0"},
+ {"id": 7100007, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 102603},
+ {"id": 7100008, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 900880},
+ {"id": 7100009, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 300104},
+ {"id": 7100010, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 900883},
+ {"id": 7100011, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 119601},
+ {"id": 7100012, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 119701},
+ {"id": 7100013, "buff_judge": "0", "hurt_from": "0", "available_gun_type": "0", "hurt_type": "0", "hurt_judge": "0", "watched_skill_group_id": 902138}
+]

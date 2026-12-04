@@ -21,7 +21,10 @@ class PlayerFileError(Exception):
     pass
 
 
-def find_file():
+def find_file(name=""):
+    """The player file chosen in the launcher (`name` in player/), else the newest one there."""
+    if name and (config.PLAYER_DIR / name).is_file():
+        return config.PLAYER_DIR / name
     files = sorted(config.PLAYER_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True) \
         if config.PLAYER_DIR.exists() else []
     if len(files) > 1:

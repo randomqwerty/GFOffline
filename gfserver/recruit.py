@@ -32,6 +32,11 @@ prize_info (a recorded 2-star miss paid prize 4153, item 515 x100).
 Impulses come back one per establish 901's parameter_1 seconds ("seconds:1"), up to its parameter_2.
 APPROXIMATION: the chances, sizes and the miss prize's kind (FAIL_PRIZES, the amount by the target's stars) come
 from player reports and one recorded miss.
+Anniversary areas (a ringleader reward of reward_type 2) show several ringleaders, all equally likely, but only one of
+them is in the player's pool: it is picked when the pool is filled (_leader). These areas also gave EVENT_AIDS Aid
+Commissions a day for EVENT_DAYS days, usable only there: the reply's author_free, parsed by RequestSangvisGasha into
+SanvisCaptureDynamicEventInfo as "<start>,<end>-<count>,<max count>-<gasha id>,...", entries joined by ";". A draw
+with if_event spends those first.
 """
 import datetime
 import random
@@ -58,6 +63,7 @@ SIZE_WEIGHTS = {1: 2, 2: 17, 3: 60, 4: 16, 5: 5}  # XS, S, M, L, XL
 # a miss pays one kind (combat reports, 514, 516, 515), the amount by the target's stars (80 / 100 / 120)
 FAIL_PRIZES = ((4143, 4144, 4145), (4146, 4147, 4148), (4149, 4150, 4151), (4152, 4153, 4154))
 IMPULSE, AID = "604", "605"
+EVENT_AIDS, EVENT_DAYS = 10, 7
 IMPULSE_ROOM = "901"
 LIVE_UNIT = {"sangvis_resolution": "0", "sangvis_resolution_level": "0", "skill1": "0", "skill2": "0",
              "skill_advance": "0", "favor": "500000", "max_favor": "500000"}
@@ -157,9 +163,35 @@ def _spend(state, item_id, n, now):
     return True
 
 
-def _unit_id(reward, rng):
-    """The unit a reward gives: its sangvis_id, or one of them by single_num_weight."""
-    ids = [int(x) for x in str(reward.get("sangvis_id") or "").split(",") if x.strip().isdigit()]
+def _leaders(reward):
+    return [int(x) for x in str(reward.get("sangvis_id") or "").split(",") if x.strip().isdigit()]
+
+
+def _anniversary(gid):
+    """The random-ringleader reward of an anniversary area, else None."""
+    for k in _pool(gashas()[gid]["gasha_reward_ids"]):
+        r = rewards().get(k) or {}
+        if int(r.get("reward_type") or 0) == 2 and len(_leaders(r)) > 1:
+            return k
+    return None
+
+
+def _leader(state, gid, rng=random, again=False):
+    """{reward id: unit}: the one ringleader in this player's pool of an anniversary area, picked evenly."""
+    k = _anniversary(gid)
+    if k is None:
+        return {}
+    picked = state.setdefault("_sangvis_leader", {})
+    if again or str(gid) not in picked:
+        picked[str(gid)] = rng.choice(_leaders(rewards()[k]))
+    return {k: int(picked[str(gid)])}
+
+
+def _unit_id(reward, rng, leader=None):
+    """The unit a reward gives: the pool's own ringleader, its sangvis_id, or one of them by single_num_weight."""
+    if leader and int(reward.get("id") or 0) in leader:
+        return leader[int(reward["id"])]
+    ids = _leaders(reward)
     weights = {}
     for part in str(reward.get("single_num_weight") or "").split(","):
         k, _, v = part.partition(":")
@@ -182,8 +214,8 @@ def _stars(reward):
     return STARS.get(int(reward.get("reward_type") or 5), 1)
 
 
-def _unit(state, reward, rng):
-    sid = _unit_id(reward, rng)
+def _unit(state, reward, rng, leader=None):
+    sid = _unit_id(reward, rng, leader)
     if sid not in mods._sangvis():
         return None
     stars = _stars(reward)
@@ -195,7 +227,29 @@ def _unit(state, reward, rng):
 
 
 def _active(now):
+    chosen = _chosen(now)
+    if chosen is not None:
+        return sorted(chosen)
     return [gid for gid, g in sorted(gashas().items()) if _ts(g["start_time"]) <= now <= _ts(g["end_time"])]
+
+
+def _chosen(now):
+    """{gasha id: (start, end)} picked in the launcher's Events tab (client_settings coalition_gachas): the always-open
+    ones and the picked ones, for RERUN_DAYS from when they were picked; None when none are picked."""
+    from . import client_settings
+    try:
+        s = client_settings.load()
+    except client_settings.SettingsError:
+        return None
+    if not s["coalition_gachas"]:
+        return None
+    start = int(s.get("coalition_gachas_start") or 0) or now
+    end = start + client_settings.RERUN_DAYS * 86400 - 1
+    out = {gid: (_ts(g["start_time"]), _ts(g["end_time"])) for gid, g in gashas().items()
+           if _ts(g["start_time"]) <= now <= _ts(g["end_time"])}
+    if start <= now <= end:
+        out.update({gid: (start, end) for gid in s["coalition_gachas"] if gid in gashas()})
+    return out
 
 
 def _tickets(state):
@@ -203,11 +257,56 @@ def _tickets(state):
             for i in state.get("item_with_user_info", []) if str(i["item_id"]) in ("604", "605")]
 
 
+def _day(now):
+    return int(time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1)))
+
+
+def _event_left(state, gid, now):
+    """Event Aid Commissions left today in an anniversary area, else None (not one, or past its EVENT_DAYS)."""
+    if _anniversary(gid) is None:
+        return None
+    start = (_chosen(now) or {}).get(gid, (_ts(gashas()[gid]["start_time"]), 0))[0]
+    if not start <= now < start + EVENT_DAYS * 86400:
+        return None
+    used = state.setdefault("_sangvis_event", {}).get(str(gid)) or {}
+    return EVENT_AIDS - (int(used.get("used") or 0) if int(used.get("day") or 0) == _day(now) else 0)
+
+
+def _use_event(state, gid, now):
+    left = _event_left(state, gid, now)
+    if not left or left <= 0:
+        return False
+    used = state.setdefault("_sangvis_event", {})
+    today = used.get(str(gid)) or {}
+    n = int(today.get("used") or 0) if int(today.get("day") or 0) == _day(now) else 0
+    used[str(gid)] = {"day": _day(now), "used": n + 1}
+    return True
+
+
+def _event_fields(state, now):
+    """author_free for the open anniversary areas (SanvisCaptureDynamicEventInfo)."""
+    out = []
+    for gid in _active(now):
+        left = _event_left(state, gid, now)
+        if left is not None:
+            start = (_chosen(now) or {}).get(gid, (_ts(gashas()[gid]["start_time"]), 0))[0]
+            out.append(f"{start},{start + EVENT_DAYS * 86400 - 1}-{max(0, left)},{EVENT_AIDS}-{gid}")
+    return {"author_free": ";".join(out)} if out else {}
+
+
 def gasha_index(state, body):
     now = int(time.time())
     recover_impulses(state, now)
     return {"event_info": [], "item_info": _tickets(state),
-            "sangvis_gasha_list": [_row(state, gid, now) for gid in _active(now)]}
+            "sangvis_gasha_list": [_timed(_row(state, gid, now), now) for gid in _active(now)], **_event_fields(state, now)}
+
+
+def _timed(row, now):
+    """A picked area's row runs on its rerun dates."""
+    chosen = _chosen(now) or {}
+    if int(row["gasha_id"]) in chosen:
+        row["start_time"], row["end_time"] = chosen[int(row["gasha_id"])]
+    return row
 
 
 def draw(state, body, rng=random, now=None):
@@ -218,13 +317,15 @@ def draw(state, body, rng=random, now=None):
     recover_impulses(state, now)
     row = _row(state, gid, now, rng=rng)
     aid = int(body.get("draw_type") or 1) == 2
+    event = aid and str(body.get("if_event") or "0") not in ("0", "", "False", "false")
+    leader = _leader(state, gid, rng)
     param = int(body.get("draw_param") or 0)
     tries = [None] * max(1, min(10, param)) if aid else [max(0, min(2, param))]
     pool = _pool(row["gasha_content"])
     units, prizes = [], []
     for slot in tries:
         area = _area(row)
-        if len(area) < 3 or not _spend(state, AID if aid else IMPULSE, 1, now):
+        if len(area) < 3 or not ((event and _use_event(state, gid, now)) or _spend(state, AID if aid else IMPULSE, 1, now)):
             break
         if slot is None:
             slot = rng.randrange(3)
@@ -235,7 +336,7 @@ def draw(state, body, rng=random, now=None):
             prizes.append(prize)
         else:
             pool[area[slot]] = max(0, pool.get(area[slot], 0) - 1)
-            rec = _unit(state, reward, rng)
+            rec = _unit(state, reward, rng, leader)
             if rec is not None:
                 units.append(rec)
         row["gasha_content"] = _fmt(pool)
@@ -243,12 +344,13 @@ def draw(state, body, rng=random, now=None):
     counts = [int(x) for x in str(row["draw_type_count"] or "0,0").split(",")] + [0, 0]
     counts[1 if aid else 0] += len(tries)
     row["draw_type_count"] = f"{counts[0]},{counts[1]}"
-    return {"gasha_id": gid, "sangvis_gasha_info": row, "sangvis_info": units, "prize_info": prizes}
+    return {"gasha_id": gid, "sangvis_gasha_info": row, "sangvis_info": units, "prize_info": prizes, **_event_fields(state, now)}
 
 
 def recover(state, body):
-    recover_impulses(state)
-    return {"event_info": [], "item_info": _tickets(state), "daily_free": 0, "author_free": 0}
+    now = int(time.time())
+    recover_impulses(state, now)
+    return {"event_info": [], "item_info": _tickets(state), "daily_free": 0, "author_free": 0, **_event_fields(state, now)}
 
 
 def refresh(state, body, rng=random, now=None):
@@ -271,5 +373,6 @@ def refill(state, body):
     row = _row(state, gid)
     row.update({"gasha_content": gashas()[gid]["gasha_reward_ids"], "gasha_reward": "",
                 "draw_type_count": "0,0", "last_refresh_time": str(int(time.time()))})
+    _leader(state, gid, again=True)
     _show(row)
     return {"gasha_id": gid}

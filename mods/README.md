@@ -25,9 +25,12 @@ editor can be mixed. Everything can start from scratch or as a copy of anything 
 
 | Entry | What you set | Assumed / automatic |
 |---|---|---|
-| **T-Doll** | name, weapon class, rarity, model, final stats, tiles (5×5 grid), equipment slots, skills | level 100, skill level 10, no Neural Upgrade, fully enhanced; stats are solved back to the table's ratios with the game's formula (HP lands within one rounding step) |
+| **T-Doll** | name, weapon class, rarity, model, final stats, tiles (5×5 grid), equipment slots, skills; optionally a Neural Upgrade with its own rarity, stats, tiles and skills | level 100, skill level 10, fully enhanced; stats are solved back to the table's ratios with the game's formula (HP lands within one rounding step). The upgrade is the doll's row id + 20000 at level 120, with the game's usual upgrade costs and the doll's own art; a doll that has one is given fully upgraded |
+| **Exclusive equipment** | name, rarity, slot type, icon (from an existing item), stats at +10, which dolls it is for, skills it gives, how many to give | stats grow with enhancement (about half at +0, 80% of the base the lowest calibration roll); penalties stay fixed; the description text is written from the stats |
+| **Fairy** | name, model, type, line when obtained, description, stats at level 100 and 5 stars, the skill: a battle skill, a game fairy's map skill, or its own map skill (name, text, cooldown, Fairy Command cost, turns, free moves, a battle skill for the echelon's fights, extra night vision) | stats are solved back to the row's base values; an own map skill is ten `mission_skill_config` rows (group 70001+, built on the Combo Fairy's) and a `mission_buff_config` row (7000001+), the same at every skill level; given at level 100, 5 stars, skill 10 |
+| **HOC** | name, model, type, description, stats at level 100 before chips and research, skills 1–3 and passives | stats are solved back to the row's attributes; a new HOC gets copies of its template's chips (`squad_chip` id = HOC id × 1000 + n) and its chip board; given at level 100, 5 stars, research, skills and chips maxed |
 | **Coalition unit** | name, model, faction, class, rarity, single or linkable, final stats, skills | level 100, 5 stars, largest size, max resolution, skills maxed; only bosses get chip slots; stats are exact |
-| **Enemy** | name, model, type, stats at level 100, skills | other levels scale like the game's enemies |
+| **Enemy** | name, model, type, stats at level 100, skills, its Enemy Index entry (description, how to fight it, skills with name and text) | other levels scale like the game's enemies; a changed Enemy Index entry is the enemy's own `enemy_illustration` row (copied from the one it showed) with `enemy_illustration_skill` rows |
 | **Enemy team** | members on a battlefield grid (duplicate a row to copy an enemy), leader, movement AI in words, warning tags, fixed combat effectiveness, level corrections | |
 | **Map** | name, stage number, day or night, difficulty, recommended level, default enemy AI, victory goals, turn limit, deployment limits, ranking targets, endless mode, restarts; layout with zoom; enemy spawns; enemy move order | the map is listed in the mod's Campaign tab entry |
 | **Skill** | a visual editor: basics, when it activates, targets, effects on targets / user, animation objects with their hits, area effects and follow-ups, formulas | level 10 only: all ten levels get the level-10 numbers |
@@ -98,13 +101,18 @@ Mod Studio's **Export to share** saves the mod as one `.zip` (`<name>-v<version>
 launcher's **Add a mod** (Tools tab, or `tools/add_mod.py <zip>`) checks a zip before writing anything: one `mod.json`,
 nothing that would land outside the folder, only `.json`, `.txt` and `.md` files and the mod's own `.png` pictures under `art/`, at most 50 MB.
 A mod with the same folder name is replaced, and the old one kept in `mods/_replaced/`. If the new mod can't be on with
-the mods you have on (most often both add something with the same id), it is added turned off, and the note names
-the other mod.
+the mods you have on, it is added turned off, and the note names the other mod.
 
-Ids: the build stops when two mods both add a row with the same id (a `_copy` row, or one that sets most of the
-fields), naming both mods. Mods made apart often pick the same first free id, so a mod meant for sharing is safer with
-ids away from the start of each free range. When two mods change the same field of one of the game's rows, the later
-mod's value is used and the build warns.
+Ids: mods made apart often pick the same free id. When two mods both add a row with the same id (a `_copy` row, or one
+that sets most of the fields), the build gives one of them free ids (`gfserver/id_clash.py`): a mod that didn't come
+with the release, the later one if neither did. A row of that mod both mods have moves too when one of its moved rows
+names it (a Mod Studio enemy team, whose row sets few fields, moves with its members). What in that mod names the
+moved rows follows: other rows, text keys, formulas, grants, campaign, map rules, map skill rules, banners, custom art
+codes and game assets. A doll's Neural Upgrade row moves with it, a skill with its whole group. The mod is written
+back to its folder with a `renumber` entry, so saves move their dolls, equipment, items, fairies, HOCs, Coalition
+units, map progress and Target Practice teams to the new ids once; the launcher's Target Practice list follows too.
+Two mods that came with the release using the same id still stop the build, naming both. When two mods change the same
+field of one of the game's rows, the later mod's value is used and the build warns.
 
 ## Layout
 
@@ -166,11 +174,18 @@ Ids that the unmodded data doesn't use. Keep to these to avoid overwriting real 
 | `sangvis_resolution` | groups 8001+ (ids 800100+) | group 801 is used |
 | `battle_skill_config` | skill groups 9000001+ (row ids 900000101+) | row id = group × 100 + level |
 | `battle_buff` | 7000001+ | |
+| `equip` | 8001+ | |
+| `fairy` | 8001+ | |
+| `squad` | 8001+ | its chips: `squad_chip` id × 1000 + n |
+| `mission_skill_config` | skill groups 70001+ (row ids group × 100 + level) | 70001 is used |
+| `mission_buff_config` | 7000002+ | 7000001 is used |
 | `mission_win_type_config` | 80000001+ | |
 | `building` | 95000001+ | |
 | `enemy_character_type` | 7000001+ | 800001–993701 is partly used |
 | `enemy_team` | 80000001+ | |
 | `enemy_in_team` | 80000001+ | 70000001 is used |
+| `enemy_illustration` | sub_id 7001001+ (id 7001+) | sub_id = id × 1000 + 1; fan_creations uses 7901+ |
+| `enemy_illustration_skill` | 11001+ | fan_creations uses 19001+ |
 | `mission` | 800001+ | |
 | `spot` | 8000001+ | |
 
@@ -188,8 +203,8 @@ rename a doll.
 remembers what was granted in `_mod_grants`.
 
 - `guns`: a T-Doll, level 1 by default. An entry can also be an object with options:
-  `{"id": 8001, "level": 100, "number": 5, "skill1": 10, "skill2": 10, "enhance": 1}`. Here `level`
-  is 1–100, `number` is the dummy links (1–5), `skill1`/`skill2` are skill levels (1–10), and
+  `{"id": 8001, "level": 100, "number": 5, "skill1": 10, "skill2": 10, "enhance": 1, "mod": 3}`. Here `level`
+  is 1–100 (120 with `mod`, the Neural Upgrade steps 0–3, which needs the doll's id + 20000 row), `number` is the dummy links (1–5), `skill1`/`skill2` are skill levels (1–10), and
   `enhance` fills the maximum enhancement. HP is set to full by the verified formula. If the
   options change in a later build, the doll already granted is updated to match on the next login.
 - `sangvis`: a level-1 Coalition unit, or with `{"id": 8001, "max": 1}` level 100, 5 stars, max
@@ -198,6 +213,11 @@ remembers what was granted in `_mod_grants`.
   and skill 10
 - `missions`: opens the map in `mission_with_user_info`
 - `items`: one of each item (`item_with_user_info`), e.g. a mod's own profile picture or home background
+- `equips`: `{"id": 8001, "count": 2}` adds that many copies of an equipment item (random calibration);
+  a higher count in a later build adds the extra copies
+- `squads`: a HOC at level 1, or with `{"id": 8001, "max": 1}` level 100, 5 stars, research and skills at
+  their highest, full HP, and its chips (`squad_chip` rows with its id) at their top level. A HOC the save
+  already has is left alone.
 
 Fields starting with `_` (such as `"_comment"`) are ignored, so rows can carry notes.
 
@@ -247,6 +267,30 @@ order** tab):
 |---|---|
 | `first` | moves before everyone else, top entry first: an enemy team, every enemy with an AI (`patrol`, `alert`, `expand`, `attack`, `random`, `lock_on`, `standby`), or the enemy standing on a node |
 | `then` | order within each entry and for the rest: `oldest` (first to appear, the default), `newest`, `nearest` / `farthest` (from your units and Command Posts) |
+
+## Map skill rules (fairy buffs)
+
+`"map_skill_rules"` gives a mod's map skills effects their rows can't express. The server applies them
+for our doll echelons:
+
+```json
+"map_skill_rules": {
+ "buffs": {"7000001": {"after_move": 7000002, "after_battle": 7000002},
+           "7000010": {"free_move": "engaging", "plain_move": 0, "engaged_gives": [7000011, 7000012]}},
+ "spots": {"7000001": {"aura": {"range": 4, "buff": 7000020}}}
+}
+```
+
+| Key (`buffs`, by mission_buff_config id) | Meaning |
+|---|---|
+| `after_move` | after each move (not a swap), the unit's copy becomes this buff; 0 removes it. A chain of these counts stacks down |
+| `after_battle` | the same after each battle |
+| `plain_move` | the same after a move onto a node with no enemy |
+| `free_move` | `"engaging"`: moves onto an enemy cost no AP |
+| `engaged_gives` | at the next turn start the unit gets the n-th buff for n moves onto enemies made while it had this one (the last one past the end) |
+
+`spots` (by special_spot_config id): `aura` keeps `buff` on our doll echelons within `range` nodes of
+the special spot while it is out. They lose it once they are out of range.
 
 ## Win, defeat and rank on the offline server
 

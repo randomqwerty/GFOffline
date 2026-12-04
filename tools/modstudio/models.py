@@ -2,7 +2,7 @@
 
 A design holds only what a modder decides (name, class, final stats, skills, ...); everything
 else comes from class defaults. Stats are entered as final values and solved back to the
-tables' ratio fields with the client's own formulas (doc/stc-guide/01 and 10):
+tables' ratio fields with the client's own formulas:
 
   T-Doll, level 100, max enhancement:  base = ceil(B x T x r/100) + ceil(99 x g x T x r x eat/10000)
   Coalition, level 100, 5 stars, max size and resolution:
@@ -108,10 +108,10 @@ def _best_ratio(fn, target, lo=1, hi=3000):
     return best[1], best[0]
 
 
-def solve_doll(w, gun_type, stats, eat_hint=110):
-    """Ratios (and eat_ratio) that reproduce the requested final stats as closely as possible."""
+def solve_doll(w, gun_type, stats, eat_hint=110, level=100):
+    """Ratios (and eat_ratio) that reproduce the requested final stats at this level as closely as possible."""
     T = gun_type_info(w)[int(gun_type)]
-    lv = 99
+    lv = level - 1
     out = {}
     hp_link = max(1, int(stats.get("hp") or 0)) / 5
     out["ratio_life"], _ = _best_ratio(lambda r: _ceil((55 + lv * 0.555) * T["basic_attribute_life"] * r / 100), hp_link)
@@ -173,6 +173,21 @@ def _tile_of(row):
             "targets": [t for t in _ints(row.get("effect_guntype")) if t], "buffs": buffs}
 
 
+# Class mechanics: the ammunition passives of MGs and SGs (battle skill type 301; the usual ones are machine gun
+# 300202 loading the belt at the start of battle and 300201 reloading it, shotgun 300202 and 300203; some dolls have
+# their own). A doll without them starts with no ammunition and never fires. The designer doesn't see them:
+# doll_row keeps the copied doll's, or gives the class's usual ones.
+CLASS_PASSIVES = {5: (300201, 300202), 6: (300202, 300203)}
+MECHANICS = {x for v in CLASS_PASSIVES.values() for x in v}
+MECHANIC_TYPE = 301
+
+
+def mechanics(w):
+    """Skill groups that are class mechanics."""
+    return w.cached(("mechanics",), lambda: MECHANICS | {r["skill_group_id"] for r in w.world_table("battle_skill_config")
+                                                         if r.get("type") == MECHANIC_TYPE})
+
+
 def doll_design(w, row, text, grant=None):
     """Design view of a gun row."""
     return {
@@ -183,7 +198,8 @@ def doll_design(w, row, text, grant=None):
         "tile": _tile_of(row),
         "equipment": [parse_equip(row.get(f"type_equip{i}")) for i in (1, 2, 3)],
         "skills": {"normal_attack": row.get("normal_attack") or 0, "skill1": row.get("skill1") or 0,
-                   "skill2": row.get("skill2") or 0, "passive": _ints(row.get("passive_skill")),
+                   "skill2": row.get("skill2") or 0,
+                   "passive": [x for x in _ints(row.get("passive_skill")) if x not in mechanics(w)],
                    "dynamic": _ints(row.get("dynamic_passive_skill"))},
         "give": grant is not None,
     }
@@ -194,15 +210,17 @@ def doll_row(w, design, base_row):
     row = dict(base_row)
     t = int(design["type"])
     common, _ = class_defaults(w, t)
+    level = int(design.get("level") or 100)        # 120 for a Neural Upgrade row
     same = int(base_row.get("id") or 0) == int(design["id"])     # editing this doll itself (a game original or one of ours)
     if int(base_row.get("type") or 0) != t:
         # class changed: take the class's typical values for everything class-specific
         row.update(common)
-    if not (same and int(base_row.get("type") or 0) == t and _same_stats(design["stats"], doll_stats(w, base_row))):
-        row.update(solve_doll(w, t, design["stats"], int(row.get("eat_ratio") or common["eat_ratio"])))
+    if not (same and int(base_row.get("type") or 0) == t and _same_stats(design["stats"], doll_stats(w, base_row, level))):
+        row.update(solve_doll(w, t, design["stats"], int(row.get("eat_ratio") or common["eat_ratio"]), level))
     rarity = int(design["rarity"])
     if not (same and rarity == int(base_row.get("rank_display") or base_row.get("rank") or 0)):
-        row.update({"rank": min(rarity, 6), "rank_display": rarity})
+        # 7 = collab (the purple "Extra" frame): the game's collab dolls are rank 5 shown as 7
+        row.update({"rank": 5 if rarity == 7 else min(rarity, 6), "rank_display": rarity})
     row.update({"id": int(design["id"]), "type": t, "code": design.get("model") or row["code"]})
     if not same or not row.get("en_name"):
         row["en_name"] = design.get("name") or row.get("en_name", "")
@@ -227,12 +245,145 @@ def doll_row(w, design, base_row):
     row["normal_attack"] = int(sk.get("normal_attack") or common["normal_attack"])
     row["skill1"] = int(sk.get("skill1") or 0)
     row["skill2"] = int(sk.get("skill2") or 0)
+    base_passive, mech_ids = _ints(base_row.get("passive_skill")), mechanics(w)
+    mech = []
+    if int(base_row.get("type") or 0) == t:
+        mech = [x for x in base_passive if x in mech_ids]       # the doll's own, or the copied doll's
+    if not mech and not same:
+        mech = list(CLASS_PASSIVES.get(t, ()))
+    chosen = {"passive": mech + [int(x) for x in sk.get("passive") or [] if int(x) not in mech_ids],
+              "dynamic": [int(x) for x in sk.get("dynamic") or []]}
     for f, key in (("passive_skill", "passive"), ("dynamic_passive_skill", "dynamic")):
-        if [int(x) for x in sk.get(key) or []] != _ints(base_row.get(f)) or not same:
-            row[f] = ",".join(str(x) for x in sk.get(key) or [])
+        if chosen[key] != _ints(base_row.get(f)) or not same:
+            row[f] = ",".join(str(x) for x in chosen[key])
     if not same:
         row["mindupdate_consume"] = ""      # no Neural Upgrade
     return row
+
+
+MOD_OFFSET = 20000          # a doll's Neural Upgrade row is its id + 20000
+MOD_COST = "10:20,45:200;10:40,45:1000;10:60,45:2000"     # cores and Memory Fragments per step, as every game doll
+
+
+def upgraded_rarity(rarity):
+    """A Neural Upgrade's rarity, as the game's own: 2-3 stars become 4, 4 become 5, 5 become 6 (collab stays)."""
+    return 7 if int(rarity) == 7 else max(4, min(6, int(rarity) + 1))
+
+
+def upgrade_design(w, row, text):
+    """The Neural Upgrade part of a doll design, from its upgrade row (stats at level 120), or None."""
+    if row is None:
+        return None
+    d = doll_design(w, row, text)
+    return {"rarity": max(4, int(d["rarity"])), "stats": doll_stats(w, row, 120), "tile": d["tile"], "skills": d["skills"],
+            "intro": d["intro"]}
+
+
+def upgrade_row(w, doll, up, base_row):
+    """The upgrade row (id + 20000) for doll design `doll` with upgrade part `up`. base_row is the
+    current upgrade row, else the doll's own row. It keeps the doll's art (the client takes a code
+    with "Mod" in it as upgrade art, which a new doll does not have)."""
+    d = dict(doll, id=int(doll["id"]) + MOD_OFFSET, level=120, stats=up["stats"], tile=up.get("tile") or doll.get("tile"),
+             skills=up.get("skills") or doll.get("skills"), rarity=up.get("rarity") or upgraded_rarity(doll["rarity"]))
+    if int(base_row.get("id") or 0) == d["id"] and "Mod" in str(base_row.get("code") or ""):
+        d["model"] = base_row["code"]
+    row = doll_row(w, d, base_row)
+    row.update(mindupdate_consume="", prize_id=0, org_id=0)
+    return row
+
+
+EQUIP_STATS = {"pow": "Firepower", "hit": "Accuracy", "dodge": "Evasion", "rate": "Rate of fire",
+               "critical_percent": "Critical rate %", "critical_harm_rate": "Critical damage %",
+               "armor_piercing": "Armor penetration", "armor": "Armor", "speed": "Movement speed",
+               "night_view_percent": "Night vision %", "bullet_number_up": "Extra rounds per magazine"}
+EQUIP_WORDS = {"pow": "DMG", "hit": "ACC", "dodge": "EVA", "rate": "ROF", "critical_percent": "CRIT RATE",
+               "critical_harm_rate": "CRIT DMG", "armor_piercing": "AP", "armor": "ARMOR", "speed": "MOBILITY",
+               "night_view_percent": "NIGHT VISION", "bullet_number_up": "ROUNDS"}
+EQUIP_PCT = {"critical_percent", "critical_harm_rate", "night_view_percent"}
+EQUIP_GROWTH = 1000         # enhancement adds 10% of the base per level, so +10 doubles it
+
+
+def _bonus(row):
+    out = {}
+    for part in str(row.get("bonus_type") or "").split(","):
+        k, _, v = part.partition(":")
+        if k.strip() and v.strip().lstrip("-").isdigit():
+            out[k.strip()] = int(v)
+    return out
+
+
+def _range(v):
+    p = [int(float(x)) for x in str(v or "").split(",") if x.strip()]
+    return (p[0], p[-1]) if p else None
+
+
+def equip_stat_at_max(row, key):
+    """A stat fully calibrated at the highest enhancement level."""
+    r = _range(row.get(key))
+    if r is None:
+        return None
+    return r[1] * (10000 + _bonus(row).get(key, 0) * int(row.get("max_level") or 0)) // 10000
+
+
+def _equip_base(v):
+    """(base, growth rate) whose +10 value is exactly v, growing as close to EQUIP_GROWTH as possible."""
+    for rate in range(EQUIP_GROWTH, 0, -10):
+        b0 = round(v * 10000 / (10000 + rate * 10))
+        for b in (b0, b0 + 1, b0 - 1):
+            if b > 0 and b * (10000 + rate * 10) // 10000 == v:
+                return b, rate
+    return v, 0
+
+
+def equip_design(w, row, text, grant=None):
+    return {
+        "id": row["id"], "name": w.text_of(text, row.get("name")), "intro": w.text_of(text, row.get("equip_introduction")),
+        "rarity": int(row.get("rank") or 5), "slot": int(row.get("type") or 20), "icon": row.get("code") or "",
+        "stats": [{"stat": k, "value": equip_stat_at_max(row, k)} for k in EQUIP_STATS if _range(row.get(k)) is not None],
+        "dolls": list(dict.fromkeys(x for x in _ints(row.get("fit_guns")) if x < MOD_OFFSET)),
+        "effects": [x for x in _ints(row.get("passive_skill")) if x],
+        "give": int((grant or {}).get("count") or (1 if grant else 0)),
+        "set": str(row.get("group_id") or "0"),
+    }
+
+
+def equip_row(w, design, base_row, names=None):
+    """(equip row, description text) from a design. Stats are given at +10, fully calibrated;
+    positive ones grow with enhancement (about half at +0), with 80% of the base the lowest roll.
+    names: {doll id: name} for the description's "only" line."""
+    row = dict(base_row, id=int(design["id"]))
+    slot = int(design.get("slot") or 20)
+    cats = {int(t["type"]): int(t["category"]) for t in w.world_table("equip_type")}
+    row.update(type=slot, category=cats.get(slot, 3), rank=max(2, min(5, int(design.get("rarity") or 5))))
+    if design.get("icon"):
+        row["code"] = design["icon"]
+    bonus, words = [], []
+    for k in EQUIP_STATS:
+        row[k] = ""
+    for s in design.get("stats") or []:
+        k, v = s.get("stat"), int(s.get("value") or 0)
+        if k not in EQUIP_STATS or not v:
+            continue
+        if v > 0:
+            base, rate = _equip_base(v)
+            row[k] = f"{max(1, base * 8 // 10)},{base}"
+            if rate:
+                bonus.append(f"{k}:{rate}")
+        else:
+            row[k] = f"{v},{v}"
+        words.append(f"{EQUIP_WORDS[k]}{'+' if v > 0 else ''}<{k}>{'<%>' if k in EQUIP_PCT else ''}")
+    row["bonus_type"] = ",".join(bonus)
+    row["max_level"] = 10 if bonus else 0
+    dolls = [int(x) for x in design.get("dolls") or [] if int(x)]
+    row["fit_guns"] = ",".join(str(x) for d in dolls for x in (d, d + MOD_OFFSET))
+    effects = [int(x) for x in design.get("effects") or [] if int(x)]
+    if "set" in design:         # equipment sets (equip_group ids) it counts for; a new design starts with none
+        row["group_id"] = str(design.get("set") or "0")
+    row.update(passive_skill=",".join(map(str, effects)) or "0", description_skill=effects[0] if effects else 0, skill=0,
+               auto_select_id=90000 + int(design["id"]), is_show=1)     # its own preset id: not swapped for another item
+    lines = [" ".join(words[i:i + 2]) for i in range(0, len(words), 2)]
+    only = ", ".join((names or {}).get(d) or str(d) for d in dolls)
+    return row, "\n".join(lines) + (f" ${only} only" if only else "")
 
 
 def _same_stats(a, b):
@@ -381,7 +532,7 @@ ENEMY_STATS = [("hp", "maxlife", "HP (per link)"), ("damage", "pow", "Damage"), 
                ("accuracy", "hit", "Accuracy"), ("evasion", "dodge", "Evasion"), ("armor", "armor", "Armor"),
                ("armor_pen", "armor_piercing", "Armor penetration"), ("crit", "crit", "Critical rate %"),
                ("crit_dmg", "crit_dmg", "Critical damage %"), ("range", "range", "Range"), ("speed", "speed", "Movement speed"),
-               ("shield", "def", "Force Shield"), ("shield_break", "def_break", "Shield break")]
+               ("shield", "def", "Force Shield (maximum)"), ("shield_break", "def_break", "Shield break")]
 
 
 def enemy_design(w, row, text):
@@ -393,12 +544,27 @@ def enemy_design(w, row, text):
     stats = {}
     for key, f, _ in ENEMY_STATS:
         v = float(row.get(f) or 0)
-        if f in scaled and lv != 100 and lv in std and 100 in std and float(std[lv][scaled[f]] or 0):
+        if f == "def" and v >= 99999:       # the game's "no Force Shield", not a value to scale
+            v = 99999
+        elif f in scaled and lv != 100 and lv in std and 100 in std and float(std[lv][scaled[f]] or 0):
             v = v * float(std[100][scaled[f]]) / float(std[lv][scaled[f]])
         stats[key] = int(round(v))
     return {"id": row["id"], "name": w.text_of(text, row.get("name")) or row.get("code", ""), "model": row["code"],
             "type": row["type"], "stats": stats,
-            "skills": {"normal_attack": row.get("normal_attack") or 0, "passive": _ints(row.get("passive_skill"))}}
+            "skills": {"normal_attack": row.get("normal_attack") or 0, "passive": _ints(row.get("passive_skill"))},
+            "index": enemy_index(w, row.get("enemy_illustration_sub_id"), text)}
+
+
+def enemy_index(w, sub_id, text):
+    """The enemy's Enemy Index entry: description, how to fight it, its skills ({"name", "text"})."""
+    row = w.world_index("enemy_illustration").get(str(sub_id or ""))
+    if row is None:
+        return {"name": "", "intro": "", "tips": "", "skills": []}
+    skills = w.world_index("enemy_illustration_skill")
+    return {"name": w.text_of(text, row.get("name")), "intro": w.text_of(text, row.get("introduce")),
+            "tips": w.text_of(text, row.get("counter")),
+            "skills": [{"name": w.text_of(text, skills[x].get("name")), "text": w.text_of(text, skills[x].get("description"))}
+                       for x in str(row.get("enemy_skill") or "").split(",") if x.strip() in skills]}
 
 
 def enemy_row(design, base_row, w=None):
@@ -742,4 +908,154 @@ def building_row(design, base_row):
     for key, f in (("start_skills", "inherent_mission_skill"), ("death_skills", "missionskill_on_death")):
         if list(map(int, design.get(key) or [])) != was[key]:
             row[f] = ",".join(str(int(x)) for x in design.get(key) or [])
+    return row
+
+
+# ---------------------------------------------------------------------------- fairies
+
+FAIRY_STATS = {"pow": "Damage %", "hit": "Accuracy %", "dodge": "Evasion %", "armor": "Armor %",
+               "critical_harm_rate": "Critical damage %"}
+FAIRY_ROLES = {1: "Support", 2: "Buff", 3: "Defense", 4: "Rampage", 5: "Reinforce", 6: "Battle"}
+FAIRY_SKILL_KINDS = {"battle": "In battle (a battle skill)", "game_map": "On the map: a game fairy's map skill",
+                     "own_map": "On the map: buff the echelon"}
+FAIRY_MAP_TEMPLATE = 17         # Combo Fairy: a self-targeted map skill that gives the echelon a map buff
+FAIRY_MAP_FROM = 70001          # first skill group tried for a fairy's own map skill (row ids group * 100 + level)
+FAIRY_BUFF_FROM = 7000001
+FAIRY_MAP_DEFAULT = {"name": "", "description": "", "cooldown": 3, "cost": 3, "turns": 1, "free_moves": 0,
+                     "battle_skill": 0, "vision": 0}
+
+
+def _game_config(w):
+    return {r["parameter_name"]: str(r["parameter_value"]) for r in w.base().catchdata().get("game_config_info", [])}
+
+
+def fairy_growth(w):
+    """{stat: (a, b, c, d)} from game_config fairy_<stat>_grow."""
+    cfg = _game_config(w)
+    return {k: tuple(float(x) for x in cfg[f"fairy_{k}_grow"].split(",")) for k in FAIRY_STATS}
+
+
+def _fairy_stat(base, grow, abcd, level=100):
+    a, b, c, d = abcd
+    return _ceil(base * a / c) + _ceil((level - 1) * b * base / c * grow / d)
+
+
+def fairy_stats(w, row):
+    """Stats at level 100, 5 stars."""
+    g = fairy_growth(w)
+    return {k: _fairy_stat(int(row.get(k) or 0), int(row.get("grow") or 100), g[k]) for k in FAIRY_STATS}
+
+
+def solve_fairy(w, grow, stats):
+    """Base values whose level-100 stats are closest to `stats`."""
+    g, out = fairy_growth(w), {}
+    for k in FAIRY_STATS:
+        want = int(stats.get(k) or 0)
+        out[k] = min(range(0, 3001), key=lambda b: (abs(_fairy_stat(b, grow, g[k]) - want), b))
+    return out
+
+
+def fairy_design(w, row, text, grant=None, own_map=None):
+    """own_map: the fairy's own map skill as fairy_map_design gives it, when the mod made one."""
+    skill = str(row.get("skill_id") or "0")
+    on_map = skill.startswith("*")
+    group = int(skill.lstrip("*") or 0)
+    return {
+        "id": row["id"], "name": w.text_of(text, row.get("name")), "quote": w.text_of(text, row.get("description")),
+        "intro": w.text_of(text, row.get("introduce")), "model": row.get("code") or "",
+        "role": int(row.get("type") or 2), "stats": fairy_stats(w, row),
+        "skill_kind": "own_map" if own_map else "game_map" if on_map else "battle",
+        "battle_skill": 0 if on_map else group, "map_skill": group if on_map and not own_map else 0,
+        "map": own_map or dict(FAIRY_MAP_DEFAULT), "give": grant is not None,
+    }
+
+
+def fairy_row(w, design, base_row, map_group=None):
+    """The fairy row; map_group: the group of the fairy's own map skill (skill kind own_map)."""
+    row = dict(base_row, id=int(design["id"]))
+    if design.get("model"):
+        row["code"] = design["model"]
+    row["type"] = int(design.get("role") or 2)
+    kind = design.get("skill_kind") or "battle"
+    if kind == "battle":
+        row.update(category=1, skill_id=str(int(design.get("battle_skill") or 0)))
+    else:
+        row.update(category=2, skill_id=f"*{int(map_group if kind == 'own_map' else design.get('map_skill') or 0)}")
+    if not _same_stats(fairy_stats(w, base_row), design.get("stats") or {}):
+        row.update(solve_fairy(w, int(row.get("grow") or 100), design.get("stats") or {}))
+    return row
+
+
+def fairy_map_design(skill_row, buff_row, text_of):
+    """A fairy's own map skill (level-10 row and its buff) as the editor shows it."""
+    vision = _ints(buff_row.get("vision_buff"))
+    return {"name": text_of(skill_row.get("name")), "description": text_of(skill_row.get("description")),
+            "cooldown": int(skill_row.get("cd_time") or 0), "cost": int(skill_row.get("consumption") or 0),
+            "turns": (_ints(buff_row.get("duration_time")) or [1])[0], "free_moves": int(buff_row.get("free_ap_move") or 0),
+            "battle_skill": int(buff_row.get("battle_skill_config_id") or 0), "vision": vision[0] if vision else 0}
+
+
+def fairy_map_rows(m, group, buff_id, skill_rows, buff_row):
+    """(10 mission_skill_config rows, the mission_buff_config row) for map skill design m, built on the
+    template's rows (FAIRY_MAP_TEMPLATE, one per level) and buff."""
+    rows = []
+    for t in sorted(skill_rows, key=lambda r: r["level"]):
+        rows.append(dict(t, id=group * 100 + int(t["level"]), skill_group_id=group, cd_time=max(0, int(m.get("cooldown") or 0)),
+                         consumption=max(0, int(m.get("cost") or 0)), mission_buff_add=f"{buff_id}:1"))
+    vision = int(m.get("vision") or 0)
+    buff = dict(buff_row, id=buff_id, type=1, duration_type="1", duration_time=str(max(1, int(m.get("turns") or 1))),
+                free_ap_move=max(0, int(m.get("free_moves") or 0)), battle_skill_config_id=int(m.get("battle_skill") or 0),
+                vision_buff=str(vision) if vision else "", special_spot_config_id=0, conflict_type=buff_id)
+    return rows, buff
+
+
+# ---------------------------------------------------------------------------- HOCs
+
+HOC_STATS = {"assist_damage": "Lethality", "assist_def_break": "Pierce", "assist_hit": "Precision", "assist_reload": "Reload"}
+HOC_LEVEL = 100
+
+
+def _hoc_factor(w, row, attr):
+    """Level-100 value per point of the row's attribute."""
+    typ = next((t for t in w.world_table("squad_type") if int(t["type_id"]) == int(row.get("type") or 0)), {})
+    std = next((r for r in w.world_table("squad_standard_attribution") if r["attribute_type"] == attr), {})
+    lv = int(_game_config(w).get("squad_basic_lv") or 50)
+    return (float(typ.get(attr) or 0) * float(std.get("standard_attribute") or 0) * (HOC_LEVEL + lv - 1)
+            * float(std.get("basic_rate") or 0) * float(row.get("basic_rate") or 0) / 1e8)
+
+
+def hoc_stats(w, row):
+    """Attributes at level 100, before chips and research (as squads.panel_attribute)."""
+    return {k: _ceil(float(row.get(k) or 0) * _hoc_factor(w, row, k)) for k in HOC_STATS}
+
+
+def hoc_design(w, row, text, grant=None):
+    return {
+        "id": row["id"], "name": w.text_of(text, row.get("name")), "intro": w.text_of(text, row.get("introduce")),
+        "model": row.get("code") or "", "type": int(row.get("type") or 1), "stats": hoc_stats(w, row),
+        "skills": {"skill1": int(row.get("skill1") or 0), "skill2": int(row.get("skill2") or 0),
+                   "skill3": int(row.get("skill3") or 0), "passive": [x for x in _ints(row.get("passive_skill")) if x]},
+        "give": grant is not None,
+    }
+
+
+def hoc_row(w, design, base_row):
+    row = dict(base_row, id=int(design["id"]))
+    if design.get("model"):
+        row["code"] = design["model"]
+    row["type"] = int(design.get("type") or row.get("type") or 1)
+    want = design.get("stats") or {}
+    if not _same_stats(hoc_stats(w, row), want):
+        for k in HOC_STATS:
+            f, target = _hoc_factor(w, row, k), int(want.get(k) or 0)
+            if f:
+                n = max(0, round(target / f))
+                row[k] = min((x for x in (n - 1, n, n + 1) if x >= 0), key=lambda x: (abs(_ceil(x * f) - target), x))
+    sk = design.get("skills") or {}
+    for k in ("skill1", "skill2", "skill3"):
+        if k in sk:
+            row[k] = int(sk[k] or 0)
+    if "passive" in sk:
+        row["passive_skill"] = ",".join(str(int(x)) for x in sk["passive"] or [])
+    row["is_show"] = 1
     return row

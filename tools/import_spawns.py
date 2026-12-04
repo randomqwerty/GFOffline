@@ -12,6 +12,9 @@ it sent during play. For every run in a gf_alarm log this counts:
   turns   how many runs reached each turn
   enemy_turns  how many runs reached each enemy turn, which gives the chance of each spawn (a run
           abandoned before the enemy moved doesn't count against it)
+  blocked each enemy turn a heliport could not spawn on: not held by the enemy, or something on it,
+          as the map stood before that turn. Those turns don't count against its spawns, and a
+          heliport never seen able to spawn on a turn spawns as an unrecorded one would
   other   grow_enemy in any other reply (spawns on a kill, say): counted only, not played back
 
 Only mission, spot and team numbers are written, nothing about the account. Results add up in
@@ -51,10 +54,17 @@ def _rows(spots):
     return [s for s in (spots.values() if isinstance(spots, dict) else spots or []) if isinstance(s, dict)]
 
 
-def collect(entries, table_teams, table_allies=None):
+HELIPORTS = (3, 7)          # spot types (missions.SPOT_HELIPORT, SPOT_HEAVY)
+
+
+def _occupied(s):
+    return any(str(s.get(k) or "0") not in ("0", "") for k in ("enemy_team_id", "team_id", "sangvis_team_id", "vehicle_with_user_id"))         or bool(s.get("ally_instance_ids") or s.get("squad_instance_ids"))
+
+
+def collect(entries, table_teams, table_allies=None, heliports=None):
     """Counts per mission from one log: {mission: {"turns": {turn: runs}, "grow": {(spot, turn, team): n},
     "start": {(spot, team): n}, "other": n}}."""
-    out, run, table_allies = {}, None, table_allies or {}
+    out, run, table_allies, heliports = {}, None, table_allies or {}, heliports or {}
     for e in entries:
         path, reply = _path(e), e.get("Response")
         if not isinstance(reply, dict):
@@ -64,10 +74,11 @@ def collect(entries, table_teams, table_allies=None):
             if not mid:
                 run = None
                 continue
-            run = {"mission": mid, "turn": 1}
-            seen = out.setdefault(mid, {"turns": {}, "enemy_turns": {}, "grow": {}, "start": {}, "allies": {}, "other": 0})
+            run = {"mission": mid, "turn": 1, "map": {}}
+            seen = out.setdefault(mid, {"turns": {}, "enemy_turns": {}, "grow": {}, "start": {}, "allies": {}, "blocked": {}, "other": 0})
             seen["turns"][1] = seen["turns"].get(1, 0) + 1
             for s in _rows(reply.get("spot_act_info")):
+                run["map"][int(s.get("spot_id") or 0)] = s
                 spot, team = int(s.get("spot_id") or 0), int(s.get("enemy_team_id") or 0)
                 if team and team != table_teams.get(spot, 0):
                     seen["start"][(spot, team)] = seen["start"].get((spot, team), 0) + 1
@@ -90,15 +101,32 @@ def collect(entries, table_teams, table_allies=None):
             seen["turns"][run["turn"]] = seen["turns"].get(run["turn"], 0) + 1
         if path == "/Mission/startEnemyTurn":
             seen["enemy_turns"][run["turn"]] = seen["enemy_turns"].get(run["turn"], 0) + 1
+            # the map as the last reply before this turn left it (spawns come before the enemy moves)
+            for sid in heliports.get(run["mission"], ()):
+                s = run["map"].get(sid)
+                if s is not None and (str(s.get("belong")) != "2" or _occupied(s)):
+                    key = (sid, run["turn"])
+                    seen["blocked"][key] = seen["blocked"].get(key, 0) + 1
         for g in _rows(reply.get("grow_enemy")):
             if path == "/Mission/startEnemyTurn":
                 key = (int(g.get("spot_id") or 0), run["turn"], int(g.get("enemy_team_id") or 0))
                 seen["grow"][key] = seen["grow"].get(key, 0) + 1
             else:
                 seen["other"] += 1
+        for s in _rows(reply.get("spot_act_info")):
+            run["map"][int(s.get("spot_id") or 0)] = s
         # every live map reply carries both keys, empty until the map ends
         if path == "/Mission/abortMission" or reply.get("mission_win_result") or reply.get("mission_lose_result"):
             run = None
+    return out
+
+
+def heliport_spots():
+    """{mission: [heliport spot ids]} from the spot table."""
+    out = {}
+    for r in stc.table("spot"):
+        if abs(int(r["type"] or 0)) in HELIPORTS:
+            out.setdefault(int(r["mission_id"]), []).append(int(r["id"]))
     return out
 
 
@@ -116,6 +144,11 @@ def merge(data, counts):
         for turn, n in seen.get("enemy_turns", {}).items():
             et = m.setdefault("enemy_turns", {})
             et[str(turn)] = et.get(str(turn), 0) + n
+        blocked = {tuple(x[:2]): x[2] for x in m.get("blocked", [])}
+        for key, n in seen.get("blocked", {}).items():
+            blocked[key] = blocked.get(key, 0) + n
+        if blocked:
+            m["blocked"] = [[*k, n] for k, n in sorted(blocked.items())]
         grow = {tuple(x[:3]): x[3] for x in m["grow"]}
         for key, n in seen["grow"].items():
             grow[key] = grow.get(key, 0) + n
@@ -141,12 +174,13 @@ def main():
     data = json.loads(out.read_text("utf-8")) if out.exists() else {"logs": [], "missions": {}}
     table_teams = {int(r["id"]): int(r["enemy_team_id"] or 0) for r in stc.table("spot")}
     table_allies = {int(r["id"]): int(r["ally_team_id"] or 0) for r in stc.table("spot")}
+    heliports = heliport_spots()
     for log in logs:
         digest = hashlib.sha256(Path(log).read_bytes()).hexdigest()
         if digest in data["logs"]:
             print(f"{log}: already imported")
             continue
-        counts = collect(read_log(log), table_teams, table_allies)
+        counts = collect(read_log(log), table_teams, table_allies, heliports)
         merge(data, counts)
         data["logs"].append(digest)
         print(f"{log}: {sum(s['turns'].get(1, 0) for s in counts.values())} runs on {len(counts)} maps")

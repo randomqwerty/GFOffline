@@ -3,7 +3,7 @@
 Two files, the same layout, added together: data/live_spawns.json ships with the server, and
 config.MAP_RECORDINGS (map_recordings.json) is the player's own, read again whenever it changes.
   {"logs": [sha256 of each imported log], "missions": {"<mission id>": entry}}
-An entry's spawns (import_spawns.py): turns, enemy_turns, grow, start, allies, other. Its markers:
+An entry's spawns (import_spawns.py): turns, enemy_turns, grow, start, allies, blocked, other. Its markers:
   marker_runs   one per recorded run: {"reached": {phase: last turn}, "markers": [[spot, special spot,
                 skill, turn, phase, copies]]}, each hidden marker (a special spot of source 99910, the
                 server's own) the first time a PHASES reply showed it. Markers that first showed in
@@ -56,7 +56,7 @@ def add(into, entry):
     for key in ("turns", "enemy_turns"):
         for turn, n in (entry.get(key) or {}).items():
             into.setdefault(key, {})[turn] = into.get(key, {}).get(turn, 0) + int(n)
-    for key, width in (("grow", 3), ("start", 2), ("allies", 2)):
+    for key, width in (("grow", 3), ("start", 2), ("allies", 2), ("blocked", 2)):
         counts = {tuple(x[:width]): x[width] for x in into.get(key, [])}
         for x in entry.get(key) or []:
             counts[tuple(x[:width])] = counts.get(tuple(x[:width]), 0) + x[width]

@@ -18,7 +18,7 @@ DEFAULT_EXE = config.GAME_DIR / "GirlsFrontLine.exe"
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    app.setup_logging()
     log = logging.getLogger("play")
     exe = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_EXE
     if not exe.exists():

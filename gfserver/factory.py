@@ -26,7 +26,7 @@ QUICK_CONTRACT_ITEM = "3"   # finishAllDevelop reports its cost as "cost_item3_n
 
 # Production pools come from the gun table's obtain_ids (1 = standard production,
 # 2 = heavy production; see gun_obtain + language "gun_obtain-1000000N").
-# Builds use the official per-recipe rates (craft_rates); these weights are the fallback when that file is
+# Builds use the per-recipe rates (craft_rates: GFDB, then the KR notices); these weights are the fallback when that file is
 # missing: a rarity is drawn from them, then a doll of that rarity evenly.
 RARITY_WEIGHTS = {
     "standard": {2: 60, 3: 27, 4: 10, 5: 3},
@@ -93,7 +93,7 @@ HANDGUN_CEILING = 920
 
 @lru_cache(maxsize=1)
 def craft_rates():
-    """The official rates per recipe and each doll's resource needs (data/craft_rates.json, from
+    """The rates per recipe (GFDB, then the KR notices) and each doll's resource needs (data/craft_rates.json, from
     tools/build_craft_rates.py), {} when missing."""
     from . import config
     import json
@@ -122,7 +122,7 @@ def _eligible(kind, gun_id, res):
 
 
 def recipe_rates(kind, body):
-    """{gun_id: chance} for the resources put in. A listed recipe gives its official rates. Any other is an
+    """{gun_id: chance} for the resources put in. A listed recipe gives its rates. Any other is an
     estimate from the nearest listed one (nearest in resources; for heavy, of the same input level): its dolls,
     less handguns at HANDGUN_CEILING or more, plus the dolls of other listed recipes these resources can build
     (_eligible) at their rate there; each rarity keeps the nearest recipe's share."""
@@ -320,7 +320,7 @@ def finish_all_develop(state, uid, body):
 # and how many anchored dolls end the event (wish_gun_num). Rates are in 1/10000 (shown as rate / 100 %).
 # Counters are per doll (wish_gun_count "gun:builds"), so a doll newly picked starts at 0.
 # APPROXIMATION: the live rate curve is server-side. A build starts at the doll's base rate (its best recipe's
-# official rate, as the live server's wish_gun_probability matches; without the rates, its rarity's share of
+# listed rate, as the live server's wish_gun_probability matches; without the rates, its rarity's share of
 # RARITY_WEIGHTS split evenly among that rarity's dolls), each miss adds the doll's
 # rank_weight_add_num / 100 (1200 for a standard 5-star: +0.12%), and the guaranteed build always hits.
 DEFAULT_GUARANTEE = {"standard": 50, "heavy": 25}
@@ -352,7 +352,7 @@ def _per_miss(event, gun_id):
 
 
 def base_rate(kind, gun_id):
-    """A doll's chance in one build of that kind, in 1/10000: its best recipe's official rate."""
+    """A doll's chance in one build of that kind, in 1/10000: its best listed recipe's rate."""
     listed = [r["rates"][gun_id] for r in craft_rates().get(kind) or [] if gun_id in r["rates"]]
     if listed:
         return max(1, round(10000 * max(listed)))

@@ -7,11 +7,14 @@
 -- confirms run (GoOnCheckRes, BeginDeleteRes, DeleteAllResData, LoginController.DeleteRes) now only say so, and
 -- ForcceFullResCheck, which asks for a check at startup after one was cut short, answers no. The loading screen's
 -- own buttons come before this file loads; tools/patch_gameassembly.py switches those off.
+-- Manage Account (OnClickUserCenter) opens the Sunborn account center, and Download Voice Pack / Download Data
+-- (OnClickDownloadVoice, OnClickDownloadAdd) fetch from the live CDN: switched off the same way. The ResCenter
+-- downloads behind them (ShowDownLoadJPVoice, ShowDownLoadAddData, BeginDownLoad*) do nothing.
 do
 	local ok, err = pcall(function()
-		local function say()
+		local function say(text)
 			pcall(function()
-				CS.CommonController.LightMessageTips("Not available offline: this copy keeps its own game files.")
+				CS.CommonController.LightMessageTips(text or "Not available offline: this copy keeps its own game files.")
 			end)
 		end
 		local Res = CS.ResCenter
@@ -21,16 +24,24 @@ do
 				say()
 			end)
 		end
+		-- also reached from the home screen's own download check (CheckDownloadInHome): no message there
+		for _, name in ipairs({'ShowDownLoadJPVoice', 'ShowDownLoadAddData', 'BeginDownLoadVoice', 'BeginDownLoadAdd'}) do
+			xlua.hotfix(Res, name, function(self) end)
+		end
 		xlua.hotfix(Res, 'ForcceFullResCheck', function(self)
 			return false
 		end)
 		local Setting = CS.SettingController
 		xlua.private_accessible(Setting)
-		for _, name in ipairs({'OnClickClearPlayerPrefs', 'ClearAndReLogin'}) do
+		for _, name in ipairs({'OnClickClearPlayerPrefs', 'ClearAndReLogin', 'OnClickDownloadVoice', 'OnClickDownloadAdd',
+				'StartDownloadVoice'}) do
 			xlua.hotfix(Setting, name, function(self)
 				say()
 			end)
 		end
+		xlua.hotfix(Setting, 'OnClickUserCenter', function(self)
+			say("Not available offline: there is no online account.")
+		end)
 		local Login = CS.LoginController
 		xlua.private_accessible(Login)
 		for _, name in ipairs({'DeleteLocalResBox', 'DeleteRes'}) do

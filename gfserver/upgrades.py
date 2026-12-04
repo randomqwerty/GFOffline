@@ -35,6 +35,7 @@ from .inventory import TRAINING_SECONDS_PER_LEVEL, _remove_keyed
 from .workshop import STAT_KEYS, _find, _talents, equips
 
 MAX_MOD = 3
+MOD_OFFSET = 20000      # a doll's Neural Upgrade row: the save holds this id from the first step on
 MAX_ADVANCE = 5
 MAX_RESOLUTION = 4
 
@@ -75,11 +76,51 @@ def sangvis_contract(state, body):
     return {"soul_bond_time": now}
 
 
+def mod_gun_id(gun_id, mod):
+    """The gun row a doll at Neural Upgrade step mod uses: its upgrade row (id + 20000) once upgraded.
+    The client switches to that row itself (RequestGunMindupdate sets info = gunInfoOtherMod) and on
+    login takes skills, art and the upgrade list from the gun_id the save holds."""
+    from .factory import guns
+    gun_id = int(gun_id)
+    if int(mod or 0) > 0 and gun_id < MOD_OFFSET and gun_id + MOD_OFFSET in guns():
+        return gun_id + MOD_OFFSET
+    return gun_id
+
+
+def plain_upgrades():
+    """Ids of Neural Upgrade rows whose code has no "Mod": mod-made upgrades on the base doll's art. The game's
+    own upgrade rows all have one (M4A1Mod), and the base doll's bundles carry its "<code>_mod" step 1-2
+    pictures; these dolls have none (client_patch/mod_upgrade_art.lua)."""
+    from .factory import guns
+    rows = guns()
+    return sorted(i for i, r in rows.items()
+                  if MOD_OFFSET < i < MOD_OFFSET + 10000 and i - MOD_OFFSET in rows and "Mod" not in str(r.get("code") or ""))
+
+
+def plain_codes():
+    """The art codes of the mod-made upgrades (their base dolls' codes), for client_patch/mod_upgrade_art.lua."""
+    from .factory import guns
+    rows = guns()
+    return sorted({str(rows[i].get("code")) for i in plain_upgrades() if rows[i].get("code")})
+
+
+def fix_mod_ids(state):
+    """Upgraded dolls saved under their base id (by older builds) moved to their upgrade row. Returns the count."""
+    n = 0
+    for g in state.get("gun_with_user_info") or []:
+        new = mod_gun_id(g.get("gun_id") or 0, g.get("if_modification"))
+        if new != int(g.get("gun_id") or 0):
+            g["gun_id"] = str(new)
+            n += 1
+    return n
+
+
 def mindupdate(state, body):
     g = _unit(state, "gun", body)
     if g is None or int(g.get("if_modification") or 0) >= MAX_MOD:
         return None
     g["if_modification"] = str(int(g.get("if_modification") or 0) + 1)
+    g["gun_id"] = str(mod_gun_id(g["gun_id"], g["if_modification"]))
     if str(g.get("skill2") or "0") == "0":
         g["skill2"] = "1"       # the first Neural Upgrade step unlocks the second skill
     if g.get("soul_bond") == "1":

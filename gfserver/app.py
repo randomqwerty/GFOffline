@@ -8,6 +8,7 @@ signcode (AuthCode(sign, sign)), req_id, plus any per-request extra fields.
 """
 import json
 import logging
+import logging.handlers
 import select
 import socket
 import time
@@ -20,6 +21,22 @@ from .handlers import HANDLERS, Request, Response, canned_response
 from .store import Store
 
 log = logging.getLogger("gfserver")
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+
+
+def setup_logging():
+    """Log lines go to the console (the launcher's window) and to logs/server.log (2 MB, one older file kept), so a
+    session can be read after the window is closed."""
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+    try:
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        f = logging.handlers.RotatingFileHandler(config.LOG_DIR / "server.log", maxBytes=2_000_000, backupCount=1,
+                                                 encoding="utf-8")
+    except OSError as e:
+        log.warning("logs/server.log can't be written: %s", e)
+        return
+    f.setFormatter(logging.Formatter(LOG_FORMAT))
+    logging.getLogger().addHandler(f)
 
 
 def _parse_body(blob, keys):
@@ -144,18 +161,28 @@ class GFHandler(BaseHTTPRequestHandler):
     def _archived_cdn_file(segs):
         """Map a CDN path to the archive (tools/archive_live.py), else the game copy."""
         arch = config.ARCHIVE_DIR
-        if len(segs) == 2 and segs[0] == "image":
+        # pictures: cartoon/ (SunBornUrlManager.ImageUrl); the Gashapon screen's banners: activity/<banner>
+        # (GashaponController.InitGashaponView gives its carousel "activity/" + the pool's banner)
+        if len(segs) == 2 and segs[0] in ("image", "cartoon", "activity"):
             cands = [arch / "cdn" / "image" / segs[1]]
-        elif len(segs) == 2 and segs[0] == "cartoon":
-            cands = [arch / "cdn" / "image" / segs[1]]
+            if segs[1].startswith("gfoffline_gasha"):
+                from . import gashapon
+                cands.append(gashapon.banner_file(segs[1]))
+        elif len(segs) == 2 and segs[0] == "manual":
+            # the Handbook's guide images (CommonPictureFileController.GetSprite("manual/" + name))
+            cands = [arch / "cdn" / "manual" / segs[1]]
         elif len(segs) == 2 and segs[0] == "data" and segs[1].startswith("stc_"):
             # stc_<data_version><md5>.zip: the modded package when its data_version is asked for
             base = config.base_package()
             cands = [p for p in [mods.package_file(segs[1])] if p] + [arch / "stc" / segs[1]] + ([base[0]] if base else [])
         elif len(segs) == 2 and segs[0] == "pc":
-            # a mod build's bundles and music files (tools/build_mods.py) first: they are what the config declares
+            # a mod build's bundles and music files (tools/build_mods.py) first: they are what the config declares.
+            # Then the original: when a mod's picture goes back to the game's, the client deletes its copy before
+            # downloading it again (its cached config still names the modded one), so the copy may be gone.
             cands = [config.ROOT / "build" / segs[1], arch / "cdn" / "pc" / segs[1],
                      config.GAME_DIR / "GirlsFrontLine_Data" / "StreamingAssets" / "Res" / "Pc" / segs[1]]
+            if not any(c in segs[1] for c in "*?[]\\") and ".." not in segs[1]:
+                cands += config.original_bundles(segs[1])
         else:
             return None
         if ".." in segs[1] or "/" in segs[1] or "\\" in segs[1]:
@@ -219,10 +246,10 @@ class GFHandler(BaseHTTPRequestHandler):
             return self._launcher_call()
         host = self._target_host()
         kind = config.classify_host(host)
-        # Downloads redirected to this server (resUrl in the served config, and the data
-        # package URL via client_patch/offline_downloads.lua) arrive directly, not via proxy.
+        # Downloads redirected to this server (resUrl in the served config, and the data package and
+        # picture URLs via client_patch/offline_downloads.lua) arrive directly, not via proxy.
         first = urllib.parse.urlsplit(self.path).path.strip("/").split("/")[0]
-        if kind == "game" and (first in ("pc", "data", "image", "cartoon")
+        if kind == "game" and (first in ("pc", "data", "image", "cartoon", "activity")
                                or (first.endswith(".txt") and "/" not in urllib.parse.urlsplit(self.path).path.strip("/"))):
             kind = "cdn"
         if kind == "cdn":

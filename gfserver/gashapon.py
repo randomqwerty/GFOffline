@@ -28,6 +28,7 @@ outfits ~3%); a single draw gives one prize and one ticket.
 """
 import json
 import random
+import threading
 import time
 from functools import lru_cache
 
@@ -59,9 +60,227 @@ def _recorded():
     return {}
 
 
+def _recorded_pool(pid):
+    return next((a for a in _recorded().get("activity_list") or [] if str(a["id"]) == str(pid)), {})
+
+
 def _pools(now):
-    return {str(a["id"]): a for a in _recorded().get("activity_list") or []
-            if int(a.get("start_time") or 0) <= now <= int(a.get("end_time") or 1 << 40)}
+    chosen = _chosen()
+    if chosen:
+        pools = _rerun(chosen, now)
+    else:
+        pools = {str(a["id"]): a for a in _recorded().get("activity_list") or []
+                 if int(a.get("start_time") or 0) <= now <= int(a.get("end_time") or 1 << 40)}
+    return {pid: _with_banner(pid, a) for pid, a in pools.items()}
+
+
+def _with_banner(pid, pool):
+    """The pool, its banner swapped for the placeholder when the picture wasn't archived (the client shows
+    "download failed" for a missing one)."""
+    from . import config
+    banner = str(pool.get("banner") or "")
+    if banner and not banner.startswith(BANNER_PREFIX) and not (config.ARCHIVE_DIR / "cdn" / "image" / banner).is_file():
+        return dict(pool, banner=PLACEHOLDER.format(pid))
+    return pool
+
+
+def _chosen():
+    """The pools picked in the launcher's Events tab (client_settings skin_gachas), with when they were picked."""
+    from . import client_settings
+    try:
+        s = client_settings.load()
+    except client_settings.SettingsError:
+        return None
+    return (s["skin_gachas"], int(s.get("skin_gachas_start") or 0)) if s["skin_gachas"] else None
+
+
+def pool_ids():
+    """Every pool the recorded prize list has prizes for, by id (the launcher's list)."""
+    out = set()
+    for r in _recorded().get("reward_list") or []:
+        out |= {int(x) for x in str(r["pool"]).split(",") if x.strip().isdigit()}
+    return sorted(out - {0})
+
+
+BANNER_PREFIX = "gfoffline_gasha"
+PLACEHOLDER = BANNER_PREFIX + "art_{}.png"   # served by app.py: the pool's costumes and title (placeholder_banner)
+PLACEHOLDER_SIZE = (1024, 440)
+
+
+def pool_skins(pid, text):
+    """[(costume, doll)] given by a pool: its gift prizes that are costumes (gift_item.skin)."""
+    from . import stc
+    gifts = {int(r["id"]): r for r in stc.table("gift_item")}
+    skins = {int(r["id"]): r for r in stc.table("skin")}
+    guns = {int(r["id"]): r for r in stc.table("gun")}
+    out = []
+    for r in _recorded().get("reward_list") or []:
+        if str(r["item_type"]) != GIFT or str(pid) not in str(r["pool"]).split(","):
+            continue
+        g = gifts.get(int(r["item_id"])) or {}
+        sk = skins.get(int(g.get("skin") or 0))
+        if sk:
+            doll = guns.get(int(sk.get("fit_gun") or 0)) or {}
+            name = lambda key: text.get(str(key or ""), "").replace("//c", ",")     # the game's text escapes commas
+            out.append((name(sk["name"]) or str(sk["id"]), name(doll.get("name"))))
+    return out
+
+
+def _costume_codes(pid):
+    """[(doll code, costume id)] of a pool's costumes."""
+    from . import stc
+    gifts = {int(r["id"]): r for r in stc.table("gift_item")}
+    skins = {int(r["id"]): r for r in stc.table("skin")}
+    guns = {int(r["id"]): r for r in stc.table("gun")}
+    out = []
+    for r in _recorded().get("reward_list") or []:
+        if str(r["item_type"]) != GIFT or str(pid) not in str(r["pool"]).split(","):
+            continue
+        sk = skins.get(int((gifts.get(int(r["item_id"])) or {}).get("skin") or 0))
+        code = (guns.get(int((sk or {}).get("fit_gun") or 0)) or {}).get("code")
+        if code and (code, int(sk["id"])) not in out:
+            out.append((code, int(sk["id"])))
+    return out
+
+
+def _bundles():
+    """{asset bundle name: file name} from the archived resource config."""
+    from . import config
+    import UnityPy
+    meta = json.loads((config.ARCHIVE_DIR / "resconfig.json").read_text("utf-8"))
+    tree = next(o for o in UnityPy.load(str(config.ARCHIVE_DIR / meta["file"])).objects
+                if o.type.name == "MonoBehaviour").read_typetree()
+    return {e["assetBundleName"].lower(): e["resname"] + ".ab"
+            for sec in ("BaseAssetBundles", "AddAssetBundles") for e in tree.get(sec) or []}
+
+
+def _portrait(code, skin, bundles):
+    """A costume's full picture (PIL RGBA) from the game's art bundles, or None."""
+    from . import config
+    import UnityPy
+    want = f"pic_{code}_{skin}".lower()
+    for suffix in ("_he", ""):
+        fname = bundles.get(f"character_{code.lower()}_{skin}{suffix}")
+        if not fname:
+            continue
+        hits = config.original_bundles(fname)
+        path = hits[0] if hits else config.pc_dir(config.GAME_DIR) / fname
+        if not path.is_file():
+            continue
+        for obj in UnityPy.load(str(path)).objects:
+            if obj.type.name == "Texture2D":
+                tex = obj.read()
+                if tex.m_Name.lower() == want:
+                    return tex.image.convert("RGBA")
+    return None
+
+
+def _font(size):
+    from PIL import ImageFont
+    for face in ("arialbd.ttf", "arial.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            return ImageFont.truetype(face, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def placeholder_banner(name):
+    """PNG bytes of the banner for PLACEHOLDER names, else None: the pool's costumes (from the game's art bundles,
+    up to four) side by side, and its title. The original banners are gone from the game's CDN."""
+    import io
+    import re
+    m = re.fullmatch(PLACEHOLDER.replace("{}", r"(\d+)").replace(".", r"\."), name)
+    if not m:
+        return None
+    from PIL import Image, ImageDraw
+    from . import game_text
+    pid = int(m.group(1))
+    try:
+        title = (game_text.load().get(f"gasha-{10000000 + pid}") or f"Pool {pid}").replace("//c", ",")
+    except Exception:
+        title = f"Pool {pid}"
+    W, H = PLACEHOLDER_SIZE
+    img = Image.new("RGB", (W, H))
+    draw = ImageDraw.Draw(img)
+    for y in range(H):                                   # dark blue to near black
+        t = y / H
+        draw.line([(0, y), (W, y)], fill=(int(38 - 24 * t), int(48 - 30 * t), int(72 - 44 * t)))
+    pictures = []
+    try:
+        codes = _costume_codes(pid)[:4]
+        bundles = _bundles() if codes else {}
+        pictures = [p for p in (_portrait(c, s, bundles) for c, s in codes) if p is not None]
+    except Exception:                                    # no archive or art: title only
+        pictures = []
+    band = 84
+    if pictures:
+        col = W / len(pictures)
+        for i, pic in enumerate(pictures):
+            box = pic.getbbox() or (0, 0) + pic.size
+            fig = pic.crop(box)
+            scale = (H * 1.35) / fig.height             # head and body down to the hips
+            fig = fig.resize((max(1, int(fig.width * scale)), max(1, int(fig.height * scale))), Image.LANCZOS)
+            if fig.width > col * 1.6:                    # very wide pictures: keep the middle
+                x0 = int((fig.width - col * 1.6) / 2)
+                fig = fig.crop((x0, 0, x0 + int(col * 1.6), fig.height))
+            x = int(col * i + col / 2 - fig.width / 2)
+            img.paste(fig, (x, 6), fig)
+    shade = Image.new("RGBA", (W, band), (0, 0, 0, 170))
+    img.paste(shade, (0, H - band), shade)
+    font = _font(46)
+    while font.size > 20 and draw.textlength(title, font=font) > W - 40:
+        font = _font(font.size - 2)
+    bb = draw.textbbox((0, 0), title, font=font)
+    draw.text(((W - (bb[2] - bb[0])) / 2 - bb[0], H - band + (band - (bb[3] - bb[1])) / 2 - bb[1]), title,
+              fill="white", font=font)
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue()
+
+
+_DRAWING = threading.Lock()
+
+
+def banner_file(name):
+    """build/banners/<name>: the drawn banner of a PLACEHOLDER name, drawn on first use (a few seconds)."""
+    path = config.ROOT / "build" / "banners" / name
+    with _DRAWING:
+        if not path.is_file():
+            png = placeholder_banner(name)
+            if png:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(png)
+    return path
+
+
+def _draw_ahead(pools):
+    """Draws the offered pools' banners in the background, so the client's download doesn't wait for them."""
+    names = [str(a.get("banner")) for a in pools if str(a.get("banner") or "").startswith(BANNER_PREFIX)]
+    missing = [n for n in names if not (config.ROOT / "build" / "banners" / n).is_file()]
+    if missing:
+        threading.Thread(target=lambda: [banner_file(n) for n in missing], daemon=True).start()
+
+
+def _rerun(chosen, now):
+    """The permanent pools and the picked ones, open for RERUN_DAYS from when they were picked. A pool with no
+    recorded activity entry gets one like the recorded limited pools; its banner is a placeholder with its title
+    (PLACEHOLDER: the old banners aren't archived) and its title the game's own (gasha-<10000000 + id>)."""
+    from .client_settings import RERUN_DAYS
+    ids, start = chosen
+    start = start or now
+    recorded = {int(a["id"]): a for a in _recorded().get("activity_list") or []}
+    permanent = [a for a in recorded.values() if str(a.get("type")) != LIMITED]
+    out = {str(a["id"]): a for a in permanent}
+    for n, pid in enumerate(ids):
+        if str(pid) in out:
+            continue
+        a = dict(recorded.get(pid) or {"id": str(pid), "name": f"gasha-{10000000 + pid}", "type": LIMITED, "banner": PLACEHOLDER.format(pid),
+                                       "preview": "1", "price_1": "6", "price_10": "60", "rotate_switch": ""})
+        a.update(start_time=start, end_time=start + RERUN_DAYS * 86400 - 1, sort=str(n + 2))
+        if a["start_time"] <= now <= a["end_time"]:
+            out[str(pid)] = a
+    return out
 
 
 def _prizes():
@@ -75,7 +294,9 @@ def _tickets(state):
 def index(state, body, now=None):
     now = int(now or time.time())
     rec = _recorded()
-    return {"activity_list": list(_pools(now).values()), "reward_list": rec.get("reward_list") or [],
+    pools = list(_pools(now).values())
+    _draw_ahead(pools)
+    return {"activity_list": pools, "reward_list": rec.get("reward_list") or [],
             "gasha_exchange_list": [{"gasha_id": g, "exchange_tickets": str(n)} for g, n in sorted(_tickets(state).items())]}
 
 

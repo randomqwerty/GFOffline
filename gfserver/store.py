@@ -103,7 +103,7 @@ class Store:
     def load_player(self, uid, template_path):
         """The account's Index/index state; created on first use from the template (a new account's own,
         when it is one: gfserver/new_account.py)."""
-        from . import new_account, perfect
+        from . import new_account, perfect, upgrades
         with self._lock:
             p = self._save_path(uid)
             acct = self.index["by_uid"].get(str(uid))
@@ -111,6 +111,8 @@ class Store:
             if p.exists():
                 state = json.loads(p.read_text("utf-8"))
                 if (acct or {}).get("template") != "perfect" or state.get("_perfect") == perfect.VERSION:
+                    if upgrades.fix_mod_ids(state):
+                        self._write_player(uid, state)
                     return new_account.keyed(state)
                 if state.get("_perfect") in perfect.UPGRADES:
                     state = perfect.upgrade(new_account.keyed(state), json.loads(template_path.read_text("utf-8")))

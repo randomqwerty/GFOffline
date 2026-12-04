@@ -38,8 +38,13 @@ def local_base():
     return config.PUBLIC_BASE.rstrip("/") + "/"
 
 
+def project_page():
+    from gfserver import updater
+    return updater.PAGE
+
+
 def fill(text):
-    return text.replace("{{LOCAL_BASE}}", local_base())
+    return text.replace("{{LOCAL_BASE}}", local_base()).replace("{{PROJECT_PAGE}}", project_page())
 
 
 def unfilled(text):

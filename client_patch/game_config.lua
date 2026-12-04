@@ -26,6 +26,12 @@ do
 			end
 			return CS.Data.GetInt(key, default)
 		end)
+		-- the Coalition echelon's cost limit is read by its own getter
+		if rules.sangvis_team_cost ~= nil then
+			util.hotfix_ex(CS.Data, 'GetSangvisTeamBasicCost', function()
+				return rules.sangvis_team_cost
+			end)
+		end
 	end)
 	if not ok then
 		GF_MOD_ERROR("game rules", err)

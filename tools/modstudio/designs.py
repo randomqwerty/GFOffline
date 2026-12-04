@@ -10,8 +10,14 @@ import combos
 import skills
 import studio as w
 import content
+import guard
 
 GRANT_DOLL = {"level": 100, "number": 5, "skill1": 10, "skill2": 10, "enhance": 1}
+GRANT_UPGRADED = dict(GRANT_DOLL, level=120, mod=3)      # a doll with a Neural Upgrade comes fully upgraded
+SPEQ_TEMPLATE = {18: 83, 19: 60, 20: 431}         # a game exclusive item of each slot a new one starts from
+FAIRY_TEMPLATE = 1                  # Warrior Fairy
+HOC_TEMPLATE = {1: 1, 2: 3, 3: 2}   # a game HOC of each type a new one starts from: BGM-71, 2B14, AGS-30
+GRANT_MAX = {"max": 1}
 
 
 # ---------------------------------------------------------------------------- the Campaign tab entry
@@ -69,9 +75,69 @@ def _save_row(mod, mod_name, table, row, copy_from):
     w.put_rows(mod, table, [] if w.unchanged_override(table, st, mod_name) else [st], remove_keys=[row[w.key_of(table)]])
 
 
+def _save_index(mod, mod_name, row, index, name):
+    """Give the enemy its own Enemy Index entry when its description or skills differ from the entry it shows
+    (a copy of that entry; this mod's own entry is rewritten in place)."""
+    sub = str(row.get("enemy_illustration_sub_id") or "")
+    text = w.world_text()
+    clean = lambda s: str(s or "").strip()
+    want = {"intro": clean(index.get("intro")), "tips": clean(index.get("tips")),
+            "skills": [{"name": clean(s.get("name")), "text": clean(s.get("text"))} for s in index.get("skills") or []
+                       if clean(s.get("name")) or clean(s.get("text"))]}
+    now = models.enemy_index(w, sub, text)
+    own = sub != "" and _flags(mod, "enemy_illustration", sub)["in_mod"] and not _flags(mod, "enemy_illustration", sub)["in_base"]
+    if not own and {k: now[k] for k in want} == want:
+        return
+    ills = w.world_index("enemy_illustration")
+    if own:
+        ill, copy = dict(ills[sub]), _stored(mod, "enemy_illustration", sub).get("_copy")
+    else:
+        new_sub = w.free_ids("enemy_illustration")[0]
+        base = ills.get(sub) or dict(w.blank_row("enemy_illustration"), type=3, code=row.get("code") or "", forces=1,
+                                     spine_scale="100,100,1", launch_time="2016-5-20 00:00:00")
+        ill, copy = dict(base, sub_id=new_sub, id=new_sub // 1000), (sub if sub in ills else None)
+    base_skills = {str(r["id"]) for r in w.base().table("enemy_illustration_skill")}
+    mine = {str(r["id"]) for r in mod["tables"].get("enemy_illustration_skill", [])} - base_skills
+    old = [x for x in str(ill.get("enemy_skill") or "").split(",") if x.strip() in mine] if own else []
+    n = len(want["skills"])
+    ids = [int(x) for x in old[:n]] + w.free_ids("enemy_illustration_skill", max(0, n - len(old)))
+    for i, s in zip(ids, want["skills"]):
+        srow = w.coerce_row("enemy_illustration_skill", dict(w.blank_row("enemy_illustration_skill"), id=i))
+        w.own_texts("enemy_illustration_skill", srow, {"name": s["name"], "description": s["text"]}, mod)
+        _save_row(mod, mod_name, "enemy_illustration_skill", srow, None)
+    for x in old[n:]:
+        w.put_rows(mod, "enemy_illustration_skill", [], remove_keys=[x])
+        for f in w.TEXT_FIELDS["enemy_illustration_skill"]:
+            mod["meta"]["text"].pop(w.text_key("enemy_illustration_skill", f, x), None)
+    ill["enemy_skill"] = ",".join(str(i) for i in ids)
+    ill = w.coerce_row("enemy_illustration", ill)
+    w.own_texts("enemy_illustration", ill, {"name": name, "sub_name": name, "introduce": want["intro"],
+                                            "counter": want["tips"]}, mod)
+    _save_row(mod, mod_name, "enemy_illustration", ill, copy)
+    row["enemy_illustration_sub_id"] = ill["sub_id"]
+
+
+def _open_slot(mod, mod_name, gun_id, category, etype):
+    """Let doll `gun_id` wear equipment of type `etype`: the client only fits equipment whose type is listed in the
+    doll's slot of that category (type_equipN "category;type,..."), as SCAR-L's "2;8,19" takes her exclusive ammo."""
+    row = _stored(mod, "gun", gun_id) or w.world_index("gun").get(str(gun_id))
+    if row is None or not category:
+        return
+    row = dict(w.world_index("gun").get(str(gun_id)) or {}, **row)
+    for i in range(1, 5):
+        cat, _, types = str(row.get(f"type_equip{i}") or "").partition(";")
+        if cat.strip() == str(category):
+            listed = [t for t in types.split(",") if t.strip()]
+            if str(etype) not in listed:
+                row[f"type_equip{i}"] = f"{cat};{','.join(listed + [str(etype)])}"
+                _save_row(mod, mod_name, "gun", w.coerce_row("gun", row), row.get("_copy"))
+            return
+
+
 def models_catalog(kind):
     """Model/art choices: one entry per code, named after a unit that uses it."""
-    table = {"gun": "gun", "sangvis": "sangvis", "enemy": "enemy_character_type"}[kind]
+    table = {"gun": "gun", "sangvis": "sangvis", "enemy": "enemy_character_type", "equip": "equip", "fairy": "fairy",
+             "hoc": "squad"}[kind]
     text = w.world_text()
     seen = {}
     for r in w.world_table(table):
@@ -84,6 +150,18 @@ def models_catalog(kind):
 # ---------------------------------------------------------------------------- load / new
 
 def get(mod_name, kind, eid):
+    d = _get(mod_name, kind, eid)
+    if kind in content.KINDS:
+        return d
+    d["history"] = guard.info(mod_name, kind, eid)
+    if kind == "unit":
+        d["helpers"] = guard.helpers(d)
+    if kind == "skill":
+        d["locked"] = guard.links(d)
+    return d
+
+
+def _get(mod_name, kind, eid):
     if kind in content.KINDS:
         return content.get(mod_name, kind, eid)
     mod = w.load_mod(mod_name) if mod_name else None
@@ -95,7 +173,23 @@ def get(mod_name, kind, eid):
         made = set(combo.get("passives") or [])
         d["skills"]["passive"] = [g for g in d["skills"]["passive"] if g not in made]
         d["combos"] = combo.get("rules") or []
+        if int(eid) < models.MOD_OFFSET:
+            d["upgrade"] = models.upgrade_design(w, w.world_index("gun").get(str(int(eid) + models.MOD_OFFSET)), text)
         return dict(d, kind=kind, **_flags(mod, "gun", eid))
+    if kind == "equip":
+        row = w.world_index("equip")[str(eid)]
+        d = models.equip_design(w, row, text, w.get_grant(mod, "equips", eid) if mod else None)
+        return dict(d, kind=kind, **_flags(mod, "equip", eid))
+    if kind == "fairy":
+        row = w.world_index("fairy")[str(eid)]
+        own = _fairy_own_map(mod, row)
+        own_map = models.fairy_map_design(own[0][-1], own[1], lambda k: w.text_of(text, k)) if own else None
+        d = models.fairy_design(w, row, text, w.get_grant(mod, "fairies", eid) if mod else None, own_map)
+        return dict(d, kind=kind, **_flags(mod, "fairy", eid))
+    if kind == "hoc":
+        row = w.world_index("squad")[str(eid)]
+        d = models.hoc_design(w, row, text, w.get_grant(mod, "squads", eid) if mod else None)
+        return dict(d, kind=kind, **_flags(mod, "squad", eid))
     if kind == "sangvis":
         row = w.world_index("sangvis")[str(eid)]
         d = models.sangvis_design(w, row, text, w.get_grant(mod, "sangvis", eid) if mod else None)
@@ -161,6 +255,24 @@ def new(kind, template=None, gun_type=1):
             d.update(copy=anchor, name="", intro="", credits="")
             d["skills"] = {"normal_attack": common["normal_attack"], "skill1": 0, "skill2": 0, "passive": [], "dynamic": []}
         d.update(id=w.free_ids("gun")[0], give=True)
+        d["upgrade"] = None
+    elif kind == "equip":
+        d = get(None, "equip", template if t else SPEQ_TEMPLATE.get(int(gun_type), SPEQ_TEMPLATE[20]))
+        d.update(copy=d["id"], id=w.free_ids("equip")[0], give=1, set="0")
+        if not t:
+            d.update(name="", intro="", dolls=[], effects=[])
+    elif kind == "fairy":
+        d = get(None, "fairy", template if t else FAIRY_TEMPLATE)
+        d.update(copy=d["id"], id=w.free_ids("fairy")[0], give=True)
+        if not t:
+            d.update(name="", quote="", intro="")
+            if int(gun_type) == 2:          # a strategy fairy: its own map skill
+                d.update(skill_kind="own_map", battle_skill=0, role=5)
+    elif kind == "hoc":
+        d = get(None, "hoc", template if t else HOC_TEMPLATE.get(int(gun_type), 1))
+        d.update(copy=d["id"], id=w.free_ids("squad")[0], give=True)
+        if not t:
+            d.update(name="", intro="")
     elif kind == "sangvis":
         d = get(None, "sangvis", template if t else 1001)
         d.update(copy=int(template) if t else 1001, id=w.free_ids("sangvis")[0], give=True)
@@ -223,8 +335,12 @@ def preview(kind, design):
     if kind == "unit":
         base = _base_row("gun", design)
         row = models.doll_row(w, design, base)
-        return {"stats": models.doll_stats(w, row), "ratios": {k: row[k] for k in ("ratio_life", "ratio_pow", "ratio_rate",
+        return {"stats": models.doll_stats(w, row, int(design.get("level") or 100)), "ratios": {k: row[k] for k in ("ratio_life", "ratio_pow", "ratio_rate",
                                                                                     "ratio_hit", "ratio_dodge", "eat_ratio")}}
+    if kind == "fairy":
+        return {"stats": models.fairy_stats(w, models.fairy_row(w, design, _base_row("fairy", design), 0))}
+    if kind == "hoc":
+        return {"stats": models.hoc_stats(w, models.hoc_row(w, design, _base_row("squad", design)))}
     if kind == "sangvis":
         base = _base_row("sangvis", design)
         row, res = models.sangvis_rows(w, design, base, _resolution_of(base))
@@ -240,7 +356,12 @@ def _base_row(table, design):
             return dict(idx[str(key)])
     if table == "gun":
         return dict(idx[str(models.class_defaults(w, design.get("type") or 1)[1])])
-    return dict(idx[{"sangvis": "1001", "enemy_character_type": "90001", "enemy_team": "1", "ally_team": "1", "building": "1"}[table]])
+    if table == "equip":
+        return dict(idx[str(SPEQ_TEMPLATE.get(int(design.get("slot") or 20), SPEQ_TEMPLATE[20]))])
+    if table == "squad":
+        return dict(idx[str(HOC_TEMPLATE.get(int(design.get("type") or 1), 1))])
+    return dict(idx[{"sangvis": "1001", "enemy_character_type": "90001", "enemy_team": "1", "ally_team": "1", "building": "1",
+                     "fairy": str(FAIRY_TEMPLATE)}[table]])
 
 
 def _resolution_of(row):
@@ -283,18 +404,63 @@ def _check_deploy(d):
                         "or an allied force on your side.")
 
 
-def save(mod_name, kind, d):
+def save(mod_name, kind, d, force=False):
+    """Save a design. A save that brings in problems (guard.problems) is put back and returned with "blocked",
+    unless force; a kept save goes into the unit's history."""
     if kind in content.KINDS:
         return content.save(mod_name, kind, d)
+    for k in ("locked", "helpers", "history"):
+        d.pop(k, None)
+    with w.LOCK:
+        before = w.load_mod(mod_name)
+        pre = guard.kit_state(kind, d)
+        _save(mod_name, kind, d)
+        after = w.load_mod(mod_name)
+        eid = d.get("group") if kind == "skill" else d.get("id")
+        found = guard.problems(before, after, pre, kind, d)
+        if found and not force:
+            guard.write_back(mod_name, before, after)
+            return {"ok": True, "blocked": True, "problems": found, "id": eid}
+        guard.record(mod_name, kind, eid, before, after)
+        res = w.check_mod(mod_name)
+        res["problems"] = found + res["problems"]
+        res["id"] = eid
+        return res
+
+
+def _save(mod_name, kind, d):
     with w.LOCK:
         mod = w.load_mod(mod_name)
         if kind == "unit":
             _save_combos(mod, d)
             row = w.coerce_row("gun", models.doll_row(w, d, _base_row("gun", d)))
+            up = _save_upgrade(mod, mod_name, d, row) if row["id"] < models.MOD_OFFSET else None
             w.own_texts("gun", row, {"name": d.get("name", ""), "en_introduce": d.get("intro", ""),
                                      "extra": d.get("credits", "")}, mod)
             _save_row(mod, mod_name, "gun", row, d.get("copy"))
-            w.set_grant(mod, "guns", row["id"], dict(GRANT_DOLL, id=row["id"]) if d.get("give") else None)
+            grant = GRANT_UPGRADED if up else GRANT_DOLL
+            w.set_grant(mod, "guns", row["id"], dict(grant, id=row["id"]) if d.get("give") else None)
+        elif kind == "equip":
+            base = _base_row("equip", d)
+            gun = w.world_index("gun")
+            text = w.world_text()
+            names = {int(g): w.text_of(text, (gun.get(str(g)) or {}).get("name")) for g in d.get("dolls") or []}
+            for g in d.get("dolls") or []:      # dolls of this mod: their names as saved
+                stored = _stored(mod, "gun", g)
+                if stored:
+                    names[int(g)] = mod["meta"]["text"].get(str(stored.get("name")), names[int(g)])
+            row, desc = models.equip_row(w, d, base, names)
+            row = w.coerce_row("equip", row)
+            w.own_texts("equip", row, {"name": d.get("name", ""), "description": desc, "equip_introduction": d.get("intro", "")}, mod)
+            _save_row(mod, mod_name, "equip", row, d.get("copy"))
+            for g in models._ints(row.get("fit_guns")):
+                _open_slot(mod, mod_name, g, int(row.get("category") or 0), int(row.get("type") or 0))
+            n = int(d.get("give") or 0)
+            w.set_grant(mod, "equips", row["id"], {"id": row["id"], "count": n} if n else None)
+        elif kind == "fairy":
+            _save_fairy(mod, mod_name, d)
+        elif kind == "hoc":
+            _save_hoc(mod, mod_name, d)
         elif kind == "sangvis":
             base = _base_row("sangvis", d)
             row, res = models.sangvis_rows(w, d, base, _resolution_of(base))
@@ -309,6 +475,8 @@ def save(mod_name, kind, d):
         elif kind == "enemy":
             row = w.coerce_row("enemy_character_type", models.enemy_row(d, _base_row("enemy_character_type", d), w))
             w.own_texts("enemy_character_type", row, {"name": d.get("name", ""), "character": d.get("name", "")}, mod)
+            if d.get("index") is not None:
+                _save_index(mod, mod_name, row, d["index"], d.get("name") or "")
             _save_row(mod, mod_name, "enemy_character_type", row, d.get("copy"))
         elif kind == "ally":
             base = _base_row("ally_team", d)
@@ -424,9 +592,120 @@ def save(mod_name, kind, d):
         else:
             raise KeyError(kind)
         w.save_mod(mod_name, mod)
-        res = w.check_mod(mod_name)
-        res["id"] = d.get("group") if kind == "skill" else d.get("id")
-        return res
+
+
+def _fairy_own_map(mod, row):
+    """(level rows, buff row) of the map skill this mod made for a fairy row, else None."""
+    skill = str(row.get("skill_id") or "")
+    if not mod or not skill.startswith("*"):
+        return None
+    group = int(skill[1:] or 0)
+    rows = sorted((r for r in mod["tables"].get("mission_skill_config", []) if int(r.get("skill_group_id") or 0) == group),
+                  key=lambda r: int(r.get("level") or 0))
+    if not rows:
+        return None
+    idx = w.world_index("mission_skill_config")
+    full = [idx[str(r["id"])] for r in rows if str(r["id"]) in idx]
+    buff_ids = [x for x in models._ints(full[-1].get("mission_buff_add"))[::2]] if full else []
+    mine = {int(b["id"]) for b in mod["tables"].get("mission_buff_config", [])}
+    buff = next((w.world_index("mission_buff_config")[str(b)] for b in buff_ids if b in mine), None)
+    return (full, buff) if full and buff else None
+
+
+def _drop_fairy_map(mod, own):
+    if not own:
+        return
+    rows, buff = own
+    w.put_rows(mod, "mission_skill_config", [], remove_keys=[r["id"] for r in rows])
+    w.put_rows(mod, "mission_buff_config", [], remove_keys=[buff["id"]])
+    for r in rows:
+        for f in w.TEXT_FIELDS["mission_skill_config"]:
+            mod["meta"]["text"].pop(w.text_key("mission_skill_config", f, r["id"]), None)
+    for f in w.TEXT_FIELDS["mission_buff_config"]:
+        mod["meta"]["text"].pop(w.text_key("mission_buff_config", f, buff["id"]), None)
+
+
+def _free_map_group():
+    used = {int(r["skill_group_id"]) for r in w.world_table("mission_skill_config")}
+    for name in w.all_mod_names():
+        used |= {int(r.get("skill_group_id") or 0) for r in w.load_mod(name)["tables"].get("mission_skill_config", [])}
+    g = models.FAIRY_MAP_FROM
+    while g in used:
+        g += 1
+    return g
+
+
+def _save_fairy(mod, mod_name, d):
+    base = _base_row("fairy", d)
+    stored = _stored(mod, "fairy", d["id"])
+    own = _fairy_own_map(mod, w.world_index("fairy").get(str(d["id"])) or {}) if stored else None
+    group = None
+    if d.get("skill_kind") == "own_map":
+        m = d.get("map") or {}
+        if own:
+            group, buff_id = int(own[0][0]["skill_group_id"]), int(own[1]["id"])
+        else:
+            group, buff_id = _free_map_group(), w.free_ids("mission_buff_config", start=models.FAIRY_BUFF_FROM)[0]
+        tpl = [r for r in w.world_table("mission_skill_config") if r["skill_group_id"] == models.FAIRY_MAP_TEMPLATE]
+        tpl_buff = w.world_index("mission_buff_config")[str(models._ints(tpl[0]["mission_buff_add"])[0])]
+        rows, buff = models.fairy_map_rows(m, group, buff_id, tpl, tpl_buff)
+        rows = [w.coerce_row("mission_skill_config", r) for r in rows]
+        buff = w.coerce_row("mission_buff_config", buff)
+        text = {"name": m.get("name") or d.get("name") or "", "description": m.get("description") or ""}
+        w.own_texts("mission_skill_config", rows[-1], dict(text, lvup_description=""), mod)
+        for r in rows[:-1]:
+            for f in ("name", "description", "lvup_description"):
+                r[f] = rows[-1][f]
+        w.own_texts("mission_buff_config", buff, text, mod)
+        _drop_fairy_map(mod, own)
+        w.put_rows(mod, "mission_skill_config", [w.stored_row("mission_skill_config", r, t["id"], mod_name) for r, t in
+                                                 zip(rows, sorted(tpl, key=lambda r: r["level"]))])
+        w.put_rows(mod, "mission_buff_config", [w.stored_row("mission_buff_config", buff, tpl_buff["id"], mod_name)])
+    else:
+        _drop_fairy_map(mod, own)
+    row = w.coerce_row("fairy", models.fairy_row(w, d, base, group))
+    w.own_texts("fairy", row, {"name": d.get("name", ""), "description": d.get("quote", ""), "introduce": d.get("intro", "")}, mod)
+    _save_row(mod, mod_name, "fairy", row, d.get("copy"))
+    w.set_grant(mod, "fairies", row["id"], dict(GRANT_MAX, id=row["id"]) if d.get("give") else None)
+
+
+def _save_hoc(mod, mod_name, d):
+    base = _base_row("squad", d)
+    row = w.coerce_row("squad", models.hoc_row(w, d, base))
+    name = d.get("name", "")
+    w.own_texts("squad", row, {"name": name, "en_name": name, "introduce": d.get("intro", "")}, mod)
+    _save_row(mod, mod_name, "squad", row, d.get("copy"))
+    hid = row["id"]
+    if not any(int(c["squad_id"]) == hid for c in w.world_table("squad_chip")):
+        # a new HOC gets copies of its template's chips (each HOC has its own)
+        src = int(d.get("copy") or base["id"])
+        chips = [c for c in w.world_table("squad_chip") if int(c["squad_id"]) == src]
+        new = [w.coerce_row("squad_chip", dict(c, id=hid * 1000 + i + 1, squad_id=hid)) for i, c in enumerate(chips)]
+        w.put_rows(mod, "squad_chip", [w.stored_row("squad_chip", n, c["id"], mod_name) for n, c in zip(new, chips)])
+    w.set_grant(mod, "squads", hid, dict(GRANT_MAX, id=hid) if d.get("give") else None)
+
+
+def _save_upgrade(mod, mod_name, d, row):
+    """Save or remove a doll's Neural Upgrade row (id + 20000) and set the doll's upgrade cost.
+    A game doll's own upgrade can be changed but not removed. Returns the upgrade row or None."""
+    uid = row["id"] + models.MOD_OFFSET
+    current = w.world_index("gun").get(str(uid))
+    in_game = str(uid) in {str(r["id"]) for r in w.base().table("gun")}
+    up = d.get("upgrade")
+    if not up:
+        if current is not None and not in_game:
+            w.put_rows(mod, "gun", [], remove_keys=[str(uid)])
+            for f in w.TEXT_FIELDS["gun"]:
+                mod["meta"]["text"].pop(w.text_key("gun", f, uid), None)
+            row["mindupdate_consume"] = ""
+        return None
+    urow = w.coerce_row("gun", models.upgrade_row(w, d, up, dict(current) if current else dict(row)))
+    w.own_texts("gun", urow, {"name": d.get("name", ""), "en_introduce": up.get("intro") or d.get("intro", ""),
+                              "extra": d.get("credits", "")}, mod)
+    _save_row(mod, mod_name, "gun", urow, None if current else row["id"])
+    if not str(row.get("mindupdate_consume") or "").strip():
+        row["mindupdate_consume"] = models.MOD_COST
+    return urow
 
 
 def _save_combos(mod, d):
@@ -482,9 +761,24 @@ def delete(mod_name, kind, eid):
         if kind == "unit":
             mod = w.load_mod(mod_name)
             _save_combos(mod, {"id": eid, "combos": []})
+            uid = int(eid) + models.MOD_OFFSET
+            if int(eid) < models.MOD_OFFSET and _stored(mod, "gun", uid) is not None:
+                w.put_rows(mod, "gun", [], remove_keys=[str(uid)])
+                for f in w.TEXT_FIELDS["gun"]:
+                    mod["meta"]["text"].pop(w.text_key("gun", f, uid), None)
             w.save_mod(mod_name, mod)
             import art
             art.remove(mod_name, {"id": eid, "model": art.custom_art.new_code(eid), "slot": "all"})
+        if kind == "fairy":
+            mod = w.load_mod(mod_name)
+            stored = _stored(mod, "fairy", eid)
+            if stored:
+                _drop_fairy_map(mod, _fairy_own_map(mod, w.world_index("fairy").get(str(eid)) or {}))
+                w.save_mod(mod_name, mod)
+        if kind == "hoc":
+            mod = w.load_mod(mod_name)
+            mod["tables"]["squad_chip"] = [c for c in mod["tables"].get("squad_chip", []) if int(c["id"]) // 1000 != int(eid)]
+            w.save_mod(mod_name, mod)
         res = w.delete_entity(mod_name, kind, eid)
         if kind == "sangvis":
             mod = w.load_mod(mod_name)

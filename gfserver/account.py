@@ -15,8 +15,8 @@ Reply formats (from the client's handlers):
   Index/heartBeat         {} (every key guarded: time, max_time, status, play_start, play_end,
                           is_legal_holidays: play-time limits, unused offline)  RequestHeartPackage
   Index/setMailLock "1"   (mail itself: quests.py)
-APPROXIMATION: the natural regen rate and cap are server-side; GF's commonly cited 3/3/3/1 every
-3 minutes is used, stopping at a cap that grows with commander level (REGEN_CAP_*).
+Natural regen: 3 manpower, ammo and rations and 1 part every 3 minutes (the profile screen's text), also while
+away (applied at login), up to the client's own limit (regen_cap, Data.GetRecoverResourceLimit).
 """
 import json
 import logging
@@ -30,7 +30,18 @@ log = logging.getLogger(__name__)
 
 REGEN_INTERVAL = 180
 REGEN_AMOUNT = {"mp": 3, "ammo": 3, "mre": 3, "part": 1}
-REGEN_CAP_BASE, REGEN_CAP_PER_LEVEL = 30000, 100
+
+
+def regen_cap(level):
+    """The profile screen's Resource Limit (Data.GetRecoverResourceLimit): floor((lv + 28)^1.9 * 5 / 100) * 100 up to
+    level 155, then (lv + 344) * 200 (114600 at level 229). The client works in single precision."""
+    import math
+    import struct
+    lv = int(level or 1)
+    if lv > 155:
+        return (lv + 344) * 200
+    f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+    return math.floor(f32(f32(f32(math.pow(f32(lv + 28), f32(1.9))) * 5) / 100)) * 100
 
 
 def _obj(value):
@@ -129,7 +140,7 @@ def recover_resource(state, body, now=None):
     now = int(now or time.time())
     last = int(ui.get("last_recover_time") or now)
     ticks = max(0, (now - last) // REGEN_INTERVAL)
-    cap = REGEN_CAP_BASE + REGEN_CAP_PER_LEVEL * int(ui.get("lv") or 1)
+    cap = regen_cap(ui.get("lv"))
     reply = {}
     for res, per in REGEN_AMOUNT.items():
         have = int(ui.get(res) or 0)
@@ -256,11 +267,31 @@ def spare_rename(state, body):
     return {"name": name}
 
 
-def list_todo(state, body):
-    """Index/listTodo: the home screen's to-do summary; every key is guarded
-    (RequestGameTourGuidInfo), so only the career grades from Index/Quest are sent."""
-    from . import quests
-    return {"career_quest_grade": quests.quest_info(state, body)["career_quest_grade"]}
+def list_todo(state, body, now=None):
+    """Index/listTodo: the home screen's to-do list (list_to_do rows; RequestGameTourGuidInfo reads each key only
+    when present): the career grades from Index/Quest, the theater's assaults left ("theater": {"ap"}), the chess
+    tickets ("chess": {"ticket_daily_num", "ticket_daily_refresh_time"}), the open skin pools ("gasha": [{"name",
+    "start_time", "end_time"}]), the carnival's tasks not yet done ("carnival": {"task_num"}), each Coalition
+    recruitment's last refresh ("sangvis_gasha": [{"gasha_id", "last_refresh_time"}]) and recover_bp_and_item603 0,
+    as in the live reply (packet log of 2026-12-01). APPROXIMATION: event_prize_level (event point milestones) is
+    left out, and that carnival task_num counts the tasks not yet done is inferred."""
+    from . import carnival, chess, gashapon, quests, theater
+    now = int(now or time.time())
+    out = {"career_quest_grade": quests.quest_info(state, body)["career_quest_grade"]}
+    event = theater._current_event(state)
+    if event:
+        out["theater"] = {"ap": theater._ap(theater._season(state, event), event, now)}
+    info = chess.index(state, {}, now)["chess_info"]
+    out["chess"] = {k: info[k] for k in ("ticket_daily_num", "ticket_daily_refresh_time")}
+    out["gasha"] = [{"name": str(a.get("name") or ""), "start_time": int(a.get("start_time") or 0),
+                     "end_time": int(a.get("end_time") or 0)} for a in gashapon._pools(now).values()]
+    row, ev = carnival.check(state, now)
+    if row is not None:
+        out["carnival"] = {"task_num": sum(1 for t in carnival._open_tasks(row, now) if t["id"] not in ev["tasks"])}
+    out["sangvis_gasha"] = [{"gasha_id": str(g), "last_refresh_time": str(r.get("last_refresh_time") or 0)}
+                            for g, r in sorted((state.get("_sangvis_gasha") or {}).items(), key=lambda x: int(x[0]))]
+    out["recover_bp_and_item603"] = 0
+    return out
 
 
 def mall_buy(state, body):
@@ -636,9 +667,10 @@ EXPLORE_MAIL_END = 2100000000     # the live mails' end_time
 # Auto mode (setTeam is_auto) starts the next run when one ends, while the Loot Rack has room and the time type's
 # resources are there (ExploreData$$GetNextAutoStartTime). The rack (establish 803) holds parameter_1 "<final>,<midway>"
 # reward mails (ExploreData$$GetFinalRewardSlot / GetMidwayRewardSlot). Runs chain from each one's end time, so
-# they go on while the player is away; full completion slots stop them until the mails are claimed
-# (ExploreRewardStorage$$get_isFull), and finds beyond the midway slots are lost.
-# APPROXIMATION: one midway mail per find, and dropping finds when the midway slots are full.
+# they go on while the player is away, until both the completion and the midway slots are full (the client's own
+# check, ExploreRewardStorage$$get_isFull, looks at the completion slots only); then they wait until mails are
+# claimed. A reward with its slots full is lost.
+# APPROXIMATION: one midway mail per find, and dropping rewards when their slots are full.
 LOOT_RACK = "803"
 
 
@@ -660,7 +692,8 @@ def _can_auto(state, e):
         return False
     tt = _time_types().get(int(e.get("time_type") or 1)) or _time_types()[1]
     ui = state["user_info"]
-    return (_rack_held(state) < _rack_slots(state)
+    room = any(_rack_held(state, k) < _rack_slots(state, k) for k in EXPLORE_MAILS)
+    return (room
             and all(int(ui.get(res) or 0) >= int(tt.get(res) or 0) for res in ("mp", "ammo", "mre", "part")))
 
 
@@ -671,9 +704,8 @@ def explore_settle(state, now=None):
     e = _explore(state)
     while (run := e.get("run")) and now >= run["end_time"]:
         main, finds = _explore_rewards(run)
-        room = _rack_slots(state, EXPLORE_MAILS[1]) - _rack_held(state, EXPLORE_MAILS[1])
-        for kind, title, pkg in [(EXPLORE_MAILS[0], "探索结束奖励", main)] + [(EXPLORE_MAILS[1], "探索途中奖励", f)
-                                                                       for f in finds[:max(0, room)]]:
+        done_room, mid_room = (_rack_slots(state, k) - _rack_held(state, k) for k in EXPLORE_MAILS)
+        for kind, title, pkg in ([(EXPLORE_MAILS[0], "探索结束奖励", main)] if done_room > 0 else []) +                 [(EXPLORE_MAILS[1], "探索途中奖励", f) for f in finds[:max(0, mid_room)]]:
             quests.send_mail(state, kind, 0, title, pkg, now=run["end_time"])["end_time"] = EXPLORE_MAIL_END
         e.pop("run", None)
         quests.record(state, "explore")
@@ -1176,6 +1208,56 @@ def kalina_level_up(state, body):
         level += 1
         k["level"], k["last_favor"] = str(level), str(k.get("favor") or 0)
     return {"level": level}
+
+
+# Kalina's Daily Gift of Thanks: one mail a day at login, a prize row named prize-10000301
+# (ids 301-378, 1011-1080). Each kind (resources, contracts, coins, cores, data items ...) is a run of rows
+# growing in size. APPROXIMATION: live picks server-side by her level with a table we lack; here a random
+# kind, and the step in it by her level out of the top one.
+KALINA_GIFT_TITLE = "Kalina's Daily Gift of Thanks"
+KALINA_GIFT_TEXT = ("Dear Commander, \n Thanks so much for taking care of me. Here's a small gift. I hope you'll "
+                    "like it, and good luck with your work today!\n\n Your keen Logistics Officer\n Kalina")
+KALINA_GIFT_IDS = list(range(301, 379)) + list(range(1011, 1081))
+
+
+def _gift_kinds():
+    """{kind: [prize rows smallest first]}; the kind is the reward field plus its item id."""
+    from . import quests
+    rows = quests.prizes()
+    kinds = {}
+    for pid in KALINA_GIFT_IDS:
+        r = quests._reward(rows.get(pid, {}))
+        if not r:
+            continue
+        key = ",".join(sorted(k + (":" + ",".join(p.split("-")[0] for p in str(v).split(","))
+                                   if isinstance(v, str) else "") for k, v in r.items()))
+        kinds.setdefault(key, []).append((_gift_size(r), pid))
+    return {k: [pid for _, pid in sorted(v)] for k, v in kinds.items()}
+
+
+def _gift_size(reward):
+    return sum(int(v) if not isinstance(v, str) else sum(int(p.split("-")[-1]) for p in v.split(","))
+               for v in reward.values())
+
+
+def kalina_gift(state, now=None, rng=random):
+    """Today's gift mail, once a day (_kalina_gift_day: the server day it was sent)."""
+    from . import paid_shop, quests, stc
+    now = int(now or time.time())
+    day = paid_shop._day(now)
+    if state.get("_kalina_gift_day") == day:
+        return None
+    kinds = _gift_kinds()
+    if not kinds:
+        return None
+    state["_kalina_gift_day"] = day
+    top = max(int(r["level"]) for r in stc.catch("kalina_favor_info")) or 1
+    level = int((state.get("kalina_with_user_info") or {}).get("level") or 1)
+    steps = kinds[rng.choice(sorted(kinds))]
+    pid = steps[min(len(steps) - 1, round(max(0, level - 1) * (len(steps) - 1) / max(1, top - 1)))]
+    mail = quests.send_mail(state, 5, pid, KALINA_GIFT_TITLE, quests._reward(quests.prizes()[pid]), now)
+    mail["content"] = KALINA_GIFT_TEXT
+    return mail
 
 
 # Cafe collection (catchdata coffeeshop_comic / coffeeshop_pv: cost "<item>-<n>;...", prize_id).
@@ -2005,6 +2087,7 @@ def rank(state, body, now=None):
              "user_level": int(ui.get("lv") or 1), "server_name": "", "server_id": 0, "last_time": now,
              "headpic_id": int(card.get("headpic_id") or 0), "frame_id": int(card.get("frame_id") or 0),
              "score": str(_activity_score(state, body.get("rank_id")))}
+    entry["sum_pt"] = entry["score"]        # the Theater ranking reads sum_pt (TheaterRankingUIController$$AnalysisTotalRankData)
     board = _live_board(state, body, entry, now)
     if board is not None:
         return board

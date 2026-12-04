@@ -537,7 +537,7 @@ def start_mission(state, body, rng=random):
     if m.get("squads"):
         reply["squad_info"] = _squad_info(m)
     if m["vehicle_pos"]:
-        # an object, not a string like squad_info: the client reads it with readAction false, and
+        # an object: the client reads it with readAction false, and
         # DeploymentVehicleTeamController$$Init throws for a spot's vehicle that isn't listed here
         reply["vehicle_info"] = {vid: {"id": int(vid), "atk_building_next_turn": 0, "battleskill_switch": True}
                                  for vid in m["vehicle_pos"]}
@@ -551,6 +551,12 @@ def start_mission(state, body, rng=random):
         reply["ally_instance_info"] = {iid: _ally_json(m, a) for iid, a in m["allies"].items()}
     if is_night(mid):
         reply["night_spots"] = [{"spot_id": s["spot_id"], "belong": s["belong"]} for s in spot_list]
+        # the client draws night enemies from night_enemy only (spot_act_info alone leaves the
+        # spot empty, recorded live 2026-11-27: both carry each enemy in sight at the start)
+        seen = [s for s in _enemy_spots(m) if any(x["spot_id"] == s["spot_id"] and str(x["enemy_instance_id"]) != "0"
+                                                  for x in reply["spot_act_info"])]
+        if seen:
+            reply["night_enemy"] = [_night_entry(s, s["spot_id"], s["spot_id"]) for s in seen]
         _enemy_instances(m, reply, {x["enemy_instance_id"] for x in reply["spot_act_info"]})
     if put_out:
         _corridor_markers(m)
@@ -738,7 +744,7 @@ def resume_info(state):
     def text(value):
         return json.dumps(value, separators=(",", ":"))
     if m.get("squads"):
-        act["squad_info"] = _squad_info(m)
+        act["squad_info"] = text(_squad_info(m))
     if m.get("vehicle_pos"):
         atk = m.get("vehicle_atk") or {}
         act["vehicle_info"] = text({vid: {"id": int(vid), "atk_building_next_turn": int(atk.get(str(vid)) or 0),
@@ -1090,13 +1096,24 @@ def _win_types():
     return {int(r["id"]): r for r in stc.table("mission_win_type_config")}
 
 
-def win_spots(mid):
-    """Spots that must all be ours to win: win_spot_id, else the spots of "occupy" (1101)
-    win conditions, else every enemy HQ on the map."""
+def _alternative(mid, field, group):
+    """A mission field for one ";" alternative of mission.type: when the field lists as many ";"
+    parts as there are alternatives, they go together (10106: type "1;2", win_spot_id "7239;0",
+    boss_team_id "2152;0", drop_mission_key "0,0,101061;0,0,101062"); else the whole field."""
+    text = str(_missions().get(mid, {}).get(field) or "")
+    parts = text.split(";")
+    if group is None or len(parts) != len(win_groups(mid)) or len(parts) < 2:
+        return text
+    return parts[group]
+
+
+def win_spots(mid, group=None):
+    """Spots that must all be ours to win: win_spot_id (of the alternative `group`, see
+    _alternative), else the spots of "occupy" (1101) win conditions, else every enemy HQ on the map."""
     row = _missions().get(mid, {})
     on_map = _spot_types(mid)
     # a win_spot_id that is not on the map (59, 10045, 10386) could never be held: ignored
-    spots = [s for s in _ids(row.get("win_spot_id")) if s in on_map]
+    spots = [s for s in _ids(_alternative(mid, "win_spot_id", group)) if s in on_map]
     if not spots:
         for wid in _ids(row.get("win_type")):
             cond = _win_types().get(wid)
@@ -1204,15 +1221,29 @@ def _item_row(state, iid):
     return row
 
 
-def _drop_keys(state, mid):
-    """A win's key and item drops; returns ({key: total}, {item: total}) for what changed."""
+def _branch_drops(row, group):
+    """drop_mission_key of a branching map (branch_next_mission_id): only the ";" group of the win
+    condition met, at the same place as its mission.type / win_type alternative. Recorded in
+    Continuum Turbulence (2026-11-28/29): each first clear dropped one key, the one of the goal
+    reached (10106 reached 7239, type 1: 101061 -> 10108; 10130 type "1;101;2": 1013002 -> 10149;
+    10138 won by win_type 260900, the first of "260900|260901": 10143)."""
+    text = str(row.get("drop_mission_key") or "")
+    parts = text.split(";")
+    if group is None or len(parts) < 2 or not str(row.get("branch_next_mission_id") or "").strip("0, "):
+        return text
+    return parts[group] if group < len(parts) else text
+
+
+def _drop_keys(state, mid, group=None):
+    """A win's key and item drops; returns ({key: total}, {item: total}) for what changed. group:
+    the win alternative met (_won_by), which picks a branching map's key."""
     row = _missions().get(int(mid), {})
     once = str(row.get("reset_drop_key_once") or "0").strip() not in ("", "0")
     held = state.setdefault("mission_key_with_user_info", {})
     if not isinstance(held, dict):
         held = state["mission_key_with_user_info"] = {}
     keys, items = {}, {}
-    for key, n in _drops(row.get("drop_mission_key")):
+    for key, n in _drops(_branch_drops(row, group)):
         have = int(held.get(key) or 0)
         if once and have:
             continue
@@ -1403,14 +1434,14 @@ def _targets_held(m, reach=False):
     """Every win spot ours. Taken spots change hands at the end of our turn, so a capture wins at
     endTurn (recorded: map 2 twice, 90038's 1101 "80546" at endTurn, not on the move onto it); a
     reach goal (1) counts an echelon standing there."""
-    targets = win_spots(m["mission_id"])
+    targets = win_spots(m["mission_id"], m.get("_goal_group"))
     standing = _echelon_spots(m) if reach else set()
     return bool(targets) and all(t in standing or (_spot_of(m, t) or {}).get("belong") == BELONG_OURS
                                  for t in targets)
 
 
-def _boss_teams(mid):
-    return set(_ids(_missions().get(mid, {}).get("boss_team_id"))) - {0}
+def _boss_teams(mid, group=None):
+    return set(_ids(_alternative(mid, "boss_team_id", group))) - {0}
 
 
 def _goal_met(m, goal):
@@ -1420,7 +1451,7 @@ def _goal_met(m, goal):
         # story maps among them, which are won by taking the enemy HQ
         return not _enemy_spots(m) or _targets_held(m)
     if goal == 4:       # destroy the boss team
-        bosses = _boss_teams(m["mission_id"])
+        bosses = _boss_teams(m["mission_id"], m.get("_goal_group"))
         return bool(m.get("boss_killed")) or (bool(bosses) and bool(m.get("boss_seen")) and
                                               not any(int(s["enemy_team_id"]) in bosses for s in _enemy_spots(m)))
     if goal == 11:      # survive win_turn turns (checked when a new turn starts)
@@ -1502,6 +1533,17 @@ def _repair_uses(mid):
     return out
 
 
+@lru_cache(maxsize=None)
+def _crate_uses(mid):
+    """Supply points (type 5) usable more than once: spot.durability "<resupplies>" (the stc's are 1; 99 unlimited)."""
+    out = {}
+    for r in _spots_by_mission().get(mid, []):
+        n = str(r.get("durability") or "").split(",")[0].strip()
+        if int(r["type"]) == SPOT_CRATE and n.isdigit() and 1 < int(n) <= 99:    # (two game nodes have 999, 99031)
+            out[int(r["id"])] = 10 ** 9 if int(n) == 99 else int(n)
+    return out
+
+
 def _types_now(m):
     """The map's spot types as they are now: the stc's, with the picked supply point (_pick_rally),
     the map's own crate nodes (type 5) that were used as normal ones (see score_rule field 7), and
@@ -1509,8 +1551,9 @@ def _types_now(m):
     repairs are used up it becomes a normal node, worth only 1,000 at the end")."""
     types = dict(_spot_types(m["mission_id"]))
     uses = _repair_uses(int(m["mission_id"]))
+    supplies = _crate_uses(int(m["mission_id"]))
     for sp in m["spots"]:
-        if types.get(int(sp["spot_id"])) == SPOT_CRATE and int(sp.get("supply_count") or 0) > 0:
+        if types.get(int(sp["spot_id"])) == SPOT_CRATE and int(sp.get("supply_count") or 0) >= supplies.get(int(sp["spot_id"]), 1):
             types[int(sp["spot_id"])] = SPOT_NORMAL
         left = uses.get(int(sp["spot_id"]))
         if left is not None and int(sp.get("fix_count") or 0) >= left:
@@ -2214,9 +2257,17 @@ def _won_by(m):
     if groups is not None and not any(SCORE_GOAL in g for g in win_groups(m["mission_id"])):
         # (a score map ends on its turn limit, _check_loss, whatever its win_type says)
         held = {cid: _win_condition(m, cid) for cid in {c for g in groups for c in g}}
-        return next((g for g in groups if all(held[c] for c in g)), None)
-    if any(all(_goal_met(m, g) for g in group) for group in win_groups(m["mission_id"])):
-        return []
+        met = next((i for i, g in enumerate(groups) if all(held[c] for c in g)), None)
+        m["won_group"] = met
+        return None if met is None else groups[met]
+    for i, group in enumerate(win_groups(m["mission_id"])):
+        m["_goal_group"] = i
+        try:
+            if all(_goal_met(m, g) for g in group):
+                m["won_group"] = i
+                return []
+        finally:
+            m.pop("_goal_group", None)
     return None
 
 
@@ -2301,13 +2352,13 @@ def _win(state, m, reply, won=None):
     quests.record(state, "mission")
     quests.record(state, "mission_win")
     from . import gray_zone
-    gray_zone.on_mission_win(state, m["mission_id"])          # a Gray Zone cell's mission
+    gray_pt = gray_zone.on_mission_win(state, m["mission_id"])     # a Gray Zone cell's mission: (item, points)
     rec["bestrank"] = str(max(int(rec["bestrank"] or 0), rank))
     rec["medal1"] = "1"
     silver = silver_medal(m, rank)
     if silver:
         rec["medal4"] = "1"
-    keys, items = _drop_keys(state, m["mission_id"])
+    keys, items = _drop_keys(state, m["mission_id"], m.get("won_group"))
     opened = _open_next(state, row)
     opened.update(_open_by_keys(state, keys, items))
     _close_missions(state, row)
@@ -2332,6 +2383,10 @@ def _win(state, m, reply, won=None):
     doll = _clear_drop(state, m["mission_id"])      # any rank (recorded: A-rank 0-2 clears dropped one)
     if doll:
         reply["mission_win_result"].setdefault("reward_gun", []).append(doll)
+    if gray_pt:
+        # the cell's points, as the live reply lists them (packet log of 2026-12-01)
+        reply["mission_win_result"].setdefault("reward_item", []).append({"item_id": gray_pt[0], "item_num": str(gray_pt[1])})
+        gray_zone.note_drops(state, [d["gun_id"] for d in reply["mission_win_result"].get("reward_gun") or []])
     _end_heal(state, m)
     state.pop("_mission", None)
     return reply
@@ -2934,7 +2989,8 @@ def _team_move(state, body):
     if (_swap(m, src, dst, "team", team) or _swap_hostage(m, src, dst, team, body)
             or _swap_mixed(state, m, src, dst, "team", team, body)):
         return _reveal(state, m, _effect_keys(m, {"ap": int(m.get("ap") or 0), "type5_score": 0}))
-    cost = _move_cost(m, "team", team)
+    engaging = _hostile_here(m, dst)
+    cost = 0 if _rule_free_move(m, "team", team, engaging) else _move_cost(m, "team", team)
     _count_move(m, "team", team, at=dst["spot_id"])
     m["ap"] = max(0, int(m.get("ap") or 0) - cost)
     reply = {"ap": m["ap"], "type5_score": 0}
@@ -2942,7 +2998,9 @@ def _team_move(state, body):
         src["team_id"] = "0"
     m["team_pos"][team] = dst["spot_id"]
     dst["team_id"] = team
-    if _hostile_here(m, dst):
+    _rule_after_move(m, "team", team, engaging)
+    _spot_auras(m)
+    if engaging:
         # the client fights here now and reports the outcome with Mission/battleFinish
         # (on a night map the enemy may only now come into sight: night_enemy shows it here)
         m["pending_battle"] = {"team": team, "spot": dst["spot_id"], "from": src["spot_id"] if src else ""}
@@ -4077,6 +4135,7 @@ def _live_spawn_rules(mid):
     shipped stc, so what a map spawns is known only from what was seen on it: each team seen on a
     spot on a turn, at the rate of the runs that reached that turn."""
     seen = _live_spawn_seen(mid)
+    blocked = _blocked_turns(seen)
     grouped = {}
     for spot, turn, team, n in seen.get("grow", []):
         grouped.setdefault((spot, turn), {})[team] = n
@@ -4084,7 +4143,8 @@ def _live_spawn_rules(mid):
     for (spot, turn), teams in sorted(grouped.items()):
         # runs that reached this enemy turn (logs imported before enemy_turns: runs that reached the turn)
         reached = (seen.get("enemy_turns") or seen.get("turns") or {}).get(str(turn))
-        runs = max(int(reached or 0), sum(teams.values()))
+        # turns the heliport was ours or taken don't count against it
+        runs = max(int(reached or 0) - blocked.get((int(spot), int(turn)), 0), sum(teams.values()))
         rules.append({"spot": spot, "from_turn": turn, "to_turn": turn, "chance": 100 * sum(teams.values()) / runs,
                       "teams": [{"team": t, "weight": n} for t, n in sorted(teams.items())]})
     grouped = {}
@@ -4139,16 +4199,30 @@ def _spawn_pool(mid, spot):
     return [{"team": t, "weight": n} for t, n in sorted(pool.items())]
 
 
+def _blocked_turns(seen):
+    """{(spot, enemy turn): runs in which that heliport couldn't spawn} (recordings' "blocked")."""
+    return {(int(s), int(t)): int(n) for s, t, n in seen.get("blocked") or []}
+
+
 def _fallback_spawn_rules(mid):
     seen = _live_spawn_seen(mid)
-    reached = [int(t) for t in (seen.get("enemy_turns") or seen.get("turns") or {})]
+    turns = seen.get("enemy_turns") or seen.get("turns") or {}
+    reached = [int(t) for t in turns]
     first = max(reached) + 1 if reached else 1
     types = _spot_types(mid)
+    blocked, grew = _blocked_turns(seen), {(int(g[0]), int(g[1])) for g in seen.get("grow", [])}
     rules = []
     for sid in sorted(s for s, t in types.items() if t == SPOT_HELIPORT):
         teams = _spawn_pool(mid, sid)
-        if teams:
-            rules.append({"spot": sid, "from_turn": first, "chance": FALLBACK_SPAWN_CHANCE, "teams": teams})
+        if not teams:
+            continue
+        # a recorded turn on which the heliport was never free (ours, or something on it) says
+        # nothing about it: it spawns as on an unrecorded turn. Free and empty-handed means it can't.
+        if "blocked" in seen:
+            for t in sorted(reached):
+                if (sid, t) not in grew and int(turns.get(str(t)) or 0) - blocked.get((sid, t), 0) <= 0:
+                    rules.append({"spot": sid, "from_turn": t, "to_turn": t, "chance": FALLBACK_SPAWN_CHANCE, "teams": teams})
+        rules.append({"spot": sid, "from_turn": first, "chance": FALLBACK_SPAWN_CHANCE, "teams": teams})
     return rules
 
 
@@ -4520,6 +4594,7 @@ def start_turn(state, body, rng=random):
     reply.update(_kill_counts(m))
     _sandtable_turn(m)
     hurts = _expire_effects(state, m)
+    _rule_turn(m)
     hurts += _turn_triggers(state, m)
     if hurts:
         reply["fairy_skill_return"] = {"mission_hurt": hurts}
@@ -5552,9 +5627,10 @@ def _free_repair_spot(m, spot):
 #
 # A HOC deployed on the map is a "squad team" with an instance id (m["squads"]: instance ->
 # {"squad": squad_with_user_id, "spot", "switch"}); spots list theirs in squad_instance_ids.
-# startMission sends them as squad_info, a JSON *string* {"<instance>": {"squad_instance_id",
-# "squad_id", "battleskill_switch", "attack_next_turn", "belong", "life"}}
-# (MissionAction$$ReadSquadTeam, SquadTeam$$.ctor). HOC do not fight on the map here: their
+# startMission sends them as squad_info, an object {"<instance>": {"squad_instance_id", "squad_id",
+# "belong", "battleskill_switch", "attack_next_turn", "against_force_life"}} as live does (a string there
+# throws in MissionAction$$ReadSquadTeam and the map never opens); the login's mission_act_info carries the
+# same as a JSON string (SquadTeam$$.ctor). HOC do not fight on the map here: their
 # support fire happens inside the client's battles.
 
 def _squad_row(state, squad_id):
@@ -5579,8 +5655,8 @@ def _squad_info(m):
     out = {}
     for inst, q in m.get("squads", {}).items():
         out[inst] = {"squad_instance_id": int(inst), "squad_id": int(q["squad"]), "battleskill_switch": q["switch"],
-                     "attack_next_turn": int(q.get("attack_next_turn") or 0), "belong": 1}
-    return json.dumps(out, separators=(",", ":"))
+                     "attack_next_turn": int(q.get("attack_next_turn") or 0), "belong": 1, "against_force_life": 0}
+    return out
 
 
 def _unplace_squad(m, inst):
@@ -8137,6 +8213,91 @@ def _after_move_spots(m, kind, uid, at=None):
             _give_buff(m, kind, uid, parts[0], sp, replace=False)
 
 
+# Mods' map skill rules (mods.skill_rules, mod.json "map_skill_rules"): what a fairy's buff does
+# beyond its row. A buff's copy on a unit moves along a chain (after_move / after_battle /
+# plain_move give the next buff in its place, 0 ends it: stacks that count down), "free_move":
+# "engaging" makes moves onto an enemy free, and "engaged_gives" pays out at the next startTurn
+# for the moves onto enemies made under it. Special spot "aura" rules keep a buff on our doll
+# echelons within range of the spot.
+def _skill_rules():
+    from . import mods
+    return mods.skill_rules()
+
+
+def _ruled_buffs(m, kind, uid):
+    rules = _skill_rules()["buffs"]
+    return [(i, b, rules[b["buff_id"]]) for i, b in list((m.get("effects") or {}).get("buffs", {}).items())
+            if b["kind"] == _UNIT_KIND.get(kind) and b["unit"] == str(uid) and b["buff_id"] in rules]
+
+
+def _rule_free_move(m, kind, uid, engaging):
+    return engaging and any(r.get("free_move") == "engaging" for _, _, r in _ruled_buffs(m, kind, uid))
+
+
+def _rule_next(m, inst, b, nxt):
+    """The unit's copy `inst` of a ruled buff becomes buff nxt (0: it goes), as from the same cast."""
+    fx = _effects(m)
+    fx["buffs"].pop(inst, None)
+    if int(nxt or 0):
+        _give_buff(m, b["kind"], b["unit"], int(nxt), b)
+
+
+def _rule_after_move(m, kind, uid, engaging):
+    for inst, b, r in _ruled_buffs(m, kind, uid):
+        if engaging and r.get("engaged_gives"):
+            key = f"{b['kind']}:{b['unit']}:{b['buff_id']}"
+            got = _effects(m).setdefault("engaged", {}).setdefault(key, {
+                "n": 0, "skill": b["skill"], "source_type": b["source_type"], "source_value": b["source_value"]})
+            got["n"] += 1
+        for field in ("after_move",) + (() if engaging else ("plain_move",)):
+            if field in r:
+                _rule_next(m, inst, b, r[field])
+                break
+
+
+def _rule_after_battle(m, unit):
+    kind, uid = unit
+    for inst, b, r in _ruled_buffs(m, kind, uid):
+        if "after_battle" in r:
+            _rule_next(m, inst, b, r["after_battle"])
+
+
+def _rule_turn(m):
+    """startTurn, after expiry: the payouts of engaged_gives for last turn's moves onto enemies."""
+    fx = m.get("effects") or {}
+    rules = _skill_rules()["buffs"]
+    for key, got in sorted((fx.pop("engaged", None) or {}).items()):
+        kind, uid, buff = key.rsplit(":", 2)
+        pay = [int(x) for x in rules.get(int(buff), {}).get("engaged_gives") or []]
+        if pay and got["n"] > 0:
+            _give_buff(m, kind, uid, pay[min(got["n"], len(pay)) - 1], got)
+
+
+def _spot_auras(m):
+    """Our doll echelons within an aura's range of its special spot have its buff; others lose it."""
+    auras = _skill_rules()["spots"]
+    fx = m.get("effects")
+    if not auras or not fx:
+        return
+    want = {}
+    for sp in fx["specials"].values():
+        rule = (auras.get(int(sp["config"])) or {}).get("aura")
+        if not rule:
+            continue
+        near = _skill_distances(m["mission_id"], int(sp["spot"]))
+        for team, spot in (m.get("team_pos") or {}).items():
+            if near.get(int(spot), int(rule["range"]) + 1) <= int(rule["range"]):
+                want.setdefault((str(team), int(rule["buff"])), sp)
+    buffs = {int(r["aura"]["buff"]) for r in auras.values()}
+    for i, b in list(fx["buffs"].items()):
+        if b["kind"] == "team" and b["buff_id"] in buffs and (b["unit"], b["buff_id"]) not in want:
+            del fx["buffs"][i]
+    have = {(b["unit"], b["buff_id"]) for b in fx["buffs"].values() if b["kind"] == "team"}
+    for (team, buff), sp in want.items():
+        if (team, buff) not in have:
+            _give_buff(m, "team", team, buff, sp, replace=False)
+
+
 # target_moved_step {"<turn>": {"<code>": {"<id>": 1}}}: who moved on each turn, sent whole with the
 # map replies (MissionAction$$LoadMoveStepData into hasMoveStepData, which mission buffs that care
 # whether a unit moved read through CheckTeamHasMoveStep). Recorded codes: 2 friends (doll and
@@ -8160,6 +8321,7 @@ def _effect_keys(m, reply, force=False):
     empty, to clear the client's copy after the last one went). Objects: every in-game caller of
     MissionAction$$LoadSkillData reads them with readObject false (a string there throws inside the
     loader's try/catch and the effects never show); an empty {} clears the client's copy, [] would not."""
+    _spot_auras(m)
     fx = m.get("effects")
     if m.get("moved_step"):
         reply["target_moved_step"] = m["moved_step"]
@@ -8279,6 +8441,7 @@ def _after_battle(state, m, unit, won=True):
         return
     if won:
         _after_battle_spots(state, m, unit)
+    _rule_after_battle(m, unit)
     for b in list(fx["buffs"].values()):
         row, hurt = _mission_buffs().get(b["buff_id"], {}), _hurts().get(b["buff_id"])
         if (b["kind"], b["unit"]) != (unit[0], str(unit[1])) or hurt is None:

@@ -16,6 +16,7 @@
     </div>
     <button id="btn-all-mods" class="wide">Turn mods on or off</button>
     <button id="btn-map-config" class="wide" title="Your own enemy spawns and random node odds for any map, not part of a mod">Map spawns</button>
+    <button id="btn-accounts" class="wide" title="Resources, T-Dolls, equipment and items of your accounts, not part of a mod">Edit accounts</button>
     <div id="mod-settings" class="box"></div>
     <div id="entity-list"></div>
     <div class="box">
@@ -23,7 +24,8 @@
       <button id="btn-build" class="wide primary">Build mods</button>
       <p class="muted small">Build merges every enabled mod into the game data. Restart the server
         afterwards; the game downloads the new data on the next login.</p>
-      <label class="check muted small"><input type="checkbox" id="advanced-toggle"> Show raw table rows (advanced)</label>
+      <label class="check muted small"><input type="checkbox" id="advanced-toggle"> Advanced editing</label>
+      <p class="muted small">Unlocks the inner workings that link a unit's skills (markers, watchers) and shows raw table rows. Changing them can stop a unit from working.</p>
     </div>
   </aside>
   <main id="main">
@@ -34,8 +36,10 @@
 <div id="toast" class="toast hidden"></div>
 <script src="app.js"></script>
 <script src="map.js"></script>
+<script src="formula.js"></script>
 <script src="skills.js"></script>
 <script src="mapconfig.js"></script>
+<script src="accounts.js"></script>
 <script src="assets.js"></script>
 </body>
 </html>

@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import (account, attendance, client_settings, base, battlepass, bingo, breakout, carnival, chess, config, crypto, events, factory, formation, friends, gashapon, guilds, gray_zone, inventory, paid_shop,
-               missions, mod_save, mods, player, quests, recruit, returnback, sangvis_sim, squads, stc, theater, trial, upgrades, workshop)
+               map_undo, missions, mod_save, mods, player, quests, recruit, returnback, sangvis_sim, squads, stc, theater, trial, upgrades, workshop)
 from .store import Store
 
 log = logging.getLogger("gfserver.handlers")
@@ -94,8 +94,9 @@ def _login(openid: str) -> Response:
         chosen = client_settings.load()
     except client_settings.SettingsError:
         chosen = client_settings.clean({})
-    key = new_account.openid(chosen["account"], chosen["new_account"], openid)
-    path = player.find_file() if key is None else None
+    mode = chosen["account"]
+    key = new_account.openid(mode, chosen.get(new_account.NUMBER.get(mode, ""), 1), openid)
+    path = player.find_file(chosen.get("own_file")) if key is None else None
     if key is not None:
         account = Store.get().account_for_openid(key, chosen["account"] if chosen["account"] in ("new", "perfect") else None)
     elif path is not None:
@@ -188,6 +189,14 @@ def _slot_lists(state):
             state[k] = [x for x in v if isinstance(x, dict)]
 
 
+def _live_form(acts):
+    """Timer records as live sends them: numbers as text. The game reads some fields with (string)JsonData then
+    Convert.ToInt32 (a doll build's build_slot, start_time, gun_id, wish_gun; training's upgrade_slot and
+    gun_with_user_id, GameData$$ReadUserInfo), which throws on a number and fails the whole login
+    ("account data has anomalies")."""
+    return [{f: str(v) if isinstance(v, int) and not isinstance(v, bool) else v for f, v in a.items()} for a in acts]
+
+
 def _index_reply(req, store, acct):
     state = _personalize(store.load_player(req.uid, config.PLAYER_TEMPLATE), acct)
     _slot_lists(state)
@@ -200,6 +209,8 @@ def _index_reply(req, store, acct):
     attendance._migrate(state.setdefault("user_record", {}))   # next sign-in time, before the client reads it
     paid_shop.card_mails(state)             # today's Monthly Gems Card mail, in the list the client is sent
     account.explore_settle(state)           # runs finished while away (and auto runs since)
+    account.recover_resource(state, {})    # natural regen while away
+    account.kalina_gift(state)             # Kalina's Daily Gift of Thanks mail
     returnback.on_login(state)
     carnival.check(state)
     sangvis_sim.daily_energy(state)
@@ -213,12 +224,17 @@ def _index_reply(req, store, acct):
     granted = mods.apply_grants(state, req.uid)
     if granted:
         log.info("mod grants added to the save: %s", granted)
+    if mod_save.unworn_missing(state):
+        log.info("your save: equipment slots naming equipment you no longer have emptied")
     store.save_player(req.uid, state)
     # "_" keys are the server's own bookkeeping (e.g. "_mission"), not client data.
     reply = {k: v for k, v in state.items() if not k.startswith("_")}
     # Without this key the client never makes GameData.autoPlanSettinData (GameData.ReadUserInfo), and the
     # formation screen crashes on return (FormationController.CheckAutoPlanState); null makes an empty one.
     reply.setdefault("automission_presets_info", None)
+    for k in SLOT_LISTS:
+        if isinstance(reply.get(k), list):
+            reply[k] = _live_form(reply[k])
     reply["dorm_rest_friend_build_coin_count"] = friends.batteries_left(state)
     if "mission_event_info" in reply:
         reply["mission_event_info"] = missions.event_info(reply["mission_event_info"])
@@ -230,6 +246,7 @@ def _index_reply(req, store, acct):
         reply["targettrain_collect_user_info"] = targets      # the launcher's list; the saved one is kept
     resume = missions.resume_info(state)          # a mission left open when the game closed
     if resume:
+        map_undo.on_login(req.uid)
         store.save_player(req.uid, state)
         reply.update(resume)
     return Response("json", reply, key=req.sign)
@@ -246,6 +263,7 @@ def _change_state(req, store, change):
     state = store.load_player(req.uid, config.PLAYER_TEMPLATE)
     if (state.get("_mission") or {}).get("resume_sent"):
         state["_mission"]["resume_seen"] = True       # the login that sent it back was read (missions.resume_info)
+    undo_step = map_undo.before(req.uid, req.function, state)
     reply = change(state)
     if (isinstance(reply, dict) and "type5_score" not in reply and str(req.function).startswith("Mission/")
             and state.get("_mission") and missions.score_rule(state["_mission"]["mission_id"]) is not None):
@@ -259,6 +277,8 @@ def _change_state(req, store, change):
         reply["type5_score"] = str(score) if isinstance(reply["type5_score"], str) else score
     quests.on_call(state, req.function, req.body, reply)   # daily/weekly/career progress
     carnival.check(state)                                  # carnival rewards go out by mail
+    if reply is not None:
+        map_undo.after(req.uid, req.function, state, undo_step)     # the copy for undoing this call
     store.save_player(req.uid, state)
     return reply
 
@@ -303,6 +323,19 @@ def gun_develop_multi(req: Request) -> Response:
 def gun_develop_collect_list(req: Request) -> Response:
     # Production log (recent rare builds server-wide); nothing to show offline.
     return Response("json", {"log_list": []}, key=req.sign)
+
+
+@handler(map_undo.UNDO)
+def mission_undo(req: Request) -> Response:
+    # the map tools' undo button (client_patch/map_tools.lua)
+    return _json_or_plain(req, _with_state(req, lambda s: map_undo.undo(req.uid, s)))
+
+
+@handler(map_undo.GROUP)
+def mission_undo_group(req: Request) -> Response:
+    # the map tools' Supply all (client_patch/map_tools.lua): the supplies after it are one undo step
+    map_undo.begin_group(req.uid)
+    return _json_or_plain(req, {"ok": 1})
 
 
 def _state_handler(name, fn):
@@ -592,6 +625,7 @@ for _name, _fn in {
     "Theater/endTheaterBattle": theater.end_battle, "Theater/bossBattle": theater.boss_battle,
     "Theater/abortExercise": theater.abort_exercise, "Theater/finishExercise": theater.finish_exercise,
     "Theater/withdrawExercise": theater.withdraw_exercise, "Theater/teamAgainstBossEffect": theater.team_effect,
+    "Theater/bossScoreOffline": theater.boss_score,
     "Theater/balance": theater.balance, "Theater/vote": theater.vote,
     "Theater/makeConstruction": theater.make_construction, "Theater/constructionCurPt": theater.construction_pt,
     "Theater/prizeData": theater.prize_data, "Theater/occupiedPrize": theater.occupied_prize,

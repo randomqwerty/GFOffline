@@ -414,6 +414,43 @@ def build_game_assets(found, art_files):
     return made, gone
 
 
+def repair_game_copies(config_file=None, game_pc=None, tree=None):
+    """Game files whose size isn't the one the resource config just built gives (a build that stopped part way, or a
+    mod turned off whose copy wasn't put back): the client would download them at every login. Each gets back the
+    built file or an original of that size (any version's file of the same bundle); with neither, the game copy is
+    removed, as only a build put it there. tree: the config's typetree (default: read from config_file). Returns
+    the files repaired."""
+    import UnityPy
+    game_pc = Path(game_pc or GAME_PC)
+    if "steamapps" in (p.lower() for p in game_pc.parts):
+        return []
+    if tree is None:
+        tree = next(o for o in UnityPy.load(str(config_file or ROOT / "build" / "resconfig.txt")).objects
+                    if o.type.name == "MonoBehaviour").read_typetree()
+    wanted = [(e["resname"] + ".ab", "*" + e["assetBundleName"].replace("_", "") + ".ab", e)
+              for sec in ("BaseAssetBundles", "AddAssetBundles") for e in tree.get(sec) or []]
+    wanted += [(e["fileName"] + ".bytes", e["fileName"] + ".bytes", e) for e in tree.get("bytesData") or []]
+    fixed = []
+    for fname, pattern, e in wanted:
+        dst = game_pc / fname
+        sizes = {int(e.get("sizeOriginal") or 0), int(e.get("sizeCompress") or 0)}
+        if not dst.is_file() or dst.stat().st_size in sizes:
+            continue
+        built = ROOT / "build" / fname
+        found = ([built] if built.is_file() else []) + config.original_bundles(fname) + config.original_bundles(pattern)
+        src = next((f for f in found if f.stat().st_size in sizes), None)
+        if src is None:
+            dst.unlink()
+            print(f"  game copy: {fname} removed (no file of the size the game expects)")
+        else:
+            tmp = dst.with_name(dst.name + ".tmp")      # never written into: dst may be a hard link to the source's file
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+            print(f"  game copy: {fname} put back")
+        fixed.append(fname)
+    return fixed
+
+
 def main():
     check_only = "--check" in sys.argv
     found = mods.discover()
@@ -489,10 +526,13 @@ def main():
     restore = {f for f, how in gone.items() if how == "restore"}
     for fname in (set(art) | stale | fallback_files | set(assets["replaced"]) | restore) - set(custom):
         built_file = ROOT / "build" / fname
-        copy_into_game(built_file if built_file.exists() else config.original_bundles(fname)[0], fname)
+        src = built_file if built_file.exists() else next(iter(config.original_bundles(fname)), None)
+        if src is not None:         # else repair_game_copies finds it by its bundle name, or removes it
+            copy_into_game(src, fname)
     for fname in (f for f, how in gone.items() if how == "remove"):
         if "steamapps" not in (p.lower() for p in GAME_PC.parts):
             (GAME_PC / fname).unlink(missing_ok=True)
+    repair_game_copies()
     subprocess.run([sys.executable, str(ROOT / "tools" / "check_save.py")], check=False)   # the new tables: a fresh process
     print("done; restart the server, then log in to download the new data package")
 

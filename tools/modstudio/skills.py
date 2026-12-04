@@ -1,6 +1,6 @@
 """Skill trees for Mod Studio's visual skill editor (level 10 only).
 
-A skill is a tree of rows across the battle tables (doc/stc-guide/04-combat.md):
+A skill is a tree of rows across the battle tables:
 
   battle_skill_config (one row per level)
     -> battle_trigger (conditions; also the "special numbers" conditions, sppool_trigger_id)
@@ -17,7 +17,8 @@ Most newer kits are networks: skills hand out marker buffs that other skills of 
 check. compile_tree() is therefore copy-on-write: a node is copied under a free id only when it was
 edited (or added), or when something it refers to was copied; everything else keeps its game id, so
 the links between a kit's skills keep working. Number pools (`*XY` values) stay on the skill row and
-are edited there. All ten level rows get the level-10 content. Skills referenced by buffs, watchers,
+are edited there. A new skill's ten level rows get the level-10 content; an existing one keeps its levels and
+gets the edited fields on each. Skills referenced by buffs, watchers,
 hits and summons are separate skills: they are linked, not copied.
 """
 import re
@@ -92,6 +93,25 @@ def _children(table, row):
     return out
 
 
+# A buff list may hold a formula (1e9 + n) that picks the buff: Suomi MOD's "sbuffidtier(480901)>0?478501:4785".
+# The buffs it can pick are the ids after its ? and :.
+_CHOSEN = re.compile(r"[?:]\s*(\d+)(?![\d.])")
+
+
+def _buff_formulas(table, row):
+    """Formula ids that pick a buff in a node's buff lists."""
+    out = set()
+    for field, target, kind in _refs(table, row):
+        if target == "battle_buff":
+            out |= {i - FORMULA_BASE for i in _ids(row.get(field)) if i > FORMULA_BASE}
+    return out
+
+
+def _chosen(expr):
+    """Ids a buff-picking formula can give."""
+    return [m.group(1) for m in _CHOSEN.finditer(str(expr or "")) if m.group(1) not in ("0", "1")]
+
+
 def _formula_refs(table, row):
     """Formula ids a node uses: 1e9 + n anywhere, and the plain id of a formula condition."""
     found = set()
@@ -103,20 +123,31 @@ def _formula_refs(table, row):
     return found
 
 
+def _top_levels(w):
+    out = {}
+    for r in w.world_table("battle_skill_config"):
+        g = r["skill_group_id"]
+        if g not in out or r["level"] > out[g]["level"]:
+            out[g] = r
+    return out
+
+
 def _level10(w, group):
-    rows = [r for r in w.world_table("battle_skill_config") if r["skill_group_id"] == int(group)]
-    if not rows:
+    row = w.cached(("skill_top_levels",), lambda: _top_levels(w)).get(int(group))
+    if row is None:
         raise KeyError(f"skill {group} not found")
-    return max(rows, key=lambda r: r["level"])
+    return row
 
 
-def _walk(tree, lookup):
-    """Collect every node reachable from the skill row; lookup(table, id) -> row or None."""
+def _walk(tree, lookup, formula=lambda n: None):
+    """Collect every node reachable from the skill row; lookup(table, id) -> row or None; formula(id) -> expression
+    (for the buffs a formula in a buff list picks)."""
     found = {"target": None, "action": None, **{p: {} for p in PARTS.values()}}
     todo = [("skill", tree["row"])]
     while todo:
         table, node = todo.pop()
-        for target, key in _children(table, node):
+        picked = [("battle_buff", b) for f in _buff_formulas(table, node) for b in _chosen(formula(f))]
+        for target, key in _children(table, node) + picked:
             child = lookup(target, key)
             if child is None:
                 continue
@@ -136,7 +167,9 @@ def load(w, group):
     row = dict(_level10(w, group))
     idx = {t: w.world_index(t) for t in TABLES}
     tree = {"group": int(group), "row": row}
-    tree.update(_walk(tree, lambda t, k: dict(idx[t][k]) if k in idx[t] else None))
+    fidx = w.world_index("battle_formula")
+    tree.update(_walk(tree, lambda t, k: dict(idx[t][k]) if k in idx[t] else None,
+                      lambda n: (fidx.get(str(n)) or {}).get("formula")))
     text = w.world_text()
     tree["texts"] = {f: w.text_of(text, row.get(f)) for f in ("name", "description", "lvup_description")}
     tree["pools"] = {f: str(row.get(f) or "") for f in POOLS}
@@ -199,7 +232,7 @@ def prune(tree):
             return node if node and str(node["id"]) == key else None
         return (tree.get(PARTS[table]) or {}).get(key)
     out = dict(tree)
-    out.update(_walk(tree, lookup))
+    out.update(_walk(tree, lookup, lambda n: (tree.get("formulas") or {}).get(str(n))))
     used = _pool_formulas(tree.get("pools"))
     for table, node in _nodes(out):
         used |= _formula_refs(table, node)
@@ -243,12 +276,14 @@ def compile_tree(w, tree, owned, group=None, original=False):
     """
     tree = prune(tree)
     group = int(group or tree.get("group") or 0)
+    source = int(tree.get("group") or group)
     if not group or (group < GROUP_FROM and not original):
         group = w.free_skill_group()
     owned = {t: {str(x) for x in ids} for t, ids in owned.items()}
     nodes = {(table, str(node["id"])): node for table, node in _nodes(tree)[1:]}
     formulas = {str(k): v for k, v in (tree.get("formulas") or {}).items()}
     fidx = w.world_index("battle_formula")
+    pickers = {f for table, node in _nodes(tree) for f in _buff_formulas(table, node)}
 
     # 1. edited or new nodes and formulas
     copied = set()
@@ -267,7 +302,8 @@ def compile_tree(w, tree, owned, group=None, original=False):
         changed = False
         buffs_copied = {k for (t, k) in copied if t == "battle_buff"}
         for k, expr in formulas.items():
-            if k not in fcopied and any(m.group(2) in buffs_copied for m in _BUFF_IN_FORMULA.finditer(expr or "")):
+            if k not in fcopied and (any(m.group(2) in buffs_copied for m in _BUFF_IN_FORMULA.finditer(expr or ""))
+                                     or (int(k) in pickers and set(_chosen(expr)) & buffs_copied)):
                 fcopied.add(k)
                 changed = True
         fset = {int(x) for x in fcopied}
@@ -313,10 +349,14 @@ def compile_tree(w, tree, owned, group=None, original=False):
             r = rewrite(table, node)
             r["id"] = int(maps[table].get(key, key))
             out[table].append(r)
-    out["battle_formula"] = [
-        {"id": int(fmap.get(k, k)), "formula": _BUFF_IN_FORMULA.sub(
-            lambda m: f"{m.group(1)}({maps['battle_buff'].get(m.group(2), m.group(2))})", formulas.get(k, ""))}
-        for k in sorted(fcopied | (owned.get("battle_formula", set()) & set(formulas)), key=int)]
+    def remap_formula(k):
+        expr = _BUFF_IN_FORMULA.sub(lambda m: f"{m.group(1)}({maps['battle_buff'].get(m.group(2), m.group(2))})",
+                                    formulas.get(k, ""))
+        if int(k) in pickers:
+            expr = _CHOSEN.sub(lambda m: m.group(0)[:-len(m.group(1))] + maps["battle_buff"].get(m.group(1), m.group(1)), expr)
+        return expr
+    out["battle_formula"] = [{"id": int(fmap.get(k, k)), "formula": remap_formula(k)}
+                             for k in sorted(fcopied | (owned.get("battle_formula", set()) & set(formulas)), key=int)]
 
     skill = rewrite("skill", dict(tree["row"]))
     skill["trigger_id"] = skill.get("trigger_id") or "0"
@@ -326,12 +366,14 @@ def compile_tree(w, tree, owned, group=None, original=False):
         return ",".join("*" + fmap[p.strip()[1:]] if p.strip().startswith("*") and p.strip()[1:] in fmap else p for p in parts) if v else v
     for f in POOLS:
         skill[f] = pool((tree.get("pools") or {}).get(f, skill.get(f, "")))
-    if original:
-        # a game skill keeps its own levels; what was changed (as seen on its highest level) goes on each
-        top = _level10(w, group)
-        diff = {f: v for f, v in skill.items() if f not in ("id", "level") and str(v) != str(top.get(f, ""))}
-        rows = sorted((r for r in w.world_table("battle_skill_config") if r["skill_group_id"] == group), key=lambda r: r["level"])
-        out["battle_skill_config"] = [dict(r, **diff) for r in rows]
+    rows = sorted((r for r in w.world_table("battle_skill_config") if r["skill_group_id"] == source), key=lambda r: r["level"])
+    if rows:
+        # an existing skill (or the one it is copied from) keeps its own levels (level rows can hold different
+        # numbers); what was changed (as seen on its highest level) goes on each
+        top = rows[-1]
+        diff = {f: v for f, v in skill.items() if f not in ("id", "level", "skill_group_id") and str(v) != str(top.get(f, ""))}
+        out["battle_skill_config"] = [dict(r, **diff) if group == source else
+                                         dict(r, **diff, id=group * 100 + r["level"], skill_group_id=group) for r in rows]
     else:
         out["battle_skill_config"] = [dict(skill, id=group * 100 + lv, skill_group_id=group, level=lv) for lv in range(1, 11)]
     return out, group
@@ -348,7 +390,7 @@ def buff_givers(w):
     if _GIVERS.get("stamp") == stamp:
         return _GIVERS["data"]
     creations, hurts, actions = w.world_index("battle_creation"), w.world_index("battle_hurt_config"), w.world_index("battle_action_config")
-    out = {}
+    out, looks = {}, {}
 
     def add(buff, group):
         lst = out.setdefault(str(buff), [])
@@ -369,6 +411,10 @@ def buff_givers(w):
                 continue
             seen.add(c)
             node = creations[c]
+            if str(node.get("code") or "").strip():
+                looks.setdefault(str(node["code"]).strip(), [])
+                if g not in looks[str(node["code"]).strip()]:
+                    looks[str(node["code"]).strip()].append(g)
             for b in _ids(node.get("buff_id")):
                 add(b, g)
             for hid in _ids(node.get("hurt_id")):
@@ -377,5 +423,11 @@ def buff_givers(w):
                     for b in _ids(hrow.get(f)):
                         add(b, g)
             todo += _ids(node.get("trigger_creation_id"))
-    _GIVERS.update(stamp=stamp, data=out)
+    _GIVERS.update(stamp=stamp, data=out, looks=looks)
     return out
+
+
+def creation_looks(w):
+    """{creation code (its look): [skill groups whose objects use it]}."""
+    buff_givers(w)
+    return _GIVERS["looks"]

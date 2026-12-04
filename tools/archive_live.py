@@ -1,6 +1,6 @@
 """Archive the live service's downloadable data, so the offline server works after shutdown.
 
-  python tools/archive_live.py [--skip-content | --config-only] [--no-local-copy] [--workers N] [--limit N]
+  python tools/archive_live.py [--skip-content | --config-only | --manual-only] [--no-local-copy] [--workers N] [--limit N]
 
 Safe to re-run at any time: everything is versioned and incremental, so a re-run only
 fetches what changed since the last one, and old versions are kept. If the live service
@@ -14,6 +14,7 @@ Captured (into server/archive/):
   cdn/pc/<resname>.ab               every asset bundle (BaseAssetBundles + AddAssetBundles)
   cdn/pc/<resname>.dat              every bytesData file (video/audio, as served)
   cdn/image/                        ImageConfig.txt and the images it lists
+  cdn/manual/                       the Handbook's guide images (listed in data/manual_images.json)
   manifest.json                     what the last run captured, and any failures
 
 Bundles already present in the offline game copy with the expected size are copied
@@ -238,10 +239,29 @@ def archive_images():
     return got
 
 
+def archive_manual():
+    """The Handbook's images: CommonPictureFileController.GetSprite("manual/" + name) loads <CDN>manual/<name>."""
+    out = ARCHIVE / "cdn" / "manual"
+    out.mkdir(parents=True, exist_ok=True)
+    names = json.loads((ROOT / "data" / "manual_images.json").read_text("utf-8"))
+    got = []
+    for name in names:
+        if not (out / name).exists():
+            try:
+                (out / name).write_bytes(fetch(CDN + "manual/" + name))
+            except (urllib.error.URLError, OSError) as e:
+                log(f"manual image {name} not archived: {e}")
+                continue
+        got.append(name)
+    log(f"manual images: {len(got)} of {len(names)}")
+    return got
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--skip-content", action="store_true", help="only versions, config, stc package, images")
     ap.add_argument("--config-only", action="store_true", help="only versions and config (first-time setup)")
+    ap.add_argument("--manual-only", action="store_true", help="only the Handbook's images")
     ap.add_argument("--no-local-copy", action="store_true", help="download bundles even if the game copy has them")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0, help="only the first N content files (testing)")
@@ -249,6 +269,9 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ARCHIVE.mkdir(parents=True, exist_ok=True)
 
+    if args.manual_only:
+        archive_manual()
+        return 0
     manifest = {"run": STAMP, "status": "incomplete"}
     try:
         ver = archive_versions()
@@ -261,6 +284,7 @@ def main():
         return 0
     archive_stc(ver)
     manifest["images"] = archive_images()
+    manifest["manual"] = len(archive_manual())
     if not args.skip_content:
         cfg = read_resconfig(cfg_path)
         stats, failed = archive_content(cfg, not args.no_local_copy, args.workers, args.limit)

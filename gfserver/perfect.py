@@ -4,8 +4,9 @@ Made once, from the sample account (data/player_template.json), when the account
 progress stays (tutorial, unlocks, items, HOC, Armors, dorms); its dolls, equipment, fairies, Coalition units,
 echelons, presets, logistics and adjutants are dropped (clear()), and then:
   dolls          every doll with an obtain source (gun.obtain_ids) or granted by a mod, at its Neural Upgrade version
-                 (gun id + 20000) where there is one, level 120 and both skills 10; others level 100, skill 10; all 5
-                 links, enhanced to the cap at their level (Gun/eatGunIndex); locked
+                 (gun id + 20000) where there is one, level 120 and both skills 10, plus its plain version at level
+                 100; others level 100, skill 10; all 5 links, enhanced to the cap at their level (Gun/eatGunIndex);
+                 locked
   equipment      5 of each regular one and 1 of each exclusive one (fit_guns), full calibration, enhanced to max_level
                  (0: not enhanceable); locked
   fairies        each, mods' included, level 100, 5 stars, skill 10; locked
@@ -30,8 +31,8 @@ from . import factory, missions, mods, quests, stc, workshop
 
 MOD_OFFSET = 20000
 REGULAR_EQUIP, EXCLUSIVE_EQUIP = 5, 1
-VERSION = 8       # saves made by an older fill() are made again (Store.load_player), except those in UPGRADES
-UPGRADES = {6: ("crew", "expired"), 7: ("expired",)}   # {old VERSION: what upgrade() still has to do}
+VERSION = 9       # saves made by an older fill() are made again (Store.load_player), except those in UPGRADES
+UPGRADES = {6: ("crew", "expired", "plain"), 7: ("expired", "plain"), 8: ("plain",)}   # {old VERSION: what upgrade() still has to do}
 LEADER = 55       # M4A1
 DROPPED = {"gun_with_user_info": [], "equip_with_user_info": {}, "fairy_with_user_info": {}, "gun_preset_info": [],
            "sangvis_with_user_info": [], "sangvis_team_with_user_info": [], "sangvis_chip_with_user_info": [],
@@ -57,6 +58,17 @@ def _dolls():
             continue
         out[gid] = gid + MOD_OFFSET if gid + MOD_OFFSET in rows else gid
     return out
+
+
+def _plain(state, dolls):
+    """A maxed plain copy of each doll owned at its Neural Upgrade version, where the save has none."""
+    uid = str(state["user_info"].get("user_id", ""))
+    have = {str(g["gun_id"]) for g in state.get("gun_with_user_info") or []}
+    for base, own in dolls.items():
+        if own != base and str(base) not in have:
+            _max_doll(factory.new_gun_record(state, base, uid), base)
+    ui = state["user_info"]
+    ui["maxgun"] = str(max(int(ui.get("maxgun") or 0), len(state["gun_with_user_info"]) + 50))
 
 
 def _max_doll(rec, gun_id):
@@ -179,6 +191,8 @@ def upgrade(state, sample):
         crew(state, _units(sample))
     if "expired" in steps:
         expired(state)
+    if "plain" in steps:
+        _plain(state, _dolls())
     state["_perfect"] = VERSION
     return state
 
@@ -191,6 +205,7 @@ def fill(state):
     dolls = _dolls()
     for gid in dolls.values():
         _max_doll(factory.new_gun_record(state, gid, uid), gid)
+    _plain(state, dolls)
     leader = next((g for g in guns if g["gun_id"] == str(dolls.get(LEADER))), guns[0] if guns else None)
     if leader:
         leader.update(team_id="1", location="1", position="7")

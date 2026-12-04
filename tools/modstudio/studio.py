@@ -14,6 +14,7 @@ Entities and the rows they own:
   row      any other table row (buffs, buildings, win conditions, ...)
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -30,7 +31,6 @@ sys.path.insert(0, str(SERVER))
 from gfserver import mods, stc  # noqa: E402
 
 STATIC = HERE / "static"
-GUIDE = SERVER.parent / "doc" / "stc-guide"
 CACHE = SERVER / "build" / "modstudio"
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8770
 
@@ -40,8 +40,11 @@ FREE_FROM = {
     "enemy_in_team": 80000001, "mission": 800001, "spot": 8000001, "battle_skill_config": 900000101,
     "battle_buff": 7000001, "mission_win_type_config": 80000001, "building": 95000001,
     "sangvis_resolution": 800100, "battle_formula": 7000001, "battle_watch": 7000001, "battle_watch_trigger": 7000001,
-    "ally_team": 95000001, "gun_in_ally": 95000001,
+    "ally_team": 95000001, "gun_in_ally": 95000001, "equip": 8001, "fairy": 8001, "squad": 8001,
+    "enemy_illustration": 7001001, "enemy_illustration_skill": 11001,
 }
+# keys handed out in steps: an Enemy Index entry's sub_id is its id * 1000 + 1
+ID_STEP = {"enemy_illustration": 1000}
 SKILL_GROUP_FROM = 9000001
 
 # Text keys owned by an entity: field -> key prefix digit (gun-1xxxxxxx = name, ...).
@@ -53,6 +56,14 @@ TEXT_FIELDS = {
     "ally_team": {"name": "1"},
     "building": {"name": "1", "des": "2"},
     "battle_skill_config": {"name": "1", "description": "2", "lvup_description": "3"},
+    "equip": {"name": "1", "description": "2", "equip_introduction": "3"},
+    "fairy": {"name": "1", "description": "2", "introduce": "3"},
+    "squad": {"name": "1", "en_name": "2", "introduce": "3"},
+    "mission_skill_config": {"name": "1", "description": "2", "lvup_description": "3"},
+    "mission_buff_config": {"name": "1", "description": "2"},
+    "equip_group": {"name": "1", "des": "2"},
+    "enemy_illustration": {"name": "1", "introduce": "2", "counter": "3", "extra": "4", "sub_name": "5"},
+    "enemy_illustration_skill": {"name": "1", "description": "2"},
 }
 
 LOCK = threading.RLock()
@@ -115,15 +126,31 @@ def mod_dir(name):
     return mods.MODS_DIR / name
 
 
-_CACHE = {"stamp": None, "data": {}}
+_CACHE = {"stamp": None, "data": {}, "checked": 0.0}
+STAMP_TTL = 2.0     # seconds a file scan is trusted; save_mod resets it
 
 
 def _stamp():
-    """Changes whenever any mod file changes (or a mod is added/removed)."""
+    """Changes whenever any mod file changes (or a mod is added/removed). Rescanned at most every STAMP_TTL
+    seconds, since one page load asks hundreds of times."""
+    now = time.monotonic()
+    if _CACHE["stamp"] is not None and now - _CACHE["checked"] < STAMP_TTL:
+        return _CACHE["stamp"]
+    _CACHE["checked"] = now
     if not mods.MODS_DIR.is_dir():
         return ()
-    return tuple(sorted((str(f), f.stat().st_mtime_ns, f.stat().st_size)
-                        for f in mods.MODS_DIR.rglob("*.json")))
+    out = []
+    for root, _dirs, files in os.walk(mods.MODS_DIR):
+        for n in files:
+            if n.endswith(".json"):
+                st = os.stat(os.path.join(root, n))
+                out.append((os.path.join(root, n), st.st_mtime_ns, st.st_size))
+    return tuple(sorted(out))
+
+
+def changed():
+    """Call after writing mod files outside save_mod: the next read rescans."""
+    _CACHE["checked"] = 0.0
 
 
 def cached(key, fn):
@@ -161,6 +188,7 @@ def _load_mod(name):
 
 def save_mod(name, mod):
     """Write mod.json (no inline rows) and one tables/<t>.json per table; empty tables are removed."""
+    changed()
     d = mod_dir(name)
     (d / "tables").mkdir(parents=True, exist_ok=True)
     meta = dict(mod["meta"])
@@ -180,6 +208,7 @@ def save_mod(name, mod):
         for t, rows in mod["catchdata"].items():
             (d / "catchdata" / f"{t}.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1) + "\n", "utf-8")
 
+    changed()
 
 def all_mod_names():
     if not mods.MODS_DIR.is_dir():
@@ -244,8 +273,9 @@ def _used_ids(table):
     return ids
 
 
-def free_ids(table, count=1, start=None, step=1):
+def free_ids(table, count=1, start=None, step=None):
     used = used_ids(table)
+    step = step or ID_STEP.get(table, 1)
     i = int(start if start is not None else FREE_FROM.get(table, 1))
     out = []
     while len(out) < count:
@@ -267,59 +297,14 @@ def free_skill_group():
 
 # ---------------------------------------------------------------------------- field docs
 
-def parse_guide():
-    """{table: {"groups": [[title, [fields]]], "docs": {field: text}}} from doc/stc-guide/*.md."""
-    out = {}
-    if not GUIDE.is_dir():
-        return out
-    for f in sorted(GUIDE.glob("[0-9]*.md")):
-        table = group = None
-        for line in f.read_text("utf-8").splitlines():
-            m = re.match(r"^## `?([a-z0-9_]+)`?\s*$", line)
-            if m:
-                table, group = m.group(1), None
-                out.setdefault(table, {"groups": [], "docs": {}})
-                continue
-            if line.startswith("## "):
-                table = None
-                continue
-            if table is None:
-                continue
-            m = re.match(r"^### (.+)$", line)
-            if m:
-                group = re.sub(r"[`*]", "", m.group(1)).strip()
-                continue
-            fields = []
-            text = ""
-            if line.startswith("|") and not re.match(r"^\|\s*-", line):
-                cells = [c.strip() for c in line.strip().strip("|").split("|")]
-                if len(cells) >= 2:
-                    fields = re.findall(r"`([a-z0-9_]+)`", cells[0])
-                    text = " | ".join(cells[1:])
-            elif group and "not used" in group.lower():
-                fields = re.findall(r"`([a-z0-9_]+)`", line)
-                text = "Not used by the game client."
-            if not fields:
-                continue
-            text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text).replace("**", "")
-            entry = out[table]
-            title = group or "Fields"
-            if not entry["groups"] or entry["groups"][-1][0] != title:
-                entry["groups"].append([title, []])
-            for fld in fields:
-                if fld not in entry["docs"]:
-                    entry["docs"][fld] = text
-                    entry["groups"][-1][1].append(fld)
-    return out
-
-
 GUIDE_CACHE = None
 
 
 def guide():
     global GUIDE_CACHE
     if GUIDE_CACHE is None:
-        GUIDE_CACHE = parse_guide()
+        f = STATIC / "field-notes.json"         # written by field_notes.py
+        GUIDE_CACHE = json.loads(f.read_text("utf-8")) if f.is_file() else {}
     return GUIDE_CACHE
 
 
@@ -363,12 +348,13 @@ def enemy_summary(r, skills):
     return line + (" · " + ", ".join(sk) if sk else "")
 
 
-SCALED = ("maxlife", "pow", "hit", "dodge", "armor")
+SCALED = ("maxlife", "pow", "hit", "dodge", "armor", "armor_piercing", "def", "def_break")
 
 
-def enemy_at(eid, level, links=1):
+def enemy_at(eid, level, links=1, shield_pct=0):
     """What an enemy brings at a team member's level and links: its stats scaled by
-    enemy_standard_attribute from its own level, as the battle does (missions._enemy_attribute)."""
+    enemy_standard_attribute from its own level, as the battle does (missions._enemy_attribute).
+    Its Force Shield starts at shield_pct (enemy_in_team.def_percent) % of its maximum (def)."""
     r = world_index("enemy_character_type").get(str(eid))
     if r is None:
         return ""
@@ -383,8 +369,11 @@ def enemy_at(eid, level, links=1):
         if f in SCALED and norm and float(norm.get(f) or 0):
             v = v * float(here.get(f) or 0) / float(norm[f])
         return round(v)
+    top = at("def") if float(r.get("def") or 0) < 99999 else 0      # 99999: no Force Shield
+    pct = max(0.0, min(100.0, float(shield_pct or 0)))
     stats = [("HP", at("maxlife") * links), ("FP", at("pow")), ("ACC", at("hit")), ("EVA", at("dodge")),
-             ("ROF", at("rate")), ("Armor", at("armor")), ("Shield", at("shield"))]
+             ("ROF", at("rate")), ("Armor", at("armor")), ("AP", at("armor_piercing")),
+             ("Force Shield", f"{round(top * pct / 100)}/{top}" if top else 0), ("Shield break", at("def_break"))]
     return f"In battle at Lv{level}: " + " ".join(f"{k} {v}" for k, v in stats if v)
 
 
@@ -462,6 +451,18 @@ def catalog(kind):
             if desc:
                 seen[g]["desc"] = desc          # the highest level's
         return list(seen.values())
+    if kind == "equip":
+        return [{"id": r["id"], "name": text_of(text, r["name"]) or r["code"], "code": r["code"], "type": r["type"],
+                 "rank": r["rank"], "desc": plain_text(text_of(text, r.get("description")))} for r in world_table("equip")]
+    if kind == "fairy":
+        import models
+        return [{"id": r["id"], "name": text_of(text, r["name"]) or r["code"], "code": r["code"],
+                 "desc": models.FAIRY_ROLES.get(int(r.get("type") or 0), "") + (" · map skill" if str(r["skill_id"]).startswith("*") else "")}
+                for r in world_table("fairy") if int(r.get("category") or 0) in (1, 2)]
+    if kind == "hoc":
+        types = {int(t["type_id"]): text_of(text, t["name"]) for t in world_table("squad_type")}
+        return [{"id": r["id"], "name": text_of(text, r["name"]) or r["code"], "code": r["code"],
+                 "desc": types.get(int(r.get("type") or 0), "")} for r in world_table("squad") if int(r["type"]) < 100]
     if kind in MECHANIC_CATALOGS:
         table, desc_field = MECHANIC_CATALOGS[kind]
         idx = {}
@@ -473,6 +474,24 @@ def catalog(kind):
         return [{"id": r["id"], "name": text_of(text, r["name"]) or r["code"], "code": r["code"],
                  "desc": plain_text(text_of(text, r.get("desc")))}
                 for r in world_table("fight_environment_skill") if r.get("if_display")]
+    if kind in ("buff", "look"):
+        import skills
+        found = skills.buff_givers(sys.modules[__name__]) if kind == "buff" else skills.creation_looks(sys.modules[__name__])
+        groups = {str(g) for gs in found.values() for g in gs[:3]}
+        top = cached(("skill_top_levels",), lambda: skills._top_levels(sys.modules[__name__]))
+        named = {g: text_of(text, top[int(g)].get("name")) for g in groups if int(g) in top}
+
+        def who(gs):
+            shown = dict.fromkeys(named.get(str(g)) or f"hidden skill {g}" for g in gs[:3])
+            return ", ".join(shown) + (" …" if len(gs) > 3 else "")
+        if kind == "look":
+            return [{"id": code, "name": code, "desc": "Seen in: " + who(gs)} for code, gs in sorted(found.items())]
+        buffs = world_index("battle_buff")
+        return [{"id": int(b), "type": int((buffs.get(b) or {}).get("type") or 0), "desc": "Given by " + who(gs)}
+                for b, gs in found.items() if b in buffs]
+    if kind == "item":
+        return [{"id": r["id"], "name": plain_text(text_of(text, r.get("item_name"))) or r["code"], "code": r["code"],
+                 "desc": plain_text(text_of(text, r.get("introduction")))} for r in world_table("item")]
     if kind == "story":
         import content
         return [{"id": n, "name": n} for n in sorted(content.originals())]
@@ -480,6 +499,29 @@ def catalog(kind):
         import content
         return [{"id": n, "name": n} for n in content.event_images()]
     raise KeyError(kind)
+
+
+ACCOUNT_CATALOGS = {"dolls": "gun", "equipment": "equip", "fairies": "fairy", "hocs": "hoc", "coalition": "sangvis",
+                    "items": "item"}
+
+
+def account_page(uid):
+    """The save editor's view of an account (gfserver/save_editor.py), with names, and the picker each section uses."""
+    from gfserver import save_editor
+    try:
+        page = save_editor.load(uid)
+    except save_editor.EditError as e:
+        raise KeyError(str(e))
+    for kind, sec in page["sections"].items():
+        cat = ACCOUNT_CATALOGS[kind]
+        named = {int(r["id"]): r.get("name") or r.get("code") or "" for r in cached(("catalog", cat), lambda: catalog(cat))}
+        if kind == "fairies":       # the fairy catalogue is the playable ones; owned extras keep a name too
+            named.update({int(r["id"]): text_of(world_text(), r["name"]) or r["code"] for r in world_table("fairy")
+                          if int(r["id"]) not in named})
+        sec["catalog"] = cat
+        for r in sec["rows"]:
+            r["name"] = named.get(int(r["id"])) or f"#{r['id']}"
+    return page
 
 
 # ---------------------------------------------------------------------------- entities
@@ -870,6 +912,17 @@ def delete_entity(mod_name, kind, eid):
         elif kind == "skill":
             mod["tables"]["battle_skill_config"] = [r for r in mod["tables"].get("battle_skill_config", [])
                                                     if str(r.get("skill_group_id")) != eid]
+        elif kind == "equip":
+            put_rows(mod, "equip", [], remove_keys=[eid])
+            for f in TEXT_FIELDS["equip"]:
+                mod["meta"]["text"].pop(text_key("equip", f, eid), None)
+            set_grant(mod, "equips", eid, None)
+        elif kind in ("fairy", "hoc"):
+            table, grant = ("fairy", "fairies") if kind == "fairy" else ("squad", "squads")
+            put_rows(mod, table, [], remove_keys=[eid])
+            for f in TEXT_FIELDS[table]:
+                mod["meta"]["text"].pop(text_key(table, f, eid), None)
+            set_grant(mod, grant, eid, None)
         elif kind in ("ally", "building"):
             table = "ally_team" if kind == "ally" else "building"
             if kind == "ally":
@@ -926,7 +979,9 @@ def mod_summary(name):
     # skills a doll's conditional-skill rules made (combos.py): edited through the doll, not listed
     made = {int(g) for c in (mod["meta"].get("combos") or {}).values() for g in (c.get("ids") or {}).get("groups") or []}
     ents = {
-        "unit": [{"id": r["id"], "name": label("gun", r["id"])} for r in t.get("gun", []) if not r.get("_delete")],
+        # a doll's Neural Upgrade row is edited with the doll
+        "unit": [{"id": r["id"], "name": label("gun", r["id"])} for r in t.get("gun", []) if not r.get("_delete")
+                 and not (int(r["id"]) > 20000 and int(r["id"]) - 20000 in {int(g["id"]) for g in t.get("gun", [])})],
         "sangvis": [{"id": r["id"], "name": label("sangvis", r["id"])} for r in t.get("sangvis", []) if not r.get("_delete")],
         "enemy": [{"id": r["id"], "name": label("enemy_character_type", r["id"])}
                   for r in t.get("enemy_character_type", []) if not r.get("_delete")],
@@ -934,6 +989,9 @@ def mod_summary(name):
         "map": [{"id": m, "name": label("mission", m)} for m in _changed_maps(mod)],
         "ally": [{"id": r["id"], "name": label("ally_team", r["id"])} for r in t.get("ally_team", []) if not r.get("_delete")],
         "building": [{"id": r["id"], "name": label("building", r["id"])} for r in t.get("building", []) if not r.get("_delete")],
+        "equip": [{"id": r["id"], "name": label("equip", r["id"])} for r in t.get("equip", []) if not r.get("_delete")],
+        "fairy": [{"id": r["id"], "name": label("fairy", r["id"])} for r in t.get("fairy", []) if not r.get("_delete")],
+        "hoc": [{"id": r["id"], "name": label("squad", r["id"])} for r in t.get("squad", []) if not r.get("_delete")],
         "skill": [{"id": g, "name": label("battle_skill_config", g * 100 + 10)}
                   for g in sorted({int(r.get("skill_group_id") or int(r["id"]) // 100) for r in t.get("battle_skill_config", [])})
                   if g not in made],
@@ -942,7 +1000,8 @@ def mod_summary(name):
     owned = {"gun", "sangvis", "enemy_character_type", "enemy_team", "enemy_in_team", "mission", "spot",
              "battle_skill_config", "battle_trigger", "battle_target_select_ai", "battle_buff", "battle_action_config",
              "battle_creation", "battle_hurt_config", "battle_formula", "battle_watch", "battle_watch_trigger",
-             "sangvis_resolution", "normal_activity", "mission_event", "ally_team", "gun_in_ally", "building"}
+             "sangvis_resolution", "normal_activity", "mission_event", "ally_team", "gun_in_ally", "building", "equip",
+             "fairy", "squad"}
     ents["row"] = [{"id": f"{tb}:{r.get(key_of(tb))}", "show": r.get(key_of(tb)),
                     "name": " · ".join(filter(None, [table_label(tb), text_of(text, (world_index(tb).get(str(r.get(key_of(tb)))) or {}).get("name")) if tb in world_tables() else ""]))}
                    for tb, rows in t.items() if tb not in owned for r in rows]
@@ -951,6 +1010,13 @@ def mod_summary(name):
     import assets
     ents["assets"] = assets.summary(mod)
     hidden = {f"{t}:{k}" for t, k in assets.owned(mod)[0]}      # rows of added pictures and music: on their page
+    import designs
+    for r in t.get("fairy", []):      # a fairy's own map skill and a HOC's chips: edited with them
+        own = designs._fairy_own_map(mod, world_index("fairy").get(str(r["id"])) or {})
+        if own:
+            hidden |= {f"mission_skill_config:{x['id']}" for x in own[0]} | {f"mission_buff_config:{own[1]['id']}"}
+    mine = {int(r["id"]) for r in t.get("squad", [])}
+    hidden |= {f"squad_chip:{c['id']}" for c in t.get("squad_chip", []) if int(c["id"]) // 1000 in mine}
     ents["row"] = [r for r in ents["row"] if r["id"] not in hidden]
     meta = {k: v for k, v in mod["meta"].items() if k not in ("text", "grant", "map_rules", "combos")}
     return {"meta": meta, "entities": ents, "campaign": mod["meta"].get("campaign") or mod["meta"].get("chapter")}
@@ -1052,12 +1118,33 @@ def lookups():
              for r in world_table("equip_type") if r["type"]]
     team_ai = {k: {"label": v, "param": models.TEAM_AI_PARAM.get(k)} for k, v in models.TEAM_AI_LABELS.items()}
     return {"gun_types": models.GUN_TYPES, "tile_stats": models.TILE_STATS, "equip_categories": models.EQUIP_CATEGORIES,
-            "equip_types": equip, "factions": models.FACTIONS, "sangvis_classes": models.SANGVIS_CLASSES,
+            "equip_types": equip, "equip_stats": models.EQUIP_STATS, "factions": models.FACTIONS, "sangvis_classes": models.SANGVIS_CLASSES,
             "enemy_types": models.ENEMY_TYPES, "enemy_stats": [[k, label] for k, _, label in models.ENEMY_STATS],
             "team_ai": team_ai, "team_tags": models.TEAM_TAGS, "map_kinds": models.MAP_KINDS, "map_ai": models.MAP_AI,
             "skill2_kinds": models.SANGVIS_SKILL2_KINDS, "skill_presets": skills.PRESETS,
             "mission_icons": mission_icons(), "score_template": models.score_design(models.SCORE_TEMPLATE),
-            "ally_ai": models.ALLY_AI_LABELS, "building_sides": models.BUILDING_SIDES}
+            "ally_ai": models.ALLY_AI_LABELS, "building_sides": models.BUILDING_SIDES,
+            "fairy_stats": models.FAIRY_STATS, "fairy_roles": models.FAIRY_ROLES, "fairy_skill_kinds": models.FAIRY_SKILL_KINDS,
+            "fairy_map_skills": fairy_map_skills(), "hoc_stats": models.HOC_STATS,
+            "hoc_types": {int(t["type_id"]): text_of(text, t["name"]) for t in world_table("squad_type") if int(t["type_id"]) < 100}}
+
+
+def fairy_map_skills():
+    """The game's strategy fairies' map skills: [{"id": skill group, "name", "desc"}] (level 10)."""
+    text = world_text()
+    rows = {}
+    for r in world_table("mission_skill_config"):
+        if r["skill_group_id"] not in rows or r["level"] > rows[r["skill_group_id"]]["level"]:
+            rows[r["skill_group_id"]] = r
+    out = []
+    for f in world_table("fairy"):
+        skill = str(f.get("skill_id") or "")
+        if skill.startswith("*") and int(f.get("category") or 0) == 2 and skill[1:].isdigit() and int(skill[1:]) in rows:
+            r = rows[int(skill[1:])]
+            out.append({"id": int(skill[1:]), "name": f"{text_of(text, f['name'])}: {plain_text(text_of(text, r.get('name')))}",
+                        "desc": plain_text(text_of(text, r.get("description"))),
+                        "cooldown": int(r.get("cd_time") or 0), "cost": int(r.get("consumption") or 0)})
+    return list({x["id"]: x for x in out}.values())
 
 
 def meta_info():
@@ -1066,6 +1153,8 @@ def meta_info():
     return {
         "tables": tables, "guide": guide(), "text_fields": TEXT_FIELDS, "free_from": FREE_FROM,
         "base_version": base().version,
+        "formula_words": sorted({w.lstrip("#@").lower() for r in base().table("battle_formula")     # what mods.py accepts
+                                 for w in mods._WORD.findall(str(r.get("formula") or ""))}),
         "team_ai": [{"id": r["id"], "code": r.get("code"), "name": text_of(world_text(), r.get("name"))}
                     for r in world_table("team_ai")] if "team_ai" in sch else [],
     }
@@ -1119,13 +1208,16 @@ class Handler(BaseHTTPRequestHandler):
                     except mod_share.ShareError as e:
                         return self._send(404, {"error": str(e)})
                     return self._send(200, data, "application/zip", download=fname)
+                if len(route) == 3 and route[0] == "mod" and route[2] == "battle-report":
+                    import packs
+                    return self._send(200, packs.battle_report(route[1]))
                 if route == ["picture"]:
                     data = picture(q.get("kind"), q.get("id"))
                     return self._send(200, data, "image/png") if data else self._send(404, {"error": "no picture"})
                 if len(route) == 2 and route[0] == "catalog":
-                    return self._send(200, catalog(route[1]))
+                    return self._send(200, cached(("catalog", route[1]), lambda: catalog(route[1])))
                 if route == ["enemy-at"]:
-                    return self._send(200, {"line": enemy_at(q.get("id"), q.get("level"), q.get("links"))})
+                    return self._send(200, {"line": enemy_at(q.get("id"), q.get("level"), q.get("links"), q.get("pct"))})
                 if len(route) == 3 and route[0] == "entity":
                     return self._send(200, load_entity(q.get("mod"), route[1], route[2]))
                 if len(route) == 2 and route[0] == "new":
@@ -1139,6 +1231,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {k: text.get(k, "") for k in (q.get("keys") or "").split(",") if k})
                 if route == ["names"]:
                     return self._send(200, names(q.get("table"), (q.get("ids") or "").split(",")))
+                if route == ["accounts"]:
+                    from gfserver import save_editor
+                    return self._send(200, save_editor.accounts())
+                if len(route) == 2 and route[0] == "account":
+                    return self._send(200, account_page(route[1]))
                 import designs
                 if route == ["map-config"]:
                     return self._send(200, map_config_list())
@@ -1192,6 +1289,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": str(e)})
 
     def do_POST(self):
+        changed()       # any POST may write mod files
         u = urllib.parse.urlsplit(self.path)
         parts = [urllib.parse.unquote(p) for p in u.path.split("/") if p]
         try:
@@ -1221,7 +1319,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, mod_summary(route[1]))
             if route and len(route) == 3 and route[0] == "mod" and route[2] == "save-design":
                 import designs
-                return self._send(200, designs.save(route[1], body["kind"], body["design"]))
+                return self._send(200, designs.save(route[1], body["kind"], body["design"], force=bool(body.get("force"))))
+            if route and len(route) == 3 and route[0] == "mod" and route[2] == "restore":
+                import guard
+                return self._send(200, guard.restore(route[1], body["kind"], body["id"], body.get("which") or "previous"))
             if route and len(route) == 3 and route[0] == "mod" and route[2] == "delete-design":
                 import designs
                 return self._send(200, designs.delete(route[1], body["kind"], body["id"]))
@@ -1237,6 +1338,12 @@ class Handler(BaseHTTPRequestHandler):
             if route and len(route) == 3 and route[0] == "mod" and route[2] == "story-import":
                 import content
                 return self._send(200, content.import_story(route[1], body.get("files") or []))
+            if route and len(route) == 3 and route[0] == "mod" and route[2] == "skill-pack":
+                import packs
+                try:
+                    return self._send(200, packs.apply(route[1], body.get("pack")))
+                except packs.PackError as e:
+                    return self._send(400, {"error": str(e)})
             if route and len(route) == 3 and route[0] == "mod" and route[2] == "copy-cn":
                 import content
                 return self._send(200, content.copy_from_cn(route[1], body.get("table"), body.get("ids") or []))
@@ -1252,6 +1359,16 @@ class Handler(BaseHTTPRequestHandler):
                 act = {"asset-upload": assets.upload, "asset-add": assets.add, "asset-remove": assets.remove,
                        "asset-rename": assets.rename}[route[2]]
                 return self._send(200, act(route[1], body))
+            if route and len(route) in (2, 3) and route[0] == "account":
+                from gfserver import save_editor
+                try:
+                    if route[2:] == ["restore"]:
+                        save_editor.restore(route[1])
+                    else:
+                        save_editor.save(route[1], body)
+                except save_editor.EditError as e:
+                    return self._send(400, {"error": str(e)})
+                return self._send(200, account_page(route[1]))
             if route == ["build"]:
                 return self._send(200, run_build())
             return self._send(404, {"error": "not found"})
@@ -1265,8 +1382,12 @@ class Handler(BaseHTTPRequestHandler):
         f = (STATIC / rel).resolve()
         if STATIC.resolve() not in f.parents or not f.is_file():
             return self._send(404, b"not found", "text/plain")
-        ctype = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}.get(f.suffix, "application/octet-stream")
-        return self._send(200, f.read_bytes(), ctype + "; charset=utf-8")
+        ctype = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".md": "text/markdown"}.get(f.suffix, "application/octet-stream")
+        data = f.read_bytes()
+        if f.name == "claude-doll-guide.md":      # the tables' address is kept with the project's own (gfserver/updater.py)
+            from gfserver import updater
+            data = data.replace(b"{{GAME_TABLES}}", updater.GAME_TABLES.encode("utf-8"))
+        return self._send(200, data, ctype + "; charset=utf-8")
 
 
 # ------------------------------------------------------------------ map config (not a mod)
@@ -1399,11 +1520,22 @@ def names(table, ids):
     return {i: text_of(text, (idx.get(i) or {}).get("name")) or (idx.get(i) or {}).get("code", "") for i in ids}
 
 
+def _warm():
+    """Parse the tables the unit and skill editors need while the player looks at the first page."""
+    import skills
+    for t in ("gun", "battle_skill_config", *skills.TABLES):
+        try:
+            base().table(t)
+        except Exception:       # noqa: BLE001 - only a head start; the editor parses on demand
+            pass
+
+
 def main():
     sys.modules.setdefault("studio", sys.modules[__name__])     # designs.py imports this module by name
     t0 = time.time()
     base().text()
     print(f"base data {base().version}, text loaded in {time.time() - t0:.1f}s")
+    threading.Thread(target=_warm, daemon=True).start()
     httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"Mod Studio on http://127.0.0.1:{PORT}/")
     httpd.serve_forever()

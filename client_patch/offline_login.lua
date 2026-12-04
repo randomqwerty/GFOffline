@@ -25,10 +25,19 @@ xlua.hotfix(CS.SunBornUserCenter, {
 	PCLoin_Hot = function(self, onLoginSuc)
 		if onLoginSuc ~= nil then onLoginSuc(OFFLINE_PID, OFFLINE_TOKEN) end
 	end,
-	-- analytics calls to Sunborn endpoints; nothing to report offline
+	-- analytics calls to Sunborn endpoints (track-us.sunborngame.com/t.gif; SunbornTrackEvent is sent when
+	-- auto battle is switched on or off); nothing to report offline
 	TrackUserLogin = function(self) end,
 	TrackUserLoginPlatform = function(self) end,
 	TrackThirdLogin = function(self) end,
+	TrackUserRegister = function(self) end,
+	TrackCreateUserRole = function(self) end,
+	TrackClientActivate4DBCenter = function(self) end,
+	TrackUserThirdPay = function(self) end,
+	TrackUserLevelUp = function(self) end,
+	TrackUserMission = function(self) end,
+	TrackUserSign = function(self) end,
+	SunbornTrackEvent = function(self) end,
 })
 
 xlua.hotfix(CS.SDKAdapter, 'PCSDKLogin_Login', function()

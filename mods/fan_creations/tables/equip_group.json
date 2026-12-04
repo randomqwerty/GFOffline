@@ -1,0 +1,8 @@
+[
+ {"id": 9001, "name": "equip_group-10009001", "des": "equip_group-20009001", "code": "EgroupM14", "equip_unit": "0,8017,8018", "group_skill": "2:9100501", "fit_gun": "124,20124", "is_addition": 0},
+ {"id": 9002, "name": "equip_group-10009002", "des": "equip_group-20009002", "code": "EgroupPPSh41", "equip_unit": "8025,286,197", "group_skill": "3:9100489", "fit_gun": "115,20115", "is_addition": 0},
+ {"id": 9003, "name": "equip_group-10009003", "des": "equip_group-20009003", "code": "EgroupASVAL", "equip_unit": "93,8027,248", "group_skill": "3:9100491", "fit_gun": "118,20118", "is_addition": 0},
+ {"id": 9004, "name": "equip_group-10009004", "des": "equip_group-20009004", "code": "EgroupPM", "equip_unit": "0,263,8031", "group_skill": "2:9100522", "fit_gun": "220,20220", "is_addition": 0},
+ {"id": 9005, "name": "equip_group-10009005", "des": "equip_group-20009005", "code": "Egroup97typeS", "equip_unit": "161,8032,0", "group_skill": "2:9100539", "fit_gun": "129,20129", "is_addition": 0},
+ {"id": 9006, "name": "equip_group-10009006", "des": "equip_group-20009006", "code": "Egroup97typeS", "equip_unit": "161,8033,0", "group_skill": "2:9100543", "fit_gun": "130,20130", "is_addition": 0}
+]

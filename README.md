@@ -19,8 +19,9 @@ Disclaimer: created with assistance from Claude after doing the decompilation my
 
 | Tab | Description |
 |---|---|
-| Play | Starts the server and the game, sets up the game folders, opens Mod Studio. |
-| Battle tools | Switches for additional tools related to in-game battles. Any logs are written to `battle_logs`. |
+| Play | Starts the server and the game, picks the account, sets up the game folders, opens Mod Studio. |
+| Events | Runs a past Theater season again, and picks the costume Gashapon pools and Coalition capture areas on offer. |
+| Battle tools | Switches for additional tools related to in-game battles (logs go to `battle_logs`), game rules and formation rules. |
 | Map | Map of the active mission. |
 | Keys | Edits keybinds for fights and story scenes. |
 | Tools | Miscellaneous tools. |
@@ -34,7 +35,11 @@ Pick the account under **Account** on the Play tab:
 - "Your account": Your own account file in `player/` (see below) if it exists. Otherwise, uses the sample account.
 - "Sample account": A sample endgame account.
 - "New account": Starts a brand new account from the tutorial.
-- "Perfect account": A (mostly) "perfect" account with all units and skins. Includes multiple of each equipment and Coalition mook, all maps unlocked, all items at their limit, and all achievements.
+- "Perfect account": A (mostly) "perfect" account with all units and skins. Includes multiple of each equipment and Coalition mook, all maps unlocked, all items at their limit, and all achievements. Dolls with a Neural Upgrade come both upgraded and plain.
+
+Each kind can have more than one account: its list beside it shows each one's name and level, and "Start another…" makes a new one. With several files in `player/`, the list picks which one is "Your account".
+
+**Edit accounts** (under the list) opens the account editor in Mod Studio: change resources and storage, and add, change or remove T-Dolls, equipment, fairies, HOCs, Coalition units and items. Close the game before saving; each save keeps a copy you can go back to with Undo last save.
 
 Each account's progress is kept separately in `saves/`. To play your own account, keep its data from the live game while the service is still up. All of it goes in `player/`.
 
@@ -93,5 +98,6 @@ Otherwise, Luffberry Chess is the other main limitation that I am aware of. The 
 | `client_patch/` | Lua hotfixes added to the game copy, primarily for offline mode and battle tools. |
 | `data/` | Table layouts, Luffberry Chess protocol, sample/new account files, shop/gacha files, spawn tables |
 | `mods/` | Mods |
+| `logs/` | Logs from the launcher |
 | `tools/` | Setup, patching, mod builds, archiving, Mod Studio |
 | `packaging/` | Builds the release files |

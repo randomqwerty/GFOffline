@@ -36,6 +36,7 @@ def import_logs(logs, out=None, say=print):
     data.setdefault("missions", {})
     table_teams = {int(r["id"]): int(r["enemy_team_id"] or 0) for r in stc.table("spot")}
     table_allies = {int(r["id"]): int(r["ally_team_id"] or 0) for r in stc.table("spot")}
+    heliports = import_spawns.heliport_spots()
     got = {}
     for log in logs:
         digest = hashlib.sha256(Path(log).read_bytes()).hexdigest()
@@ -43,7 +44,7 @@ def import_logs(logs, out=None, say=print):
             say(f"{Path(log).name}: already imported")
             continue
         entries = read_log(log)
-        spawns = import_spawns.collect(entries, table_teams, table_allies)
+        spawns = import_spawns.collect(entries, table_teams, table_allies, heliports)
         fresh = {}
         import_spawns.merge({"missions": fresh}, spawns)
         for mid, runs in recordings.collect_markers(entries, import_spawns._mission_id).items():

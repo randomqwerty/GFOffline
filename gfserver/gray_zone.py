@@ -6,7 +6,8 @@ A run is one stc daily_map_spot map (map_id). Each cell becomes a hex entry
 by its spot_type (DailyMapHexType): 1 Battle / 2 Fairy / 3 HOC / 6 Vehicle cells draw a mission from
 daily_mission_group (that type, the run's difficulty, the cell's difficulty_group, state_type 1 day
 and 2 night; Vehicle cells use difficulty 4), 7 Ex cells a vehicle mission from daily_exmission_group,
-4 Chat cells a daily_event offering one of its option pairs, 5 Obstacle cells nothing; the start cell
+4 Chat cells a daily_event offering EVENT_CHOICES of its options at random (two tiers of one buff may both
+come up), 5 Obstacle cells nothing; the start cell
 (sub_type 1) is finished from the start. Battles are ordinary missions (Mission/startMission); a win
 on a cell's mission finishes it (missions._check_win calls on_mission_win), adds its group's daily_pt
 to the running daily_pass item and moves the commander there.
@@ -16,12 +17,15 @@ Reply formats (from the client's handlers):
       (DailyExploreData$$RefreshAllData). Status: map_id, spot_id, prev_spot_id, total_spot_num,
       total_boss_num, total_complete_num, total_ex_num, difficulty, next_free_time,
       fight_environment_skill ("option,skill,rounds,battles,delay;..."), plan, ex_ticket.
-  Daily/startPlan {"plan"} -> {}; Daily/finishPlan {} -> {"mission_drop": ""} (the commander ends on the
-      plan's last cell)
+  Daily/startPlan {"plan": "<points>,<ticket flag>|<spot>,<spot>..."} -> {}; the plan stays in the status
+      while it runs, and status.mission_drop collects the dolls its battles dropped ({"item": [], "gun":
+      {"<gun_id>": count}}); Daily/finishPlan {} -> {"mission_drop"} and both are cleared (the commander ends on
+      the plan's last cell). A won cell's points are in its mission_win_result.reward_item (live packet log).
   Daily/eventOption {"spot_id", "option_id"} -> the status part of the above (RefreshMapStatus): the
       option's fight environment skill joins the status and the cell is finished
   Daily/getExmissionLog {"mission_id"} -> []
-daily_pass milestones ("pt" thresholds -> "gift" prizes) are mailed (mail type 27) as points cross them.
+daily_pass milestones ("pt" thresholds -> "gift" prizes) are mailed (mail type 27) as points cross them; the
+unclaimed ones go out in daily_mail_list.
 APPROXIMATION: the cell-to-pool rules above, the random choices (map, missions, event options) and the
 "1:"/"2:" mission prefixes are inferred; drops, perfect-clear prizes and the paid gift2 track are not given.
 """
@@ -36,6 +40,7 @@ START, BOSS = 1, 2
 POOL_TYPE = {BATTLE: 1, FAIRY: 2, SQUAD: 3, VEHICLE: 6}
 VEHICLE_DIFFICULTY = 4
 DAY, NIGHT = 1, 2
+EVENT_CHOICES = 3       # buffs an event cell offers
 MAIL_DAILY_EXPLORE = 27
 
 
@@ -74,12 +79,9 @@ def _pool(kind, difficulty, band, state_type):
     return min(rows, key=lambda g: abs(int(g["difficulty_group"]) - max(1, band)))
 
 
-def _option_pairs(event):
-    """An event's options, in their pairs (101/102, 203/204, ...)."""
-    pairs = {}
-    for o in _ids(event["options"]):
-        pairs.setdefault(o // 100, []).append(o)
-    return list(pairs.values())
+def _event_choices(event, rng=random):
+    opts = _ids(event["options"])
+    return ",".join(str(o) for o in rng.sample(opts, min(EVENT_CHOICES, len(opts))))
 
 
 def generate(state, difficulty=1, rng=random, map_id=None):
@@ -104,7 +106,7 @@ def generate(state, difficulty=1, rng=random, map_id=None):
                                     for st in (DAY, NIGHT))
         elif kind == CHAT:
             event = rng.choice(list(_events().values()))
-            h["event"], h["event_options"] = int(event["id"]), ",".join(str(o) for o in rng.choice(_option_pairs(event)))
+            h["event"], h["event_options"] = int(event["id"]), _event_choices(event, rng)
         hexes[str(sid)] = h
     start = start or int(sorted(_maps()[map_id], key=lambda r: int(r["spot_id"]))[0]["spot_id"])
     content = [h for h in hexes.values() if h["mission"] or h["event"]]
@@ -112,7 +114,7 @@ def generate(state, difficulty=1, rng=random, map_id=None):
               "total_spot_num": len(content),
               "total_boss_num": sum(1 for sp in _maps()[map_id] if int(sp["sub_type"]) == BOSS),
               "total_complete_num": 0, "total_ex_num": 0, "difficulty": int(difficulty), "next_free_time": 0,
-              "fight_environment_skill": "", "plan": "",
+              "fight_environment_skill": "", "plan": "", "mission_drop": "",
               "ex_ticket": int(((state.get("_daily_run") or {}).get("status") or {}).get("ex_ticket") or 0)}
     state["_daily_run"] = {"status": status, "hexes": hexes, "groups": _mission_groups(hexes)}
     return state["_daily_run"]
@@ -136,7 +138,11 @@ def _run(state):
         mid = int(old.get("map_id") or 0)
         run = generate(state, int(old.get("difficulty") or 1), map_id=mid if mid in _maps() else None)
         run["status"]["ex_ticket"] = int(old.get("ex_ticket") or 0)
-    return state["_daily_run"]
+    run = state["_daily_run"]
+    for h in run["hexes"].values():     # event cells made before they offered EVENT_CHOICES options
+        if h["event"] and not h["spot_num"] and len(_ids(h["event_options"])) < EVENT_CHOICES                 and int(h["event"]) in _events():
+            h["event_options"] = _event_choices(_events()[int(h["event"])])
+    return run
 
 
 def _pass(now):
@@ -155,7 +161,14 @@ def _points(state, now):
 def _status_reply(state, now):
     run = _run(state)
     return {"daily_status_with_user_info": run["status"], "daily_pt_item": _points(state, now),
-            "daily_mail_list": [], "daily_perfect_prize": 0}
+            "daily_mail_list": _pt_mails(state, now), "daily_perfect_prize": 0}
+
+
+def _pt_mails(state, now):
+    """The unclaimed point-milestone mails: the map shows them as its reward pop-up and claims them with
+    Index/QuickGetQuestsResourceInMails {"type": 27} (live packet log)."""
+    return [m for m in quests._mails(state) if m["type"] == MAIL_DAILY_EXPLORE and not m["if_received"]
+            and int(m.get("end_time") or 0) > now]
 
 
 def index(state, body, now=None):
@@ -179,11 +192,24 @@ def start_plan(state, body):
 
 def finish_plan(state, body):
     status = _run(state)["status"]
-    steps = _ids(str(status.get("plan") or "").replace("|", ",").replace(";", ","))
+    steps = _ids(str(status.get("plan") or "").partition("|")[2])
     if steps:
         status["prev_spot_id"], status["spot_id"] = status["spot_id"], steps[-1]
     status["plan"] = ""
-    return {"mission_drop": ""}
+    drop, status["mission_drop"] = status.get("mission_drop") or "", ""
+    return {"mission_drop": drop}
+
+
+def note_drops(state, gun_ids):
+    """Dolls a battle of the running plan dropped, for its mission_drop."""
+    status = ((state.get("_daily_run") or {}).get("status")) or {}
+    if not status.get("plan"):
+        return
+    import json
+    drop = json.loads(status.get("mission_drop") or '{"item": [], "gun": {}}')
+    for g in gun_ids:
+        drop["gun"][str(g)] = drop["gun"].get(str(g), 0) + 1
+    status["mission_drop"] = json.dumps(drop, separators=(",", ":"))
 
 
 def _finish(state, h, now):
@@ -210,7 +236,7 @@ def event_option(state, body, now=None):
 
 
 def on_mission_win(state, mission_id, now=None):
-    """A won mission that belongs to the current run finishes its cell and pays its points."""
+    """A won mission that belongs to the current run finishes its cell and pays its points: (item id, points), else None."""
     now, run = int(now or time.time()), state.get("_daily_run")
     if not run:
         return
@@ -222,10 +248,12 @@ def on_mission_win(state, mission_id, now=None):
     _finish(state, h, now)
     row = _pass(now)
     if row is None:
-        return
+        return None
     item = squads._item(state, str(row["item"]))
     before = int(item["number"])
-    item["number"] = str(before + int(run["groups"].get(mid) or 0))
+    pts = int(run["groups"].get(mid) or 0)
+    item["number"] = str(before + pts)
     for need, prize in zip(_ids(row["pt"]), _ids(row["gift"])):
         if before < need <= int(item["number"]):
             quests._prize_mail(state, MAIL_DAILY_EXPLORE, need, "daily_pass", prize)
+    return int(row["item"]), pts

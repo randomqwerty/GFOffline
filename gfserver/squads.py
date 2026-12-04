@@ -453,7 +453,7 @@ def panel_attribute(state, q, attr="assist_def_break"):
     total = math.ceil(round(base, 4))
     group = int(row.get("advanced_bonus") or 0)
     adv = int(q.get("advanced_level") or 0)
-    total += next((int(r[attr] or 0) for r in stc.table("squad_advanced_bonus")
+    total += next((int(r.get(attr) or 0) for r in stc.table("squad_advanced_bonus")
                    if int(r["group_id"]) == group and int(r["lv"]) == adv), 0)
     lib = state.get("chip_with_user_info") or {}
     lib = lib if isinstance(lib, dict) else {str(r.get("chip_id")): r for r in lib}

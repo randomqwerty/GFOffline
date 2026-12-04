@@ -37,6 +37,9 @@ const S = { meta: null, L: null, mod: null, summary: null, ent: null, catalogs: 
 
 const KINDS = {
   unit: { label: "T-Dolls", catalog: "gun", one: "T-Doll" },
+  equip: { label: "Exclusive equipment", catalog: "equip", one: "equipment item" },
+  fairy: { label: "Fairies", catalog: "fairy", one: "fairy" },
+  hoc: { label: "HOCs (Heavy Ordnance Corps)", catalog: "hoc", one: "HOC" },
   sangvis: { label: "Coalition units", catalog: "sangvis", one: "Coalition unit" },
   enemy: { label: "Enemies", catalog: "enemy", one: "enemy" },
   team: { label: "Enemy teams", catalog: "team", one: "enemy team" },
@@ -53,12 +56,28 @@ const KINDS = {
 };
 const NAME_TABLE = { skill: "skill", enemy: "enemy_character_type", team: "enemy_team", gun: "gun", sangvis: "sangvis", mission: "mission" };
 const dirty = () => { S.dirty = true; };
+
+/** Inner workings (guard.py): without Advanced editing, el's controls are disabled, with a note saying why
+    (`why` "" = not locked; quiet: no note). Controls added later (lists drawn after a lookup) are disabled too. */
+function lockIf(el, why, opts = {}) {
+  if (!why || S.advanced || !el) return el;
+  el.classList.add("locked");
+  const off = () => el.querySelectorAll("input, select, textarea, button").forEach(x => { if (!x.closest(".keep") && !x.disabled) x.disabled = true; });
+  if (!opts.quiet) el.prepend(h("div", { class: "lock-note" }, `Locked: ${why} Turn on Advanced editing to change it.`));
+  off();
+  new MutationObserver(off).observe(el, { childList: true, subtree: true });
+  return el;
+}
 const num = (v) => (v === "" || v === null || v === undefined || isNaN(+v)) ? 0 : +v;
 
 // ------------------------------------------------------------------ data helpers
 
 async function catalog(kind) {
-  if (!S.catalogs[kind]) S.catalogs[kind] = kind.startsWith("models_") ? await api("models/" + kind.slice(7)) : await api("catalog/" + kind);
+  // the promise is kept, so calls made while it loads share one request
+  if (!S.catalogs[kind]) {
+    S.catalogs[kind] = kind.startsWith("models_") ? api("models/" + kind.slice(7)) : api("catalog/" + kind);
+    S.catalogs[kind].catch(() => { delete S.catalogs[kind]; });
+  }
   return S.catalogs[kind];
 }
 
@@ -92,7 +111,10 @@ function textInput(obj, key, opts = {}) {
 }
 
 function selectInput(obj, key, choices, opts = {}) {
-  const el = h("select", {}, Object.entries(choices).map(([v, label]) => h("option", { value: v }, label)));
+  // values that mean the same thing (two "Always") are offered once, as the one in use if it is one of them
+  const cur = String(obj[key] ?? ""), all = Object.entries(choices), seen = new Set();
+  const el = h("select", {}, all.filter(([v, label]) => !(v !== cur && all.some(([v2, l2]) => v2 === cur && l2 === label)))
+    .filter(([, label]) => !seen.has(label) && seen.add(label)).map(([v, label]) => h("option", { value: v }, label)));
   el.value = String(obj[key] ?? "");
   if (el.value !== String(obj[key] ?? "") && obj[key] !== undefined) { el.append(h("option", { value: obj[key] }, opts.other ? opts.other(obj[key]) : `${obj[key]} (kept as it is)`)); el.value = String(obj[key]); }
   el.addEventListener("change", () => { const v = el.value; obj[key] = /^-?\d+$/.test(v) && !opts.text ? parseInt(v, 10) : v; dirty(); opts.onChange && opts.onChange(); });
@@ -132,7 +154,7 @@ function skillSlot(obj, key, label, help) {
   show();
   return field(label, h("div", {}, h("div", { class: "row" }, name,
     h("button", { class: "small", onclick: async () => { const id = await pickDialog("skill", `Pick ${label.toLowerCase()}`); if (id !== null) { obj[key] = Number(id); dirty(); show(); } } }, "Pick…"),
-    h("button", { class: "small", title: "Open this skill in the skill editor", onclick: () => obj[key] && openEntity("skill", obj[key]) }, "Open"),
+    h("button", { class: "small", title: "Open this skill in the skill editor", onclick: () => obj[key] && openEntity("skill", obj[key], { from: true }) }, "Open"),
     h("button", { class: "small", onclick: () => { obj[key] = 0; dirty(); show(); } }, "Clear")), about), help);
 }
 
@@ -143,8 +165,12 @@ function skillList(obj, key, label, help) {
     const ids = obj[key] || [];
     const n = await lookupNames("skill", ids);
     const descs = await Promise.all(ids.map(skillDesc));
-    box.replaceChildren(...ids.map((id, i) => h("span", { class: "pill", title: descs[i] }, `${n[id] || "(unnamed)"} · ${id} `,
-      h("button", { class: "small", onclick: () => { obj[key].splice(i, 1); dirty(); render(); } }, "✕"))),
+    const helpers = (S.ent && S.ent.helpers) || {};
+    const open = (id) => h("button", { class: "small", title: "Open this skill in the skill editor", onclick: () => openEntity("skill", id, { from: true }) }, "Open");
+    box.replaceChildren(...ids.map((id, i) => helpers[id] && !S.advanced
+      ? h("span", { class: "pill", title: `Part of the unit's inner workings: ${helpers[id]} Turn on Advanced editing to remove it.` }, `${n[id] || "(unnamed)"} · ${id} · inner workings `, open(id))
+      : h("span", { class: "pill", title: descs[i] }, `${n[id] || "(unnamed)"} · ${id} `, open(id),
+        h("button", { class: "small", title: "Remove", onclick: () => { obj[key].splice(i, 1); dirty(); render(); } }, "✕"))),
       h("button", { class: "small", onclick: async () => { const id = await pickDialog("skill", `Add to ${label.toLowerCase()}`); if (id !== null) { (obj[key] ||= []).push(Number(id)); dirty(); render(); } } }, "+ Add"));
   };
   render();
@@ -154,9 +180,15 @@ function skillList(obj, key, label, help) {
 /** Model / art: one code shared by every unit drawn with it. */
 function modelSlot(obj, kind) {
   const own = kind === "gun" && /^Mod\d+$/.test(obj.model || "");
-  const name = h("span", { class: "ref" }, (obj.model || "none") + (own ? " (own pictures)" : ""));
+  const name = h("span", { class: "ref" }, own ? "own pictures" : obj.model ? "…" : "none");
+  const show = async () => {     // named after a unit that uses it, not its file code
+    if (own || !obj.model) return;
+    const r = (await catalog("models_" + kind)).find(x => x.id === obj.model);
+    name.textContent = r ? `${r.name}'s art` : obj.model;
+  };
+  show();
   return field("Model / art", h("div", { class: "row" }, name,
-    h("button", { class: "small", onclick: async () => { const code = await pickDialog("models_" + kind, "Pick a model (art, animations and voice come with it)"); if (code !== null) { obj.model = code; name.textContent = code; dirty(); if (kind === "gun") renderEditor(); } } }, "Pick…")),
+    h("button", { class: "small", onclick: async () => { const code = await pickDialog("models_" + kind, "Pick a model (art, animations and voice come with it)"); if (code !== null) { obj.model = code; show(); dirty(); if (kind === "gun") renderEditor(); } } }, "Pick…")),
     kind === "gun" ? "Uses the art of an existing T-Doll. To give it pictures of its own, see Own pictures at the bottom."
                    : "Uses the art of an existing unit.");
 }
@@ -417,9 +449,9 @@ function openDialog(...content) {
   return () => d.classList.add("hidden");
 }
 
-function pickDialog(kind, title) {
+function pickDialog(kind, title, opts = {}) {
   return new Promise(async (resolve) => {
-    const list = await catalog(kind);
+    const list = opts.list || await catalog(kind);
     const search = h("input", { type: "search", placeholder: "Search by name, description, id or code…" });
     const box = h("div", { class: "pick-list" });
     let close;
@@ -447,6 +479,8 @@ function subLabel(kind, r) {
   if (kind === "team") return `${r.members} enemies`;
   if (kind === "mission") return `${r.campaign}-${r.sub}` + (r.kind == 3 ? " night" : r.kind == 1 ? " emergency" : "");
   if (kind === "skill") return r.code;
+  if (kind === "equip") return `${r.rank}★ · ${r.code}`;
+  if (kind === "fairy" || kind === "hoc") return r.desc || r.code;
   if (kind.startsWith("models_")) return r.code;
   return "";
 }
@@ -476,7 +510,7 @@ async function newEntityDialog(kind) {
     showEditor(d);
   };
   const fromTemplate = h("button", { class: "primary", onclick: async () => { const id = await pickDialog(k.catalog, `Copy which ${k.one}?`); if (id !== null) go(id); } }, `Copy an existing ${k.one}…`);
-  const original = ["unit", "sangvis", "enemy", "team", "map", "skill", "ally", "building"].includes(kind)
+  const original = ["unit", "equip", "fairy", "hoc", "sangvis", "enemy", "team", "map", "skill", "ally", "building"].includes(kind)
     ? h("div", { class: "row" }, h("button", { onclick: async () => {
         const id = await pickDialog(k.catalog, `Change which ${k.one}?`);
         if (id !== null) { close(); openEntity(kind, id); }
@@ -487,6 +521,15 @@ async function newEntityDialog(kind) {
   if (kind === "unit") {
     scratch = h("div", { class: "row" }, h("span", { class: "muted" }, "New from scratch:"),
       ...Object.entries(S.L.gun_types).map(([t, label]) => h("button", { onclick: () => go(null, `&type=${t}`) }, label)));
+  } else if (kind === "equip") {
+    scratch = h("div", { class: "row" }, h("span", { class: "muted" }, "New from scratch:"),
+      ...[[18, "Special accessory"], [19, "Special ammo"], [20, "Special doll gear"]].map(([t, label]) => h("button", { onclick: () => go(null, `&type=${t}`) }, label)));
+  } else if (kind === "fairy") {
+    scratch = h("div", { class: "row" }, h("span", { class: "muted" }, "New from scratch:"),
+      ...[[1, "Battle fairy"], [2, "Strategy fairy (map skill)"]].map(([t, label]) => h("button", { onclick: () => go(null, `&type=${t}`) }, label)));
+  } else if (kind === "hoc") {
+    scratch = h("div", { class: "row" }, h("span", { class: "muted" }, "New from scratch:"),
+      ...Object.entries(S.L.hoc_types).map(([t, label]) => h("button", { onclick: () => go(null, `&type=${t}`) }, label)));
   } else if (kind === "skill") {
     scratch = h("div", { class: "presets" }, ...S.L.skill_presets.map(p => h("button", { class: "preset", onclick: () => go(p.id || null) },
       h("strong", {}, p.name), h("span", { class: "muted small" }, p.about))));
@@ -506,7 +549,7 @@ function newRowDialog() {
   const key = h("input", { type: "text", placeholder: "copy this key (optional)" });
   let close;
   close = openDialog(h("h3", {}, "New row in any table (advanced)"),
-    h("p", { class: "muted" }, "Raw table rows for things without their own editor. Fields are explained from the STC guide."),
+    h("p", { class: "muted" }, "Raw table rows for things without their own editor. Each field has a short note."),
     h("div", { class: "row" }, sel, key),
     S.cnData ? h("div", { class: "row" }, h("button", { onclick: () => { close(); copyFromCnDialog(); } }, "Copy from the Chinese client instead…")) : null,
     h("div", { class: "row" },
@@ -580,11 +623,14 @@ function entId(e) {
   return e.id;
 }
 
-async function openEntity(kind, id) {
+async function openEntity(kind, id, opts = {}) {
   if (kind === "assets") return openAssets(id);
   if (S.dirty && !(await confirmDialog("Discard unsaved changes?"))) return;
   const e = kind === "row" ? await api(`entity/row/${encodeURIComponent(id)}?mod=${S.mod || ""}`)
                            : await api(`design/${kind}/${encodeURIComponent(id)}?mod=${S.mod || ""}`);
+  // a skill opened from a unit gets a way back to it
+  e.back = opts.from && S.ent && S.ent.kind !== "skill" && S.ent.kind !== "row" && entId(S.ent)
+    ? { kind: S.ent.kind, id: entId(S.ent), name: S.ent.name || entId(S.ent) } : null;
   showEditor(e);
 }
 
@@ -601,7 +647,7 @@ function renderEditor() {
   const e = S.ent, root = $("#editor");
   if (!e) { root.replaceChildren(h("div", { class: "empty" }, "Nothing open")); return; }
   if (e.render) { const y = window.scrollY; root.replaceChildren(e.render()); window.scrollTo(0, y); return; }   // a page of its own (mapconfig.js)
-  const editors = { unit: dollEditor, sangvis: sangvisEditor, enemy: enemyEditor, team: teamEditor, map: window.mapEditor,
+  const editors = { unit: dollEditor, equip: equipEditor, fairy: fairyEditor, hoc: hocEditor, sangvis: sangvisEditor, enemy: enemyEditor, team: teamEditor, map: window.mapEditor,
                     skill: window.skillEditor, row: rowEditor, story: storyEditor, event: eventEditor, text: textEditor, config: configEditor, ally: allyEditor, building: buildingEditor };
   const y = window.scrollY;
   root.replaceChildren(editorHead(e), editors[e.kind](e));
@@ -620,8 +666,44 @@ function editorHead(e) {
     h("div", {}, h("h2", {}, title), h("div", {}, h("span", { class: "muted small" }, `${k.one} ${entId(e) || ""} `), tag),
       h("div", { id: "problems" })),
     h("div", { class: "row" },
+      e.back ? h("button", { title: "Open it again (save this skill first to keep changes)", onclick: () => openEntity(e.back.kind, e.back.id) }, `← Back to ${e.back.name}`) : null,
+      e.history && e.history.saves ? h("button", { title: `Puts back what the last save (${e.history.last}) changed`, onclick: () => restoreCurrent("previous") }, "Undo last save") : null,
+      e.history && e.history.original ? h("button", { title: e.kind === "unit" ? "Back to how it was before its first save here, with its skills" : "Back to how it was before its first save here", onclick: () => restoreCurrent("original") }, "Restore original") : null,
       e.in_mod ? h("button", { class: "danger", onclick: deleteCurrent }, e.in_base ? "Undo changes" : "Delete") : null,
       h("button", { class: "primary", onclick: saveCurrent }, "Save to mod")));
+}
+
+/** A save the server put back because of problems: show them; Save anyway saves regardless. */
+function blockedDialog(problems) {
+  return new Promise(resolve => {
+    let close;
+    const done = v => { close(); resolve(v); };
+    close = openDialog(h("h3", {}, "Not saved: this change would break something"),
+      h("ul", { class: "problems" }, problems.map(p => h("li", {}, p))),
+      h("p", { class: "muted small" }, "Nothing was changed. Go back and fix it, or save anyway if you meant it (Undo last save puts it back)."),
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: () => done(false) }, "Go back"),
+        h("button", { class: "danger", onclick: () => done(true) }, "Save anyway")));
+  });
+}
+
+async function restoreCurrent(which) {
+  const e = S.ent, id = e.kind === "skill" ? e.group : entId(e);
+  const what = which === "original" ? (e.kind === "unit" ? "how it was before its first save here, skills included" : "how it was before its first save here")
+                                    : `how it was before the last save (${e.history.last})`;
+  if (S.dirty && !(await confirmDialog("Discard unsaved changes?"))) return;
+  if (!(await confirmDialog(`Put this ${KINDS[e.kind].one} back to ${what}?`))) return;
+  try {
+    const res = await api(`mod/${S.mod}/restore`, { kind: e.kind, id, which });
+    S.dirty = false; S.catalogs = {}; S.names = {}; S.skillIndex = null;
+    S.summary = await api("mod/" + S.mod);
+    let fresh = null;
+    try { fresh = await api(`design/${e.kind}/${encodeURIComponent(id)}?mod=${S.mod}`); } catch (_) { /* restored to not existing */ }
+    if (fresh) showEditor(fresh); else { S.ent = null; renderSide(); $("#editor").replaceChildren(h("div", { class: "empty" }, "Restored: it is no longer in this mod.")); }
+    showProblems(res);
+    toast("Restored");
+  } catch (err) {
+    toast("Not restored: " + err.message, 8000);
+  }
 }
 
 async function saveCurrent() {
@@ -630,7 +712,14 @@ async function saveCurrent() {
   try {
     let res, id;
     if (e.kind === "row") { res = await api(`mod/${S.mod}/save`, e); id = entId(e); }
-    else { res = await api(`mod/${S.mod}/save-design`, { kind: e.kind, design: e }); id = res.id; }
+    else {
+      res = await api(`mod/${S.mod}/save-design`, { kind: e.kind, design: e });
+      if (res.blocked) {
+        if (!(await blockedDialog(res.problems))) return;
+        res = await api(`mod/${S.mod}/save-design`, { kind: e.kind, design: e, force: true });
+      }
+      id = res.id;
+    }
     S.dirty = false; S.catalogs = {}; S.names = {}; S.skillIndex = null;
     S.summary = await api("mod/" + S.mod);
     const fresh = e.kind === "row" ? await api(`entity/row/${encodeURIComponent(id)}?mod=${S.mod}`) : await api(`design/${e.kind}/${encodeURIComponent(id)}?mod=${S.mod}`);
@@ -698,7 +787,7 @@ function dollEditor(e) {
   wrap.append(card("Basics", h("div", { class: "fields" },
     field("Name", textInput(e, "name")),
     field("Weapon class", selectInput(e, "type", L.gun_types, { onChange: renderEditor })),
-    field("Rarity (stars)", selectInput(e, "rarity", { 2: "2★", 3: "3★", 4: "4★", 5: "5★", 6: "6★ (special)" })),
+    field("Rarity (stars)", selectInput(e, "rarity", { 2: "2★", 3: "3★", 4: "4★", 5: "5★", 6: "6★ (special)", 7: "Collab (purple frame)" })),
     modelSlot(e, "gun"),
     field("Credits (illustrator, voice)", textInput(e, "credits")),
     field("Weapon sheet", textInput(e, "intro", { area: true }))),
@@ -721,9 +810,244 @@ function dollEditor(e) {
       skillSlot(e.skills, "normal_attack", "Normal attack", "Usually the class's standard attack."),
       skillList(e.skills, "passive", "Passive skills", "Always active."),
       skillList(e.skills, "dynamic", "Battle-start passives", "Added at the start of each battle; can scale with the skill level.")),
-    h("p", { class: "muted small" }, "Make new skills under Skills on the left, then pick them here.")));
+    h("p", { class: "muted small" }, "Make new skills under Skills on the left, then pick them here. Or have Claude write them: ",
+      h("button", { class: "small", onclick: () => claudeDialog(e) }, "Skills from Claude…"), " ",
+      h("button", { class: "small", onclick: () => battleReportDialog() }, "Battle report for Claude…"))));
+  wrap.append(upgradeCard(e));
   wrap.append(comboCard(e));
   wrap.append(artCard(e));
+  return wrap;
+}
+
+/** Skills written by Claude from the doll guide: paste its answer, the studio makes the rows and fills the slots. */
+function claudeDialog(e) {
+  const text = h("textarea", { rows: 14, placeholder: "Paste Claude's whole answer here (or just the part between ```json and ```)." });
+  const msg = h("div", { class: "doc" });
+  let close;
+  const use = async () => {
+    const raw = text.value;
+    const m = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
+    let pack;
+    try { pack = JSON.parse(m ? m[1] : raw); }
+    catch (err) { msg.textContent = "That isn't a skill pack Claude wrote with the guide (the part in ```json ... ``` couldn't be read). Ask Claude to send the whole pack again in one ```json block."; return; }
+    try {
+      const res = await api(`mod/${encodeURIComponent(S.mod)}/skill-pack`, { pack });
+      // skills of an earlier import (ids from 9300001) are replaced; the doll's other passives stay
+      const fill = (sk, slots) => {
+        for (const [k, v] of Object.entries(slots || {})) {
+          if (Array.isArray(v)) sk[k] = (sk[k] || []).filter(x => !(x >= 9300001 && x < 9400000)).concat(v);
+          else sk[k] = v;
+        }
+      };
+      fill(e.skills, res.slots);
+      if (res.upgrade_slots && e.upgrade) fill(e.upgrade.skills, res.upgrade_slots);
+      S.catalogs = {}; S.names = {}; S.skillIndex = null;
+      dirty(); close(); renderEditor();
+      toast(`Added ${res.skills.length} skills. Save the T-Doll to keep them in its slots.` +
+            (res.problems && res.problems.length ? ` The check found: ${res.problems.slice(0, 3).join("; ")}` : ""), 8000);
+    } catch (err) { msg.textContent = "The pack couldn't be used: " + err.message + ". Paste this message to Claude and ask it to fix the pack."; }
+  };
+  close = openDialog(h("h3", {}, "Skills from Claude"),
+    h("ol", { class: "small" },
+      h("li", {}, "Save the T-Doll first (name, class, art, stats, tiles)."),
+      h("li", {}, "Download ", h("a", { href: "/claude-doll-guide.md", download: "GF-Offline doll guide for Claude.md" }, "the guide for Claude"),
+        " and attach it to a new chat with Claude. It is written for Claude; you don't need to read it."),
+      h("li", {}, "Copy the Starter message below, fill in the brackets and send it. Answer Claude's questions in plain words."),
+      h("li", {}, "Paste Claude's whole answer here and press Use these skills, then Save the T-Doll."),
+      h("li", {}, "Try the doll in a battle. If something is off, send one of the messages below.")),
+    claudePrompts(),
+    text, msg,
+    h("div", { class: "row" }, h("button", { class: "primary", onclick: use }, "Use these skills"), h("button", { onclick: () => close() }, "Cancel")));
+  text.focus();
+}
+
+// Messages to send Claude, each with a Copy button
+const CLAUDE_PROMPTS = [
+  ["Starter", ["I've attached the GF-Offline T-Doll skill guide. Please follow it to write the battle skills for my T-Doll.",
+    "Class: [HG / SMG / RF / AR / MG / SG]. Name: [name].",
+    "Skill: [the skill as you'd write it on the doll's card, with numbers: cooldown, initial cooldown, damage, duration].",
+    "Other passives or effects: [anything else, or \"none\"].",
+    "Neural Upgrade: [no / yes, with its second skill described].",
+    "Ask me anything you need, in plain words, then send the whole skill pack."].join("\n")],
+  ["Based on a game doll", "Make it work like [game doll]'s skill [skill name], but [what's different]. Here's that skill's text from the game: [paste the in-game description]."],
+  ["Fix an error", "Mod Studio said: \"[paste the message]\". Please fix the pack and send all of it again."],
+  ["Didn't work", "In battle, [what happened]. I wanted [what should happen]. Here's the battle report from Mod Studio: [paste it]. Please find the cause in the report and send the whole pack again."],
+  ["Battle froze", "The battle [stayed on the loading screen / started but nobody moved]. Mod Studio showed these problems: \"[paste them, or none]\". battle_load.txt says: [paste the lines]. Please find the cause and send the whole pack again."],
+  ["Change something", "In battle, [what happened]. I wanted [what should happen]. Please change the pack and send all of it again."],
+  ["Neural Upgrade later", "The doll now has a Neural Upgrade. Add its second skill: [description]. Keep the first skill as it is and send the whole pack again."],
+];
+
+function claudePrompts() {
+  const copy = async (t) => {
+    try { await navigator.clipboard.writeText(t); toast("Copied. Fill in the brackets before sending."); }
+    catch (err) { toast("Copying isn't allowed here; select the text and press Ctrl+C."); }
+  };
+  return h("details", {}, h("summary", {}, "Messages to send Claude"),
+    h("p", { class: "muted small" }, "Battle report: turn on \"Save a full battle log of every fight\" once in the launcher's Battle tools and restart the game. " +
+      "After a battle with the T-Doll, press Battle report for Claude… on its Skills card and paste the report with the Didn't work message. " +
+      "If a battle froze: open the GF-Offline folder, then game, then battle_load.txt, and copy the lines starting with ! (or the last 30 lines)."),
+    ...CLAUDE_PROMPTS.map(([name, t]) => h("div", { style: "margin: 6px 0" },
+      h("button", { class: "small", onclick: () => copy(t) }, "Copy"), " ", h("b", {}, name),
+      h("div", { class: "muted small" }, t.split("\n")[0]))));
+}
+
+// The newest battle log cut to this mod's rows, for Claude to check what the skills really did
+async function battleReportDialog() {
+  let res;
+  try { res = await api(`mod/${encodeURIComponent(S.mod)}/battle-report`); }
+  catch (err) { toast("The battle report couldn't be made: " + err.message, 8000); return; }
+  if (res.error) {
+    const shut = openDialog(h("h3", {}, "Battle report for Claude"), h("p", {}, res.error),
+      h("div", { class: "row" }, h("button", { onclick: () => shut() }, "Close")));
+    return;
+  }
+  const text = h("textarea", { rows: 18, readonly: true, style: "width:100%" });
+  text.value = res.text;
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text.value); toast("Copied. Paste it to Claude with the \"Didn't work\" prompt."); }
+    catch (err) { text.select(); toast("Press Ctrl+C to copy."); }
+  };
+  let close;
+  close = openDialog(h("h3", {}, "Battle report for Claude"),
+    h("p", {}, `What this mod's skills did in your last battle (${res.file}). Copy it and paste it to Claude with the "Didn't work" prompt from the doll guide.`),
+    text,
+    h("div", { class: "row" }, h("button", { class: "primary", onclick: copy }, "Copy"), h("button", { onclick: () => close() }, "Close")));
+}
+
+// Neural Upgrade: a second version of the doll (the game's row id + 20000), used once the first upgrade step is done
+function upgradeCard(e) {
+  const body = h("div");
+  const on = h("input", { type: "checkbox" });
+  on.checked = !!e.upgrade;
+  const draw = () => {
+    if (!e.upgrade) { body.replaceChildren(h("p", { class: "muted small" }, "None. Tick the box to add one: the doll can then be upgraded in the Neural Upgrade screen with cores and Memory Fragments, and is given fully upgraded.")); return; }
+    const up = e.upgrade;
+    // the editors below take a doll-like object: the class is the doll's, the rest the upgrade's own
+    const view = { get type() { return e.type; }, get rarity() { return up.rarity; }, model: e.model, name: e.name, id: e.id, copy: e.copy,
+                   level: 120, stats: up.stats, tile: up.tile, skills: up.skills };
+    const isSG = Number(e.type) === 6, hasMag = [5, 6].includes(Number(e.type));
+    body.replaceChildren(
+      h("div", { class: "fields" },
+        field("Rarity after the upgrade", selectInput(up, "rarity", { 4: "4★", 5: "5★", 6: "6★ (special)" })),
+        field("Weapon sheet after the upgrade (empty = same)", textInput(up, "intro", { area: true }))),
+      statsCard(view, [
+        ["hp", "HP (5 dummy links)"], ["firepower", "Firepower"], ["rate", "Rate of fire"], ["accuracy", "Accuracy"],
+        ["evasion", "Evasion"], ["armor", "Armor", "Only shotguns have armor.", () => isSG], ["speed", "Movement speed"],
+        ["crit", "Critical rate %"], ["armor_pen", "Armor penetration"], ["magazine", "Rounds per magazine", "Machine guns and shotguns.", () => hasMag],
+        ["rof_cap", "Rate-of-fire cap", "Usually 120; MG 1000, SG 60."],
+      ], "unit", "Level 120, fully enhanced."),
+      tileCard(view),
+      card("Skills after the upgrade",
+        h("div", { class: "fields" },
+          skillSlot(up.skills, "skill1", "Skill", "Usually a stronger version of the doll's skill."),
+          skillSlot(up.skills, "skill2", "Second skill", "Unlocked by the first upgrade step."),
+          skillSlot(up.skills, "normal_attack", "Normal attack"),
+          skillList(up.skills, "passive", "Passive skills", "Always active."),
+          skillList(up.skills, "dynamic", "Battle-start passives", "Added at the start of each battle."))));
+  };
+  on.addEventListener("change", () => {
+    const copy = (v) => JSON.parse(JSON.stringify(v));
+    e.upgrade = on.checked ? {
+      rarity: Math.max(4, Math.min(6, Number(e.rarity) + 1)), intro: "", stats: copy(e.stats),
+      tile: copy(e.tile || { center: 13, cells: [], targets: [], buffs: [] }), skills: copy(e.skills),
+    } : null;
+    dirty(); draw();
+  });
+  draw();
+  return card("Neural Upgrade", h("label", { class: "check" }, on, " This doll has a Neural Upgrade"), body);
+}
+
+// ------------------------------------------------------------------ exclusive equipment
+
+function equipEditor(e) {
+  const L = S.L, wrap = h("div");
+  const slots = Object.fromEntries(L.equip_types.map(t => [t.type, `${t.name} (${L.equip_categories[t.category]})`]));
+  const icon = h("span", { class: "ref" }, e.icon ? "…" : "none");
+  const iconName = async () => {     // named after an item that uses it, not its file code
+    const r = (await catalog("models_equip")).find(x => x.id === e.icon);
+    icon.textContent = r ? `${r.name}'s icon` : (e.icon || "none");
+  };
+  iconName();
+  wrap.append(card("Basics", h("div", { class: "fields" },
+    field("Name", textInput(e, "name")),
+    field("Rarity (stars)", selectInput(e, "rarity", { 2: "2★", 3: "3★", 4: "4★", 5: "5★" })),
+    field("Slot", selectInput(e, "slot", slots), "Exclusive items normally use the Special types. The doll needs a slot that takes this type."),
+    field("Icon", h("div", { class: "row" }, icon, h("button", { class: "small", onclick: async () => {
+      const code = await pickDialog("models_equip", "Pick an icon (from an existing item)");
+      if (code !== null) { e.icon = code; iconName(); dirty(); } } }, "Pick…"))),
+    field("Description", textInput(e, "intro", { area: true })),
+    field("Give the player", h("div", { class: "row" }, numberInput(e, "give", { min: 0, max: 99 }), h("span", { class: "muted small" }, "copies (0 = none)")),
+      "Given once, when the mod is first played; raising the number later adds the extra copies."))));
+
+  e.stats ||= [];
+  const stats = h("div");
+  const drawStats = () => {
+    stats.replaceChildren(...e.stats.map((s, i) => h("div", { class: "row" },
+      selectInput(s, "stat", L.equip_stats, { text: true }), numberInput(s, "value"),
+      h("button", { class: "small danger", onclick: () => { e.stats.splice(i, 1); dirty(); drawStats(); } }, "✕"))),
+      h("button", { class: "small", onclick: () => { e.stats.push({ stat: "pow", value: 10 }); dirty(); drawStats(); } }, "+ Stat"));
+  };
+  drawStats();
+  wrap.append(card("Stats", h("p", { class: "muted small" }, "At +10, fully calibrated. Bonuses grow with enhancement (about half at +0); penalties (negative numbers) stay the same."), stats));
+
+  wrap.append(card("Who can use it", catalogIdList(e, "dolls", "gun", "Exclusive to which T-Doll?"),
+    h("p", { class: "muted small" }, "None = any doll whose slot takes this type. A doll's Neural Upgrade can use it too.")));
+  wrap.append(card("Special effect", h("div", { class: "fields" },
+    skillList(e, "effects", "Skills it gives", "Passive skills the wearer gets, like a doll's passives. The first one's description is shown on the item."))));
+  return wrap;
+}
+
+// ------------------------------------------------------------------ fairy
+
+function fairyEditor(e) {
+  const L = S.L, wrap = h("div");
+  wrap.append(card("Basics", h("div", { class: "fields" },
+    field("Name", textInput(e, "name")), modelSlot(e, "fairy"),
+    field("Type", selectInput(e, "role", L.fairy_roles), "The label shown on the fairy and used by the filter."),
+    field("Line when obtained", textInput(e, "quote", { area: true, rows: 2 })),
+    field("Description", textInput(e, "intro", { area: true }))),
+    checkbox(e, "give", "Give this fairy to the player (level 100, 5 stars, skill level 10)")));
+  wrap.append(statsCard(e, Object.entries(L.fairy_stats).map(([k, label]) => [k, label]), "fairy",
+    "Bonuses to the echelon at level 100 and 5 stars, before talents."));
+
+  const sk = h("div", { class: "fields" }, field("Skill", selectInput(e, "skill_kind", L.fairy_skill_kinds, { text: true, onChange: renderEditor })));
+  if (e.skill_kind === "battle") {
+    sk.append(skillSlot(e, "battle_skill", "Battle skill", "Used in battle while the fairy's skill is switched on. Make new ones under Skills."));
+  } else if (e.skill_kind === "game_map") {
+    const about = h("div", { class: "doc" });
+    const show = () => { const x = L.fairy_map_skills.find(m => m.id === e.map_skill); about.textContent = x ? `${x.desc} (cooldown ${x.cooldown} turns, ${x.cost} Fairy Command)` : ""; };
+    sk.append(field("Map skill", h("div", {}, selectInput(e, "map_skill", Object.fromEntries(L.fairy_map_skills.map(x => [x.id, x.name])), { onChange: show }), about)));
+    show();
+  } else {
+    const m = (e.map ||= {});
+    sk.append(field("Skill name", textInput(m, "name")),
+      field("What it says it does", textInput(m, "description", { area: true }), "Shown on the skill button. Write it yourself: it is not made from the settings below."),
+      field("Cooldown (turns)", numberInput(m, "cooldown", { min: 0 })),
+      field("Fairy Command cost", numberInput(m, "cost", { min: 0 })),
+      field("Lasts (turns)", numberInput(m, "turns", { min: 1 }), "The effect is on the fairy's echelon."),
+      field("Free moves", numberInput(m, "free_moves", { min: 0 }), "Moves that cost no action points while it lasts (0 = none)."),
+      skillSlot(m, "battle_skill", "In battles while it lasts", "A battle skill the echelon has in its fights, e.g. a damage or evasion buff made under Skills."),
+      field("Extra night vision (nodes)", numberInput(m, "vision", { min: 0 }), "How much farther the echelon sees on night maps."));
+  }
+  wrap.append(card("Skill", h("p", { class: "muted small" }, "The skill does the same at every skill level."), sk));
+  return wrap;
+}
+
+// ------------------------------------------------------------------ HOC
+
+function hocEditor(e) {
+  const L = S.L, wrap = h("div");
+  wrap.append(card("Basics", h("div", { class: "fields" },
+    field("Name", textInput(e, "name")), modelSlot(e, "hoc"),
+    field("Type", selectInput(e, "type", L.hoc_types, { onChange: () => renderEditor() }), "The type sets how support fire works and scales the stats."),
+    field("Description", textInput(e, "intro", { area: true }))),
+    checkbox(e, "give", "Give this HOC to the player (level 100, 5 stars, research and skills maxed, all its chips at +20)")));
+  wrap.append(statsCard(e, Object.entries(L.hoc_stats).map(([k, label]) => [k, label]), "hoc",
+    "Level 100, before chips and research. A new HOC gets copies of the chips of the HOC it was copied from."));
+  const sk = e.skills;
+  wrap.append(card("Skills", h("div", { class: "fields" },
+    skillSlot(sk, "skill1", "Skill 1", "The one that is trained."), skillSlot(sk, "skill2", "Skill 2"), skillSlot(sk, "skill3", "Skill 3"),
+    skillList(sk, "passive", "Passive skills", "Includes its support-fire behaviour; keep the ones it was copied with unless you know you want a change."))));
   return wrap;
 }
 
@@ -772,32 +1096,29 @@ function tileCard(e) {
   const t = e.tile ||= { center: TILE_DOLL, cells: [], targets: [], buffs: [] };
   t.cells = (t.cells || []).filter(c => c !== TILE_DOLL);
   if (![7, 8, 9, 12, 13, 14, 17, 18, 19].includes(Number(t.center))) t.center = TILE_DOLL;
-  const grid = h("div", { class: "tilegrid" });
-  const shown = h("div", { class: "tilegrid small" });
-  const where = h("div", { class: "tilegrid pick" });
+  let mode = "buff";
+  const grid = h("div", { class: "tilegrid three" });
   const note = h("div", { class: "doc" });
+  const modes = h("div", { class: "row" });
   const draw = () => {
-    const win = tileWindow(Number(t.center));
-    grid.replaceChildren();
-    for (let i = 0; i < 25; i++) {
-      const c = tileCell(Math.floor(i / 5), i % 5);
-      const me = c === TILE_DOLL;
-      const cls = ["tile", win.includes(c) ? "ech" : "out", t.cells.includes(c) ? "on" : "", me ? "me" : ""].join(" ");
-      grid.append(h("button", { class: cls, title: me ? "The doll" : `cell ${c}`, disabled: me, onclick: () => {
-        if (t.cells.includes(c)) t.cells.splice(t.cells.indexOf(c), 1); else t.cells.push(c);
-        dirty(); draw();
-      } }, me ? "DOLL" : t.cells.includes(c) ? "★" : ""));
-    }
-    // as the game shows it
-    shown.replaceChildren(...win.map(c => h("div", { class: ["tile", c === TILE_DOLL ? "me" : t.cells.includes(c) ? "on" : ""].join(" ") }, c === TILE_DOLL ? "DOLL" : t.cells.includes(c) ? "★" : "")));
-    // where the doll sits in that picture
-    where.replaceChildren(...[0, 1, 2].flatMap(r => [0, 1, 2].map(col => {
-      const center = TILE_DOLL + (r - 1) + (1 - col) * 5;
-      return h("button", { class: "tile" + (center === Number(t.center) ? " me" : ""), title: "Show the doll here", onclick: () => { t.center = center; dirty(); draw(); } },
-        center === Number(t.center) ? "DOLL" : "");
-    })));
+    const win = tileWindow(Number(t.center));       // the 3×3 the game shows, top row first
+    grid.replaceChildren(...win.map((c, i) => {
+      const me = c === TILE_DOLL, on = t.cells.includes(c);
+      const click = mode === "doll"
+        ? () => { const r = Math.floor(i / 3), col = i % 3; t.center = TILE_DOLL + (r - 1) + (1 - col) * 5; dirty(); mode = "buff"; draw(); }
+        : () => { if (me) return; if (on) t.cells.splice(t.cells.indexOf(c), 1); else t.cells.push(c); dirty(); draw(); };
+      return h("button", { class: ["tile", me ? "me" : on ? "on" : "", mode === "doll" ? "pickable" : ""].join(" "),
+        title: mode === "doll" ? "Put the doll here" : me ? "The doll" : on ? "Buffed (click to remove)" : "Click to buff", onclick: click },
+        me ? "DOLL" : on ? "★" : "");
+    }));
+    modes.replaceChildren(
+      h("button", { class: "small" + (mode === "doll" ? " primary" : ""), onclick: () => { mode = mode === "doll" ? "buff" : "doll"; draw(); } },
+        mode === "doll" ? "Now click where the doll stands" : "Move the doll"));
     const hidden = t.cells.filter(c => !win.includes(c));
-    note.textContent = hidden.length ? `Cells ${hidden.join(", ")} are buffed but outside the picture shown in game.` : "";
+    const n = hidden.length, many = n > 1;
+    note.replaceChildren(...(n ? [
+      `${n} buffed cell${many ? "s are" : " is"} outside this 3×3. The game still buffs ${many ? "them" : "it"} but doesn't show ${many ? "them" : "it"}. `,
+      h("button", { class: "small", onclick: () => { t.cells = t.cells.filter(c => win.includes(c)); dirty(); draw(); } }, "Remove")] : []));
   };
   draw();
   const buffs = h("div");
@@ -816,10 +1137,8 @@ function tileCard(e) {
   }));
   return card("Tiles",
     h("div", { class: "tilewrap" },
-      h("div", {}, h("div", { class: "subhead" }, "Cells the doll buffs"), grid,
-        h("div", { class: "muted small", style: "max-width:250px" }, "Click cells around the doll to buff them. The outlined 3×3 is the part shown in game."), note),
-      h("div", {}, h("div", { class: "subhead" }, "Where the doll appears in game"), where,
-        h("div", { class: "subhead" }, "Shown in game"), shown),
+      h("div", {}, h("div", { class: "subhead" }, "Tiles, as shown in game"), grid, modes,
+        h("div", { class: "muted small", style: "max-width:250px" }, "Click a cell to buff the doll standing there. Right is the front."), note),
       h("div", { class: "grow" }, field("Buffs given to dolls on the starred cells", buffs),
         field("Which classes get the buff (none ticked = all)", targets))));
 }
@@ -882,7 +1201,23 @@ function enemyEditor(e) {
     "Enemies placed at other levels in a team scale from these numbers like the game's own enemies."), grid));
   wrap.append(card("Skills", h("div", { class: "fields" },
     skillSlot(e.skills, "normal_attack", "Normal attack"), skillList(e.skills, "passive", "Passive skills"))));
+  wrap.append(indexCard(e));
   return wrap;
+}
+
+function indexCard(e) {
+  const ix = e.index = e.index || { intro: "", tips: "", skills: [] };
+  const list = h("div");
+  const draw = () => list.replaceChildren(...ix.skills.map((s, i) => h("div", { class: "fields" },
+    field(`Skill ${i + 1} name`, h("div", { class: "row" }, textInput(s, "name"),
+      h("button", { class: "small danger", onclick: () => { ix.skills.splice(i, 1); dirty(); draw(); } }, "✕"))),
+    field("What it does", textInput(s, "text", { area: true })))),
+    h("button", { class: "small", onclick: () => { ix.skills.push({ name: "", text: "" }); dirty(); draw(); } }, "+ Skill"));
+  draw();
+  return card("Enemy Index", h("p", { class: "muted small" },
+    "What the game's Enemy Index shows for this enemy. Changing it gives the enemy its own entry."),
+    h("div", { class: "fields" }, field("Description", textInput(ix, "intro", { area: true })),
+      field("How to fight it", textInput(ix, "tips", { area: true }))), field("Skills", list));
 }
 
 // ------------------------------------------------------------------ enemy team
@@ -936,7 +1271,7 @@ function teamEditor(e) {
 }
 
 function memberTable(e) {
-  const tbl = h("table", { class: "grid" }, h("tr", {}, ["#", "Enemy", "Level", "Links", "Shield %", "Wave", "x", "y", "Walks forward", ""].map(c => h("th", {}, c))));
+  const tbl = h("table", { class: "grid" }, h("tr", {}, ["#", "Enemy", "Level", "Links", "Force Shield at start %", "Wave", "x", "y", "Walks forward", ""].map(c => h("th", {}, c))));
   e.members.forEach((m, i) => {
     const nameSpan = h("span", { class: "muted small" });
     const about = h("div", { class: "muted small" });
@@ -946,12 +1281,12 @@ function memberTable(e) {
       nameSpan.textContent = r ? r.name : "";
       about.textContent = r && r.desc ? "Original: " + r.desc : "";
     });
-    const showFinal = () => api(`enemy-at?id=${m.enemy}&level=${m.level}&links=${m.links}`).then(r => { final.textContent = r.line; }).catch(() => {});
+    const showFinal = () => api(`enemy-at?id=${m.enemy}&level=${m.level}&links=${m.links}&pct=${m.shield_pct || 0}`).then(r => { final.textContent = r.line; }).catch(() => {});
     showFinal();
     const enemyCell = h("div", {}, h("div", { class: "row" }, h("button", { class: "small", onclick: async () => {
       const id = await pickDialog("enemy", "Change enemy"); if (id !== null) { m.enemy = Number(id); dirty(); renderEditor(); } } }, String(m.enemy)), nameSpan), final, about);
     const tr = h("tr", {}, h("td", {}, i + 1 + (e.leader === i ? " ★" : "")), h("td", {}, enemyCell));
-    for (const k of ["level", "links", "shield_pct", "wave", "x", "y"]) tr.append(h("td", {}, numberInput(m, k, { onChange: () => k === "x" || k === "y" ? drawBattlefield(e) : k === "level" || k === "links" ? showFinal() : null })));
+    for (const k of ["level", "links", "shield_pct", "wave", "x", "y"]) tr.append(h("td", {}, numberInput(m, k, { onChange: () => k === "x" || k === "y" ? drawBattlefield(e) : k === "level" || k === "links" || k === "shield_pct" ? showFinal() : null })));
     if (m.advance === undefined) m.advance = true;
     tr.append(h("td", { title: "Off: it stands still until one of yours is in its range, like a turret" }, checkbox(m, "advance", "")));
     tr.append(h("td", {}, h("span", { class: "row small" },
@@ -1027,7 +1362,7 @@ function rawGroups(table, row, exclude = []) {
 }
 
 function rowEditor(e) {
-  return h("div", {}, h("p", { class: "muted" }, `Raw row of ${e.table}. Field notes come from doc/stc-guide.`), rawGroups(e.table, e.row));
+  return h("div", {}, h("p", { class: "muted" }, `Raw row of ${e.table}.`), rawGroups(e.table, e.row));
 }
 
 // ------------------------------------------------------------------ start
@@ -1057,6 +1392,7 @@ async function init() {
   });
   $("#btn-all-mods").addEventListener("click", openAllMods);
   $("#btn-map-config").addEventListener("click", () => openMapConfig());
+  $("#btn-accounts").addEventListener("click", () => openAccounts());
   S.cnData = (await api("cn-data")).available;
   $("#btn-check").addEventListener("click", async () => {
     if (!S.mod) return toast("Pick a mod first");
@@ -1074,9 +1410,10 @@ async function init() {
       h("div", { class: "row" }, h("button", { onclick: () => $("#dialog").classList.add("hidden") }, "Close")));
   });
   const adv = $("#advanced-toggle");
-  if (adv) adv.addEventListener("change", () => { S.advanced = adv.checked; renderSide(); });
+  if (adv) adv.addEventListener("change", () => { S.advanced = adv.checked; renderSide(); if (S.ent) renderEditor(); });
   window.addEventListener("beforeunload", ev => { if (S.dirty) { ev.preventDefault(); ev.returnValue = ""; } });
   await loadMods();
+  if (new URLSearchParams(location.search).get("page") === "accounts") openAccounts();   // the launcher's Edit accounts
 }
 
 init().catch(err => { $("#editor").replaceChildren(h("div", { class: "empty" }, "Could not load: " + err.message)); });

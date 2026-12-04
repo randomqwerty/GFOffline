@@ -3,7 +3,9 @@
 A mod is a folder under mods/ (see mods/README.md):
 
   mods/<name>/mod.json          {"name", "version", "enabled", "tables", "catchdata", "text", "grant",
-                                 "map_rules", "campaign", "chapter", "art", "custom_art", "game_assets", "banners", "profile_edits"}  (art: {"<new image path>":
+                                 "map_rules", "map_skill_rules", "campaign", "chapter", "art", "custom_art", "game_assets", "banners",
+                                 "profile_edits", "renumber"}  (renumber: [{"id": tag, "<kind>": {"<old id>": new id}}],
+                                 applied once to each save, see _renumber; id_clash.py writes them; art: {"<new image path>":
                                  "<existing image path>"}, paths under Assets/Resources/DaBao/, built by
                                  tools/build_mods.py; custom_art: a T-Doll model with the mod's own pictures, see tools/custom_art.py;
                                  game_assets: replaced or added pictures and music, see tools/game_assets.py)
@@ -28,6 +30,7 @@ The server reads the merged tables too (config.STC_DIR), so production, maps and
 modded rows.
 """
 import gzip
+from collections import Counter
 import math
 import hashlib
 import io
@@ -42,8 +45,10 @@ MODS_DIR = config.ROOT / "mods"
 BUILD_DIR = config.ROOT / "build" / "mods"
 MANIFEST = BUILD_DIR / "manifest.json"
 # Part of data_version: bump when the builder's output changes for the same mods, so clients
-# re-download (2: sorted tables; 3: map copies point at their own nodes; 4: new enemy team members walk forward).
-BUILD_REVISION = 4
+# re-download (2: sorted tables; 3: map copies point at their own nodes; 4: new enemy team members walk forward;
+# 5: new rows get 0 in text fields the game never leaves empty; 6: so do rows that give "" there, and target
+# orders get one entry per sort key).
+BUILD_REVISION = 7
 STORY_CUE = re.compile(r"<(?!/?Speaker\b)[^<>]+>[^<>|;]*")
 
 
@@ -126,7 +131,9 @@ def discover(mods_dir=MODS_DIR, include_disabled=False):
         mod = {"name": meta.get("name") or d.name, "version": str(meta.get("version", "")), "dir": d,
                "tables": dict(meta.get("tables") or {}), "catchdata": dict(meta.get("catchdata") or {}),
                "text": dict(meta.get("text") or {}), "grant": dict(meta.get("grant") or {}),
+               "renumber": list(meta.get("renumber") or []),
                "map_rules": {str(k): v for k, v in (meta.get("map_rules") or {}).items()},
+               "map_skill_rules": dict(meta.get("map_skill_rules") or {}),
                "campaign": dict(meta.get("campaign") or {}),
                "chapter": dict(meta.get("chapter") or {}), "art": dict(meta.get("art") or {}),
                "custom_art": dict(meta.get("custom_art") or {}), "game_assets": dict(meta.get("game_assets") or {}),
@@ -194,7 +201,7 @@ def digest(mods):
     h = hashlib.md5()
     for m in mods:
         h.update(json.dumps([m["name"], m["version"], m["tables"], m["catchdata"], m["text"], m["grant"],
-                             m.get("map_rules", {}), m.get("campaign", {}), m.get("chapter", {}), m.get("art", {}), m.get("banners", []),
+                             m.get("map_rules", {}), m.get("map_skill_rules", {}), m.get("campaign", {}), m.get("chapter", {}), m.get("art", {}), m.get("banners", []),
                              m.get("profile_edits", {}), m.get("game_assets", {})],
                             sort_keys=True, ensure_ascii=False).encode("utf-8"))
         if m.get("story"):
@@ -251,6 +258,144 @@ def _coerce(table, field, ftype, value):
 NEW_ROW_DEFAULTS = {"enemy_in_team": {"is_advance": 1}}
 
 
+def _filled_defaults(base_rows, fields):
+    """{field: "0"} for the text fields the game's rows (almost) never leave empty and sometimes set to 0.
+    The client converts some of them to numbers and fails on "" (battle_creation.random_number stops a battle
+    loading), so a row that leaves one out or gives "" gets the usual value instead."""
+    out = {}
+    if not base_rows:
+        return out
+    for name, t in fields:
+        if t != "string":
+            continue
+        values = [str(r.get(name, "")) for r in base_rows if r is not None]
+        filled = [v for v in values if v != ""]
+        if filled and len(values) - len(filled) <= len(values) // 100:
+            if "0" in filled:       # other usual values (ids, codes) aren't defaults
+                out[name] = "0"
+    return out
+
+
+def _fix_row(table, row):
+    """Repairs the client needs that a field default can't give."""
+    for order, delay in _TIMED.get(table, ()):
+        # a list with no delays: the game gives every entry one (a summon creation without summoner_delay places
+        # nothing)
+        items = [x for x in str(row.get(order) or "").split(",") if x.strip() not in ("", "0")]
+        if items and str(row.get(delay) or "").strip() == "":
+            row[delay] = ",".join("0" for _ in items)
+    if table == "battle_creation":
+        # area sizes are read as whole numbers (Int32.TryParse in BattleCreationCfg.InitData): "1.5" would be 0,
+        # which reaches only a unit at the very centre, so a decimal is rounded
+        for key in ("effect_param_1", "effect_param_2"):
+            v = str(row.get(key) or "").strip()
+            if re.fullmatch(r"\d*\.\d+", v):
+                row[key] = str(int(float(v) + 0.5))
+    if table == "battle_target_select_ai":
+        # BattleTargetSelectConfig.InitData rejects the row unless both lists have the same length
+        n = len(str(row.get("select_order", "")).split(","))
+        asc = str(row.get("is_ascend_order", ""))
+        if len(asc.split(",")) != n and asc in ("", "0", "1"):
+            row["is_ascend_order"] = ",".join([asc or "0"] * n)
+
+
+# Lists of a timeline and their delays, one per entry in the game's rows
+_TIMED = {"battle_creation": (("summoner_order", "summoner_delay"), ("trigger_creation_id", "trigger_creation_delay"),
+                              ("sound_order", "sound_delay")),
+          "battle_action_config": (("creation_order", "creation_delay"), ("sound_order", "sound_delay"),
+                                   ("summon_order", "summon_delay"), ("move_order", "move_delay"),
+                                   ("effect_order", "effect_delay"), ("action_order", "action_delay"))}
+
+# Tables whose rows a battle reads as it loads or as skills act (a value it can't read stops the fight)
+FORMAT_TABLES = {"battle_skill_config", "battle_action_config", "battle_creation", "battle_hurt_config", "battle_buff",
+                 "battle_trigger", "battle_target_select_ai", "battle_watch", "battle_watch_trigger", "battle_formula",
+                 "summoner"}
+# Fields the client reads as lists although the game's rows hold one value (BattleCreationCfg.InitData)
+LIST_OK = {("battle_creation", "hurt_id"), ("battle_creation", "hurt_cd")}
+_ELEMENTS = (("number", r"-?\d+"), ("decimal", r"-?\d*\.\d+"), ("pair", r"-?\d+:-?[\d.]+"),
+             ("triple", r"-?\d+:-?\d+:-?[\d.]+"))
+
+
+def _form(v):
+    """How a value is written: "empty", "text", or its list separators and kinds of element."""
+    v = str(v)
+    if v == "":
+        return "empty"
+    parts = re.split(r"([,;|])", v)
+    kinds = set()
+    for e in parts[0::2]:
+        k = next((n for n, r in _ELEMENTS if re.fullmatch(r, e)), None)
+        if k is None:
+            return "text"
+        kinds.add(k)
+    return "".join(sorted(set(parts[1::2]))) + ":" + ",".join(sorted(kinds))
+
+
+def _describe(form):
+    if form == "empty":
+        return "empty"
+    seps, kinds = form.split(":")
+    what = " or ".join({"number": "whole numbers", "decimal": "decimals", "pair": "a:b pairs",
+                        "triple": "a:b:c triples"}[k] for k in kinds.split(","))
+    return f"a list of {what}" if seps else what.replace("whole numbers", "one whole number").replace(
+        "decimals", "one decimal").replace("a:b pairs", "one a:b pair").replace("a:b:c triples", "one a:b:c triple")
+
+
+def format_problems(table, base_rows, rows, keys, fields):
+    """Changed rows with a value written in a way none of the game's rows use in that field (an empty number, a
+    list where the game has one value, a decimal where it has whole numbers). The client parses these fields with
+    fixed formats, and one it can't read stops the battle loading or leaves a skill unable to act."""
+    out = []
+    key = fields[0][0]
+    want = {str(k) for k in keys}
+    mine = [r for r in rows if str(r[key]) in want]
+    if not mine or not base_rows:
+        return out
+    for name, t in fields:
+        if t != "string" or (table, name) in LIST_OK:
+            continue
+        seen = Counter(_form(r.get(name, "")) for r in base_rows)
+        if seen["text"] > len(base_rows) // 5:
+            continue        # names, descriptions, codes
+        usual = " or ".join(_describe(f) for f, _ in seen.most_common(3) if f != "text")
+        refs = any(_formula_ref(r.get(name)) for r in base_rows)
+        for r in mine:
+            f = _form(r.get(name, ""))
+            if f not in seen:
+                out.append(f"{table} {r[key]}: {name} is {str(r.get(name, ''))!r}, which the game can't read here "
+                           f"(the game's rows hold {usual})")
+            elif not refs and _formula_ref(r.get(name)):
+                out.append(f"{table} {r[key]}: {name} is a formula ({r.get(name)}), but this field only takes a number "
+                           f"or a skill pool value (*201 ...): the game reads the formula's id as the number")
+    if table == "battle_target_select_ai":
+        for r in mine:
+            if len(str(r["select_order"]).split(",")) != len(str(r["is_ascend_order"]).split(",")):
+                out.append(f"battle_target_select_ai {r[key]}: select_order and is_ascend_order need the same number "
+                           f"of values")
+            p = str(r.get("target_parameter") or "").strip()
+            if str(r.get("buff_trigger_type")) == "18" and p.isdigit() and int(p) < FORMULA_REF:
+                out.append(f"battle_target_select_ai {r[key]}: target_parameter is {p}; a formula filter (18) takes "
+                           f"1000000000 + the formula id")
+    if table == "battle_formula":
+        known = {w.lstrip("#@").lower() for r in base_rows for w in _WORD.findall(str(r.get("formula") or ""))}
+        for r in mine:
+            bad = sorted({w for w in _WORD.findall(str(r.get("formula") or "")) if w.lstrip("#@").lower() not in known})
+            if bad:
+                out.append(f"battle_formula {r[key]}: {', '.join(bad)} isn't a value or function the game's formulas "
+                           f"use, so the game can't work it out")
+    return out
+
+
+FORMULA_REF = 1000000000
+
+
+def _formula_ref(v):
+    return any(p.strip().isdigit() and int(p) >= FORMULA_REF for p in str(v or "").replace(":", ",").split(","))
+
+
+_WORD = re.compile(r"[#@][A-Za-z_]+|[A-Za-z_]+(?=\s*\()")
+
+
 def apply_rows(table, base_rows, patches, fields=None, source=""):
     """Apply one mod's rows to a table. fields = schema [[name, type]] (None for catchdata).
 
@@ -268,6 +413,9 @@ def apply_rows(table, base_rows, patches, fields=None, source=""):
     rows = list(base_rows)
     index = {str(r.get(key)): i for i, r in enumerate(rows)}
     changed = []
+    defaults = None
+    if names is not None and patches:
+        defaults = _filled_defaults(base_rows, fields)
     for p in patches:
         if not isinstance(p, dict) or key not in p:
             raise ModError(f"{source}{table}: every row needs its key field {key!r}: {p!r}"[:300])
@@ -294,6 +442,7 @@ def apply_rows(table, base_rows, patches, fields=None, source=""):
             row = dict(rows[index[src]])
         elif names is not None:
             row = {n: ("" if t == "string" else 0) for n, t in fields}
+            row.update(defaults)
             row.update({f: v for f, v in NEW_ROW_DEFAULTS.get(table, {}).items() if f in row})
         else:
             row = {}
@@ -306,6 +455,9 @@ def apply_rows(table, base_rows, patches, fields=None, source=""):
                 row[f] = str(v) if f in json_str and not isinstance(v, str) else v
         if names is not None:
             row[key] = _coerce(table, key, types[key], p[key])
+            # a row given "" where the game always has a value would fail the same way as a missing one
+            row.update({f: v for f, v in defaults.items() if row.get(f) == ""})
+            _fix_row(table, row)
         if k in index:
             rows[index[k]] = row
         else:
@@ -352,6 +504,45 @@ def overlaps(mods, tables, schema):
         added.clear()
         changes.clear()
     return problems
+
+def fix_clashes(mods, tables, schema, save=False):
+    """Ids two mods both add: one mod's rows get free ids (id_clash.py). save: also write the moved mod to its
+    folder and move the launcher's Target Practice teams. Returns notes for the build's problems."""
+    from . import id_clash
+    base = {t: {str(r[schema[t][1][0][0]]) for r in rows} for t, rows in tables.items()}
+    if "battle_skill_config" in tables:
+        base["_skill_groups"] = {str(r["skill_group_id"]) for r in tables["battle_skill_config"]}
+    try:
+        others = discover(MODS_DIR, include_disabled=True)
+    except ModError:
+        others = []
+    try:
+        moves = id_clash.plan(mods, base, schema, others)
+    except id_clash.Clash as e:
+        raise ModError(str(e))
+    notes = []
+    for name, mv in moves.items():
+        entry = id_clash.apply(mv["mod"], mv["ids"], schema)
+        note = id_clash.describe(name, mv["other"], mv["ids"])
+        if save:
+            id_clash.save(mv["mod"], mv["ids"], schema, entry)
+            _move_target_practice(mv["ids"].get("enemy_team") or {})
+        else:
+            note += " (when the mods are next built)"
+        notes.append(note)
+    return notes
+
+
+def _move_target_practice(teams):
+    if not teams:
+        return
+    from . import client_settings
+    s = client_settings.load()
+    ids = [str(teams.get(x.strip(), x.strip())) for x in str(s.get("target_practice") or "").split(",") if x.strip()]
+    if ",".join(ids) != s.get("target_practice"):
+        s["target_practice"] = ",".join(ids)
+        client_settings.save(s)
+
 
 def _ints(v, seps=",;|"):
     s = str(v or "")
@@ -493,7 +684,9 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
     # 80000001 after 94040975 made it unfindable ("找不到敌人组队信息"), so sorted tables stay sorted.
     was_sorted = {t: _is_sorted(tables[t], schema[t][1]) for t in need}
 
-    problems = overlaps(mods, tables, schema)
+    problems = fix_clashes(mods, tables, schema, save=write and Path(out_dir) == BUILD_DIR)
+    problems += overlaps(mods, tables, schema)
+    originals = {t: tables[t] for t in touched}
     changed = {}
     for m in mods:
         for t, patches in m["tables"].items():
@@ -527,12 +720,16 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
             tables[t].sort(key=lambda r: int(r[key]))
 
     problems += check(tables, changed) if changed else []
+    for t in sorted(t for t in changed if t in FORMAT_TABLES):
+        problems += format_problems(t, originals.get(t), tables[t], changed[t], schema[t][1])
     rules = _merged_map_rules(mods)
     if rules:
         problems += check_map_rules(rules, tables, files, schema, load_table)
 
     banners = _merged_banners(mods)
     problems += check_banners(banners, tables, files, schema, load_table)
+    skill_rules = _merged_skill_rules(mods)
+    problems += check_skill_rules(skill_rules, tables, files, schema, load_table)
 
     d = digest(mods)
     data_version = (hashlib.md5(f"{base_version}:{d}:{BUILD_REVISION}".encode()).hexdigest()
@@ -541,8 +738,8 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
         return {"data_version": data_version, "base_data_version": base_version, "digest": d,
                 "mods": [{"name": m["name"], "version": m["version"]} for m in mods],
                 "tables": {t: sorted(k, key=_sort_key) for t, k in changed.items()},
-                "grant": _merged_grants(mods), "map_rules": rules, "banners": banners, "copies": copies,
-                "problems": problems}
+                "grant": _merged_grants(mods), "renumber": [r for m in mods for r in m.get("renumber", [])], "map_rules": rules, "map_skill_rules": skill_rules, "banners": banners,
+                "copies": copies, "problems": problems}
     out_files = dict(files)
     for t in changed:
         tid, fields = schema[t]
@@ -576,7 +773,9 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
         "tables": {t: sorted(k, key=_sort_key) for t, k in changed.items()},
         "catchdata": {t: sorted(k, key=_sort_key) for t, k in cd_changed.items()},
         "grant": _merged_grants(mods),
+        "renumber": [r for m in mods for r in m.get("renumber", [])],
         "map_rules": rules,
+        "map_skill_rules": skill_rules,
         "banners": banners,
         "copies": copies,
         "build_revision": BUILD_REVISION,
@@ -756,6 +955,64 @@ def _merged_map_rules(mods):
     return out
 
 
+# map_skill_rules: what a mod's map skills (fairies) do beyond what their rows can say (missions.py runs them).
+#   "buffs": {"<mission_buff_config id>": {
+#       "free_move": "engaging"     moves onto an enemy cost no AP
+#       "after_move": <buff id>     after each move (not a swap) the unit's copy becomes that buff (0: it goes)
+#       "after_battle": <buff id>   the same after each battle
+#       "plain_move": <buff id>     the same after a move onto a node without an enemy
+#       "engaged_gives": [buff ids] at the next startTurn the unit gets the n-th of these (the last one past the
+#                                   end) for n moves onto enemies made while it had the buff}}
+#   "spots": {"<special_spot_config id>": {"aura": {"range": nodes, "buff": id}}}: while the special spot is out,
+#       our doll echelons within range of it have the buff, and lose it once out of range of every such spot
+SKILL_RULE_KEYS = {"free_move", "after_move", "after_battle", "plain_move", "engaged_gives"}
+
+
+def _merged_skill_rules(mods):
+    """{"buffs": {id: rule}, "spots": {id: rule}}; a later mod's rule for an id replaces the earlier one."""
+    out = {"buffs": {}, "spots": {}}
+    for m in mods:
+        got = m.get("map_skill_rules") or {}
+        bad = set(got) - set(out)
+        if bad:
+            raise ModError(f"{m['name']}: map_skill_rules has unknown key(s) {sorted(bad)}")
+        for part in out:
+            for key, rule in (got.get(part) or {}).items():
+                if not str(key).isdigit() or not isinstance(rule, dict):
+                    raise ModError(f"{m['name']}: map_skill_rules {part} {key!r}: needs a row id and a rule object")
+                if part == "buffs" and set(rule) - SKILL_RULE_KEYS:
+                    raise ModError(f"{m['name']}: map_skill_rules buff {key} has unknown key(s) "
+                                   f"{sorted(set(rule) - SKILL_RULE_KEYS)}")
+                if part == "spots" and (set(rule) != {"aura"} or not {"range", "buff"} <= set(rule["aura"] or {})):
+                    raise ModError(f"{m['name']}: map_skill_rules spot {key} needs {{\"aura\": {{\"range\", \"buff\"}}}}")
+                out[part][str(int(key))] = rule
+    return out if out["buffs"] or out["spots"] else {}
+
+
+def check_skill_rules(rules, tables, files, schema, load_table=None):
+    """Rule ids and the buffs they give must be rows of mission_buff_config / special_spot_config."""
+    if not rules:
+        return []
+
+    def ids(t):
+        if t not in tables:
+            tid, fields = schema[t]
+            tables[t] = list(load_table(t)) if load_table else stc.parse(files[f"{tid}.stc"], fields, tid)
+        return {int(r["id"]) for r in tables[t]}
+    buffs, spots = ids("mission_buff_config"), ids("special_spot_config")
+    problems = []
+    for key, rule in rules.get("buffs", {}).items():
+        named = [int(key)] + [int(rule[k]) for k in ("after_move", "after_battle", "plain_move") if int(rule.get(k) or 0)]
+        named += [int(x) for x in rule.get("engaged_gives") or []]
+        problems += [f"map_skill_rules buff {key}: mission buff {b} not found" for b in named if b not in buffs]
+    for key, rule in rules.get("spots", {}).items():
+        if int(key) not in spots:
+            problems.append(f"map_skill_rules spot {key}: special spot not found")
+        if int(rule["aura"]["buff"]) not in buffs:
+            problems.append(f"map_skill_rules spot {key}: mission buff {rule['aura']['buff']} not found")
+    return problems
+
+
 def check_map_rules(rules, tables, files, schema, load_table=None):
     """Spawn rules must name spots of their own map and enemy teams that exist."""
     def load(t):
@@ -860,6 +1117,23 @@ def map_rules(mission_id):
     return ((m or {}).get("map_rules") or {}).get(str(mission_id))
 
 
+_SKILL_RULES = {}
+
+
+def skill_rules():
+    """The mods' map_skill_rules as {"buffs": {int id: rule}, "spots": {int id: rule}} (empty without mods).
+    Read on every map reply, so kept until the manifest changes."""
+    try:
+        stamp = (config.MODS_DISABLED, MANIFEST.stat().st_mtime_ns)
+    except OSError:
+        stamp = None
+    if _SKILL_RULES.get("stamp") != stamp or "rules" not in _SKILL_RULES:
+        got = ((manifest() or {}).get("map_skill_rules") or {}) if stamp else {}
+        _SKILL_RULES.update(stamp=stamp, rules={part: {int(k): v for k, v in (got.get(part) or {}).items()}
+                                                for part in ("buffs", "spots")})
+    return _SKILL_RULES["rules"]
+
+
 def banners(man=None):
     """The reply's "banner" list for ServerInfo.RequestBannerAndAnnounce (EventBannerInfo$$.ctor). Type 1 is
     EventCampaign: HomeEventBarItemController$$OnPointerClick opens the second number of "extra" as a
@@ -880,26 +1154,38 @@ def package_file(requested):
     return None
 
 
-GUN_OPTIONS = {"level": (1, 100), "number": (1, 5), "skill1": (1, 10), "skill2": (1, 10), "enhance": (0, 1)}
+GUN_OPTIONS = {"level": (1, 120), "number": (1, 5), "skill1": (1, 10), "skill2": (1, 10), "enhance": (0, 1),
+               "mod": (0, 3)}       # mod: Neural Upgrade steps; above level 100 needs one
 SANGVIS_OPTIONS = {"max": (0, 1)}
 FAIRY_OPTIONS = {"max": (0, 1)}
-OPTIONS = {"guns": GUN_OPTIONS, "sangvis": SANGVIS_OPTIONS, "fairies": FAIRY_OPTIONS}
+EQUIP_OPTIONS = {"count": (1, 99)}
+SQUAD_OPTIONS = {"max": (0, 1)}
+OPTIONS = {"guns": GUN_OPTIONS, "sangvis": SANGVIS_OPTIONS, "fairies": FAIRY_OPTIONS, "equips": EQUIP_OPTIONS,
+           "squads": SQUAD_OPTIONS}
+MOD_OFFSET = 20000      # a doll's Neural Upgrade row
 
 
 def apply_grants(state, uid, man=None):
     """Give the save what the mods grant, once each (missions are opened in mission_with_user_info).
 
     "grant": {"guns": [8001 or {"id": 8001, "level": 100, "number": 5, "skill1": 10, "skill2": 10}],
-              "sangvis": [...], "fairies": [...], "missions": [...], "items": [item ids: one of each, e.g. a mod's
+              "sangvis": [...], "fairies": [...], "missions": [...], "equips": [{"id", "count": copies}],
+              "squads": [{"id", "max": 1}] (HOCs; max: level 100, 5 stars, research and skills maxed, its chips at +20),
+              "items": [item ids: one of each, e.g. a mod's
               own profile picture or home background]}
     Granted ids are remembered in the save's "_mod_grants". When a doll's options change in a later
-    build, the granted doll is updated to match. Returns {kind: [ids added or updated]}.
+    build, the granted doll is updated to match. Granted dolls are locked at full affection; granted equipment
+    is at its top level with full calibration (copies granted by earlier builds too, once). Returns
+    {kind: [ids added or updated]}.
     """
     m = manifest() if man is None else man
-    if not m or not m.get("grant"):
+    if not m or not (m.get("grant") or m.get("renumber")):
         return {}
     from . import factory, missions, workshop
     done = state.setdefault("_mod_grants", {})
+    _renumber(state, done, m.get("renumber") or [])
+    if not m.get("grant"):
+        return {}
     applied = done.setdefault("_options", {})
     added = {}
     for kind, entries in m["grant"].items():
@@ -907,9 +1193,13 @@ def apply_grants(state, uid, man=None):
             e = e if isinstance(e, dict) else {"id": e}
             unit, opts = int(e["id"]), {k: v for k, v in e.items() if k != "id"}
             key = f"{kind}:{unit}"
+            if unit in done.get(kind, []) and not applied.get(f"{key}:kept"):
+                _keep(state, kind, unit)
+                applied[f"{key}:kept"] = 1
             if unit in done.get(kind, []):
                 if kind == "guns" and opts and applied.get(key) != opts:
-                    rec = next((g for g in state.get("gun_with_user_info", []) if g["gun_id"] == str(unit)), None)
+                    rec = next((g for g in state.get("gun_with_user_info", [])
+                                if int(g["gun_id"]) in (unit, unit + MOD_OFFSET)), None)
                     if rec is not None:
                         _set_gun(rec, unit, opts)
                         applied[key] = opts
@@ -918,6 +1208,19 @@ def apply_grants(state, uid, man=None):
                     rec = next((r for r in state.get("sangvis_with_user_info", []) if r["sangvis_id"] == str(unit)), None)
                     if rec is not None:
                         _max_sangvis(rec, unit)
+                        applied[key] = opts
+                        added.setdefault(kind, []).append(unit)
+                elif kind == "equips" and applied.get(key) != opts:
+                    more = int(opts.get("count") or 1) - int((applied.get(key) or {}).get("count") or 1)
+                    for _ in range(max(0, more)):       # a higher count in a later build: the extra copies
+                        workshop.max_equip(workshop.new_equip(state, unit))
+                    applied[key] = opts
+                    if more > 0:
+                        added.setdefault(kind, []).append(unit)
+                elif kind == "squads" and opts.get("max") and applied.get(key) != opts:
+                    rec = _squad_record(state, unit)
+                    if rec is not None:
+                        _max_squad(state, rec, unit)
                         applied[key] = opts
                         added.setdefault(kind, []).append(unit)
                 elif kind == "fairies" and opts.get("max") and applied.get(key) != opts:
@@ -930,6 +1233,7 @@ def apply_grants(state, uid, man=None):
                 continue
             if kind == "guns" and unit in factory.guns():
                 rec = factory.new_gun_record(state, unit, uid)
+                _keep_gun(rec)
                 if opts:
                     _set_gun(rec, unit, opts)
                     applied[key] = opts
@@ -943,6 +1247,16 @@ def apply_grants(state, uid, man=None):
                 if opts.get("max"):
                     _max_fairy(rec)
                     applied[key] = opts
+            elif kind == "squads" and _squad_record(state, unit) is None and unit in _squads():
+                from . import squads
+                rec = squads.add_squad(state, {"squad_id": unit})["squad_info"]
+                if opts.get("max"):
+                    _max_squad(state, rec, unit)
+                    applied[key] = opts
+            elif kind == "equips" and unit in _equips():
+                for _ in range(max(1, min(99, int(opts.get("count") or 1)))):
+                    workshop.max_equip(workshop.new_equip(state, unit))
+                applied[key] = opts
             elif kind == "missions" and unit in missions._missions():
                 missions._mission_record(state, unit)["is_open"] = "1"
             elif kind == "items":
@@ -952,24 +1266,129 @@ def apply_grants(state, uid, man=None):
             else:
                 continue
             done.setdefault(kind, []).append(unit)
+            applied[f"{key}:kept"] = 1
             added.setdefault(kind, []).append(unit)
     return added
+
+
+# save records of each renumber kind: (state key, id field)
+RENUMBER_RECORDS = {"guns": [("gun_with_user_info", "gun_id")], "sangvis": [("sangvis_with_user_info", "sangvis_id")],
+                    "fairies": [("fairy_with_user_info", "fairy_id")], "squads": [("squad_with_user_info", "squad_id")],
+                    "equips": [("equip_with_user_info", "equip_id")], "items": [("item_with_user_info", "item_id")],
+                    "missions": [("mission_with_user_info", "mission_id")],
+                    "enemy_teams": [("targettrain_collect_user_info", "enemy_team_id")]}
+
+
+def _renumber(state, done, entries):
+    """Move a save to a mod's new ids, once per entry: {"id": tag, "<kind>": {"<old id>": new id}} (kinds of
+    RENUMBER_RECORDS). Equipment moved to 0 is removed; that is only done for saves with the mod's earlier grants."""
+    seen = done.setdefault("_renumbered", [])
+    for r in entries:
+        tag = str(r.get("id"))
+        if tag in seen:
+            continue
+        seen.append(tag)
+        for kind, records in RENUMBER_RECORDS.items():
+            moves = {int(k): int(v) for k, v in (r.get(kind) or {}).items()}
+            if not moves or (kind == "equips" and 0 in moves.values() and not done.get("equips")):
+                continue
+            for skey, field in records:
+                recs = state.get(skey) or {}
+                rows = recs.values() if isinstance(recs, dict) else recs
+                gone = []
+                for rec in rows:
+                    old = int(rec.get(field) or 0)
+                    if old in moves:
+                        if moves[old]:
+                            rec[field] = moves[old] if isinstance(rec[field], int) else str(moves[old])
+                        else:
+                            gone.append(rec)
+                if gone:
+                    if isinstance(recs, dict):
+                        for k in [k for k, v in recs.items() if any(v is g for g in gone)]:
+                            del recs[k]
+                    else:
+                        recs[:] = [x for x in recs if not any(x is g for g in gone)]
+            if kind in done:
+                done[kind] = [moves.get(i, i) for i in done[kind] if moves.get(i, 1)]
+            applied = done.setdefault("_options", {})
+            moved = {}
+            for key in [k for k in applied if k.split(":")[0] == kind]:
+                old = int(key.split(":")[1])
+                value = applied.pop(key)
+                if moves.get(old, old):
+                    moved[key.replace(f":{old}", f":{moves.get(old, old)}", 1)] = value
+            applied.update(moved)
+
+
+def _keep_gun(rec):
+    rec["favor"] = str(int(rec.get("max_favor") or 1000000))
+    rec["is_locked"] = "1"
+
+
+def _keep(state, kind, unit):
+    """A granted doll locked at full affection, granted equipment maxed: for grants made before this was done."""
+    from . import workshop
+    if kind == "guns":
+        for g in state.get("gun_with_user_info", []):
+            if int(g["gun_id"]) in (unit, unit + MOD_OFFSET):
+                _keep_gun(g)
+                break
+    elif kind == "equips":
+        eqs = state.get("equip_with_user_info") or {}
+        for r in (eqs.values() if isinstance(eqs, dict) else eqs):
+            if str(r.get("equip_id")) == str(unit):
+                workshop.max_equip(r)
 
 
 def _set_gun(rec, gun_id, opts):
     """Apply grant options (level, dummy links, skill levels) to a doll record in the save."""
     from . import factory, missions
     v = {k: max(lo, min(hi, int(opts[k]))) for k, (lo, hi) in GUN_OPTIONS.items() if k in opts}
-    level = v.get("level", int(rec["gun_level"]))
+    if "mod" in v:
+        v["mod"] = v["mod"] if gun_id + MOD_OFFSET in factory.guns() else 0     # no upgrade row: none
+        rec["if_modification"] = str(v["mod"])
+        rec["gun_id"] = str(gun_id + MOD_OFFSET if v["mod"] else gun_id)      # the client reads the upgrade row's id
+    modded = int(rec.get("if_modification") or 0) > 0
+    level = min(v.get("level", int(rec["gun_level"])), 120 if modded else 100)
     number = v.get("number", int(rec["number"]))
     rec["gun_level"], rec["gun_exp"], rec["number"] = str(level), str(missions._level_exp()[level]), str(number)
-    rec["life"] = str(factory.gun_life(gun_id, level, number))   # full HP
+    rec["life"] = str(factory.gun_life(gun_id + MOD_OFFSET if modded else gun_id, level, number))   # full HP
     for k in ("skill1", "skill2"):
         if k in v and (k == "skill1" or int(rec.get("if_modification") or 0) or int(factory.guns()[gun_id]["skill2"] or 0)):
             rec[k] = str(v[k])      # no second skill on a doll that has none
     if v.get("enhance"):
-        for k, n in factory.gun_enhancement(gun_id, level).items():
+        for k, n in factory.gun_enhancement(gun_id + MOD_OFFSET if modded else gun_id, level).items():
             rec[k] = str(n)
+
+
+def _squads():
+    return {int(r["id"]): r for r in stc.table("squad")}
+
+
+def _squad_record(state, squad_id):
+    rows = state.get("squad_with_user_info") or {}
+    return next((q for q in (rows.values() if isinstance(rows, dict) else rows) if str(q["squad_id"]) == str(squad_id)), None)
+
+
+def _max_squad(state, rec, squad_id):
+    """Level 100, 5 stars, research and skills at their highest, full HP, and the HOC's chips at their top level."""
+    from . import squads
+    row = _squads()[squad_id]
+    exp = max((int(r["lv"]), int(r["exp"])) for r in stc.table("squad_exp"))
+    group = int(row.get("advanced_bonus") or 0)
+    research = max([int(r["lv"]) for r in stc.table("squad_advanced_bonus") if int(r["id"]) // 100 == group] or [0])
+    rec.update(squad_level=str(exp[0]), squad_exp=str(exp[1]), rank="5", advanced_level=str(research),
+               skill1="10", skill2="10", skill3="10")
+    if not state.get("chip_with_user_info"):
+        state["chip_with_user_info"] = {}      # sent as [] while empty
+    top = max((int(r["lv"]), int(r["exp"])) for r in stc.table("squad_chip_exp"))
+    for chip in stc.table("squad_chip"):
+        if int(chip["squad_id"]) == squad_id:
+            c = squads._chip(state, chip["id"])
+            if c is not None and int(c.get("chip_level") or 0) < top[0]:
+                c.update(chip_level=str(top[0]), chip_exp=str(top[1]))
+    rec["life"] = str(squads.panel_attribute(state, rec, "hp"))
 
 
 def _max_fairy(rec):
@@ -979,6 +1398,10 @@ def _max_fairy(rec):
 
 def _sangvis():
     return {int(r["id"]): r for r in stc.table("sangvis")}
+
+
+def _equips():
+    return {int(r["id"]) for r in stc.table("equip")}
 
 
 def sangvis_life(sangvis_id):

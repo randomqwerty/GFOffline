@@ -274,6 +274,31 @@ do
 					detail = enum_name(info.type) .. " times=" .. tostring(self.TriggerTimes)})
 			end)
 
+			-- watchers joining and leaving a unit's watch list (the unit whose events are watched)
+			before(Character, 'AddSurveilEvent', "battle log: watch added", function(self, effect)
+				row({action = "watch added", source = effect.sourceData, target = self, id = effect.data.id,
+					detail = "event=" .. tostring(effect.data.watch_trigger_type)})
+			end)
+
+			before(Character, 'RemoveSurveilEvent', "battle log: watch removed", function(self, effect)
+				row({action = "watch removed", source = effect.sourceData, target = self, id = effect.data.id})
+			end)
+
+			-- a mod watcher's condition check and its result (game watchers are left out: too many rows)
+			local good, e = pcall(util.hotfix_ex, B.BattleSurveillanceEffect, 'CheckSurveilTrigger', function(self, triggerid, info)
+				local ok = self:CheckSurveilTrigger(triggerid, info)
+				if triggerid ~= nil and triggerid >= 7000000 then
+					guarded("battle log: watch check", function()
+						row({action = "watch check", source = self.sourceData, target = self.targetData, id = self.data.id,
+							detail = "condition=" .. tostring(triggerid) .. " " .. enum_name(info.type) .. " passed=" .. tostring(ok)})
+					end)
+				end
+				return ok
+			end)
+			if not good then
+				GF_MOD_ERROR("battle log: watch check", e)
+			end
+
 			before(Character, 'AddBuff', "battle log: buff on", function(self, condition)
 				local buff = condition.buffCfg
 				row({action = "buff on", source = unit_of(condition.Source), target = self, name = buff.name, id = buff.id,

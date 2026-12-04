@@ -24,6 +24,8 @@ from . import config
 from .version import VERSION
 
 LATEST = "https://api.github.com/repos/randomqwerty/GFOffline/releases/latest"
+PAGE = "https://github.com/randomqwerty/GFOffline"     # the Event panel's links (client_patch/offline_links.lua)
+GAME_TABLES = "https://github.com/randomqwerty/GFLData"   # the game's stc tables, named in the doll guide for Claude
 AGENT = "GF-Offline-updater"
 ASSET = re.compile(r"^GF-Offline-[\d.]+-win64\.zip$")
 MIRRORED = ("_internal", "gfserver", "client_patch", "tools")

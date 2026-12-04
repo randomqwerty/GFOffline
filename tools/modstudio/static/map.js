@@ -338,8 +338,23 @@ function duplicateNodes(e) {
   toast(`${made.size} node${made.size === 1 ? "" : "s"} copied`);
 }
 
+// grid: snap step in map units (0 = off); drawn every step, with a stronger line and its number every 5 steps
+const GRID_STEPS = { 0: "No grid", 50: "Grid 50", 100: "Grid 100", 200: "Grid 200", 400: "Grid 400" };
+const snap = (v) => (S.mapGrid ? Math.round(v / S.mapGrid) * S.mapGrid : Math.round(v));
+
+/** Snap the picked nodes to the grid, keeping them where they are as closely as possible. */
+function alignNodes(e) {
+  const pick = (S.mapMulti || []).length ? S.mapMulti : S.mapSel ? [String(S.mapSel)] : e.spots.map(sp => String(sp.id));
+  if (!S.mapGrid) return toast("Pick a grid size first");
+  pushUndo(e);
+  for (const id of pick) { const sp = spotById(e, id); if (sp) { sp.coordinator_x = snap(sp.coordinator_x); sp.coordinator_y = snap(sp.coordinator_y); } }
+  dirty(); renderEditor();
+  toast(`${pick.length} node${pick.length === 1 ? "" : "s"} put on the grid`);
+}
+
 function layoutTab(e) {
   S.mapTool ||= "move";
+  if (S.mapGrid === undefined) S.mapGrid = 100;
   S.mapMulti ||= [];
   if (S.mapPics === undefined) S.mapPics = true;
   if (!e._view) { const b = fitBox(e); e._view = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, w: b.x1 - b.x0 + 240 }; }
@@ -353,17 +368,22 @@ function layoutTab(e) {
     h("button", { class: "small", title: "Undo (Ctrl+Z)", onclick: () => stepHistory(e, true) }, "↶ Undo"),
     h("button", { class: "small", title: "Redo (Ctrl+Y)", onclick: () => stepHistory(e, false) }, "↷ Redo"),
     h("button", { class: "small", title: "Copy the picked nodes (Ctrl+D); shift-click to pick several", onclick: () => duplicateNodes(e) }, "Copy nodes"),
+    (() => { const sel = h("select", { class: "small", title: "Nodes snap to this grid when placed or dragged" },
+      ...Object.entries(GRID_STEPS).map(([v, label]) => h("option", { value: v }, label)));
+      sel.value = String(S.mapGrid); sel.addEventListener("change", () => { S.mapGrid = Number(sel.value); draw(); }); return sel; })(),
+    h("button", { class: "small", title: "Put the picked nodes (or all, with none picked) on the grid", onclick: () => alignNodes(e) }, "Align"),
     h("label", { class: "check small" }, (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapPics; cb.addEventListener("change", () => { S.mapPics = cb.checked; draw(); }); return cb; })(), " Pictures"),
     h("button", { class: "small", title: "Zoom in", onclick: () => zoom(1 / 1.3) }, "+"),
     h("button", { class: "small", title: "Zoom out", onclick: () => zoom(1.3) }, "−"),
     h("button", { class: "small", title: "Fit the whole map", onclick: () => { e._view = null; renderEditor(); } }, "Fit"));
   const hint = h("div", { class: "muted small", style: "padding:0 8px 6px" }, {
-    move: "Drag nodes to move them, drag empty space to pan, scroll to zoom. Click a node to edit it; shift-click to pick several (to copy or move them together).",
+    move: "Drag nodes to move them (they snap to the grid), drag empty space to pan, scroll to zoom. Click a node to edit it or type its position; shift-click to pick several (to copy or move them together).",
     link2: "Click two nodes to link or unlink them.", link1: "Click the node units leave from, then the one they can reach.",
     add: "Click an empty spot to add a node.", del: "Click a node to remove it." }[S.mapTool]);
   const legend = h("div", { class: "legend" }, h("span", { style: "color:var(--griffin)" }, "Griffin"), h("span", { style: "color:var(--enemy)" }, "Enemy"),
     h("span", { style: "color:var(--neutral)" }, "Neutral"), h("span", { style: "color:var(--third)" }, "win node (ring)"),
     h("span", { class: "muted" }, "■ HQ  ◆ heliport  ● node  · red dot = enemy team · blue dot = allied force · ⌂ = building · ✚ = hostage · ↻ = spawn point · dashed = one-way"));
+  const where = h("span", { class: "muted small" });
   const draw = () => drawMap(e, svg);
   draw();
   let drag = null, pan = null, moved = false, dragFrom = null;
@@ -374,7 +394,7 @@ function layoutTab(e) {
     const tool = S.mapTool;
     if (tool === "add" && !id) {
       pushUndo(e);
-      const [x, y] = toXY(ev);
+      const [x, y] = toXY(ev).map(snap);
       const nid = newSpotId(e);
       e.spots.push({ id: nid, mission_id: e.id, type: 2, belong: 3, coordinator_x: x, coordinator_y: y, route: "", map_route: "",
                      curve_control: "", map_type: 2, map_code: "road", random_get: "0", durability: "0", enemy_team_id: 0, win: false });
@@ -416,6 +436,8 @@ function layoutTab(e) {
     draw(); renderPanel();
   });
   svg.addEventListener("pointermove", ev => {
+    const [px, py] = toXY(ev);
+    where.textContent = `x ${snap(px)}, y ${snap(py)}`;
     if (pan) {
       const scale = e._view.w / svg.clientWidth;
       e._view.cx = pan.cx - (ev.clientX - pan.x) * scale;
@@ -425,8 +447,11 @@ function layoutTab(e) {
     }
     if (!drag) return;
     const [x, y] = toXY(ev);
-    const dx = x - dragFrom.x, dy = y - dragFrom.y;
-    if (!dx && !dy) return;
+    // the grabbed node lands on the grid; the others keep their places relative to it
+    const [gx, gy] = dragFrom.at[drag];
+    const dx = snap(gx + x - dragFrom.x) - gx, dy = snap(gy + y - dragFrom.y) - gy;
+    const [cx0, cy0] = [spotById(e, drag).coordinator_x - gx, spotById(e, drag).coordinator_y - gy];
+    if (dx === cx0 && dy === cy0) return;
     if (!moved) pushUndo(e);
     for (const [n, [ox, oy]] of Object.entries(dragFrom.at)) { const sp = spotById(e, n); if (sp) { sp.coordinator_x = ox + dx; sp.coordinator_y = oy + dy; } }
     moved = true; dirty(); draw();
@@ -446,7 +471,7 @@ function layoutTab(e) {
     else if (k === "d") { ev.preventDefault(); duplicateNodes(ent); }
   }), true);
   renderPanel();
-  return h("div", {}, h("div", { class: "map-wrap" }, h("div", { class: "map-canvas" }, tools, hint, svg, legend), panel));
+  return h("div", {}, h("div", { class: "map-wrap" }, h("div", { class: "map-canvas" }, tools, hint, svg, h("div", { class: "row" }, legend, where)), panel));
 }
 
 function drawMap(e, svg) {
@@ -456,6 +481,24 @@ function drawMap(e, svg) {
   svg.setAttribute("viewBox", `${v.cx - v.w / 2} ${-(v.cy + hgt / 2)} ${v.w} ${hgt}`);
   svg.replaceChildren();
   const k = Math.max(0.5, v.w / 3200);
+  if (S.mapGrid) {
+    let step = S.mapGrid;
+    while (v.w / step > 120) step *= 5;           // zoomed out: fewer lines
+    const x0 = Math.floor((v.cx - v.w / 2) / step) * step, x1 = v.cx + v.w / 2;
+    const yTop = v.cy + hgt / 2, yBot = v.cy - hgt / 2;
+    const g = sv("g", { stroke: "currentColor", "pointer-events": "none" });
+    const major = (n) => Math.round(n / step) % 5 === 0;
+    const fs = v.w / 75, lw = v.w / 1600;
+    for (let x = x0; x <= x1; x += step) {
+      g.append(sv("line", { x1: x, x2: x, y1: -yTop, y2: -yBot, "stroke-opacity": major(x) ? .22 : .08, "stroke-width": lw }));
+      if (major(x)) { const t = sv("text", { x: x + fs / 4, y: -yBot - fs / 2, "font-size": fs, fill: "currentColor", "fill-opacity": .45, stroke: "none" }); t.textContent = x; g.append(t); }
+    }
+    for (let y = Math.floor(yBot / step) * step; y <= yTop; y += step) {
+      g.append(sv("line", { x1: v.cx - v.w / 2, x2: x1, y1: -y, y2: -y, "stroke-opacity": major(y) ? .22 : .08, "stroke-width": lw }));
+      if (major(y)) { const t = sv("text", { x: v.cx - v.w / 2 + fs / 4, y: -y - fs / 4, "font-size": fs, fill: "currentColor", "fill-opacity": .45, stroke: "none" }); t.textContent = y; g.append(t); }
+    }
+    svg.append(g);
+  }
   const fb = frameBox(e);
   if (fb) svg.append(sv("rect", { x: fb.x0, y: -fb.y1, width: fb.x1 - fb.x0, height: fb.y1 - fb.y0, fill: "none",
                                   stroke: "currentColor", "stroke-opacity": .25, "stroke-dasharray": `${20 * k} ${14 * k}`, "stroke-width": 4 * k }));
@@ -529,7 +572,9 @@ function nodePanel(e, redraw) {
   const rnd = { v: String(s.random_get) === "1" };
   const radar = { v: Number(s.special_eft) === 1 };
   return card(`Node ${s.id}`, h("div", { class: "fields one" },
-    field("Kind", selectInput(s, "type", SPOT_TYPES, { onChange: redraw })),
+    field("Kind", selectInput(s, "type", SPOT_TYPES, { onChange: () => { redraw(); renderEditor(); } })),
+    field("Position (x, y)", h("div", { class: "row" }, numberInput(s, "coordinator_x", { onChange: redraw }), numberInput(s, "coordinator_y", { onChange: redraw })),
+      "Map units; y grows upward. The grid lines are numbered."),
     field("Held by", selectInput(s, "belong", BELONGS, { onChange: redraw })),
     field("Enemy team standing here", h("div", { class: "row" }, enemyName,
       h("button", { class: "small", onclick: async () => { const id = await pickDialog("team", "Enemy team on this node"); if (id !== null) { s.enemy_team_id = Number(id); dirty(); showEnemy(); redraw(); } } }, "Pick…"),
@@ -571,10 +616,23 @@ function nodeMechanics(e, s, redraw) {
   const [hgun, hhp] = String(s.hostage_info || "").split(",");
   const host = { on: !!Number(hgun), gun: Number(hgun) || 0, hp: Number(hhp) || 5 };
   const writeHost = () => { s.hostage_info = host.on && host.gun ? `${host.gun},${Math.max(1, host.hp)}` : ""; dirty(); };
-  const dur = String(s.durability || "").split(",");
-  const rep = { on: Number(s.type) === 8 && dur.length === 2 && Number(dur[1]) < 99, n: Number(dur[1]) < 99 ? Number(dur[1]) : 5 };
-  const writeRep = () => { s.durability = rep.on ? `0,${Math.max(1, rep.n)}` : "0"; dirty(); };
-  const any = Number(s.building_id) || Number(s.ally_team_id) || host.on || cyc.on || rep.on;
+  // uses of a repair point (type 8), durability "resupplies,repairs" (99 = unlimited), or of a supply point (type 5),
+  // durability "resupplies"; after them it becomes a normal node
+  const kind = Number(s.type), dur = String(s.durability || "").split(",").map(Number);
+  const uses = kind === 8 ? { sup: dur.length === 2 ? dur[0] : 99, fix: dur.length === 2 ? dur[1] : 99 }
+             : { sup: kind === 5 && dur[0] > 0 ? dur[0] : 1 };
+  const writeUses = () => {
+    const n = (v) => (v >= 99 ? 99 : Math.max(0, Math.round(v) || 0));
+    s.durability = kind === 8 ? `${n(uses.sup)},${n(uses.fix)}` : String(Math.max(1, n(uses.sup))); dirty();
+  };
+  const usesField = (label, key, help) => {
+    const unl = { v: uses[key] >= 99 };
+    return field(label, h("div", { class: "row" },
+      unl.v ? null : numberInput(uses, key, { min: kind === 5 ? 1 : 0, max: 98, onChange: writeUses }),
+      checkbox(unl, "v", "Unlimited", { onChange: () => { uses[key] = unl.v ? 99 : (kind === 5 ? 1 : 5); writeUses(); renderEditor(); } })), help);
+  };
+  const limited = (kind === 8 && (uses.sup < 99 || uses.fix < 99)) || (kind === 5 && uses.sup < 99);
+  const any = Number(s.building_id) || Number(s.ally_team_id) || host.on || cyc.on || limited;
   return h("details", { class: "card inner", open: !!any }, h("summary", {}, "Mechanics"),
     h("div", { class: "fields one" },
       field("Building", refSlot(s, "building_id", "building", "Building on this node", redraw),
@@ -597,8 +655,8 @@ function nodeMechanics(e, s, redraw) {
       heli ? checkbox(cyc, "on", "Opens and closes in turns", { onChange: () => { writeCycle(); renderEditor(); } }) : null,
       heli && cyc.on ? field("Open / closed", h("div", { class: "row" }, numberInput(cyc, "open", { min: 1, onChange: writeCycle }), h("span", { class: "muted small" }, "turns open, then"),
         numberInput(cyc, "closed", { min: 1, onChange: writeCycle }), h("span", { class: "muted small" }, "closed")), "Nothing spawns here while it is closed.") : null,
-      Number(s.type) === 8 ? checkbox(rep, "on", "Limited repairs", { onChange: () => { writeRep(); renderEditor(); } }) : null,
-      Number(s.type) === 8 && rep.on ? field("Repairs", numberInput(rep, "n", { min: 1, onChange: writeRep }), "After these, it becomes a normal node.") : null));
+      kind === 8 || kind === 5 ? usesField("Resupplies", "sup", "How many times an echelon can resupply here.") : null,
+      kind === 8 ? usesField("Repairs", "fix", "How many repairs it gives. After they're used, it becomes a normal node.") : null));
 }
 
 // ------------------------------------------------------------------ spawns

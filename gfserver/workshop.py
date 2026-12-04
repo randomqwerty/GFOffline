@@ -247,6 +247,19 @@ def new_equip(state, equip_id, rng=random):
     return _put(state, "equip_with_user_info", row)
 
 
+def max_equip(row):
+    """An equipment record at its top enhancement level with full calibration."""
+    from .quests import _config
+    e = equips().get(int(row["equip_id"]), {})
+    cap = int(e.get("max_level") or 0) or 10
+    rate = dict(x.split(":") for x in str(_config().get("equip_exp_rate") or "").split(",") if ":" in x).get(
+        str(int(e.get("rank") or 3)), 1)
+    need = [math.ceil(int(r["exp"]) * float(rate)) for r in stc.catch("equip_exp_info") if int(r["level"]) <= cap]
+    row.update({k: "10000" for k in STAT_KEYS})
+    row.update(equip_level=str(cap), equip_exp=str(max(need, default=0)))
+    return row
+
+
 def new_fairy(state, fairy_id, talent):
     fs = state.setdefault("fairy_with_user_info", {})
     row = {"id": _new_id(fs), "user_id": str(state["user_info"].get("user_id", "")), "fairy_id": str(fairy_id),

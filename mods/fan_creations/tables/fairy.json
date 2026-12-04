@@ -1,0 +1,5 @@
+[
+ {"id": 8001, "_copy": 1, "name": "fairy-10008001", "code": "airborne", "description": "", "introduce": "fairy-30008001", "type": 5, "pow": 72, "hit": 57, "dodge": 0, "armor": 61, "critical_harm_rate": 261, "skill_id": "*70002", "category": 2},
+ {"id": 8002, "_copy": 1, "name": "fairy-10008002", "code": "combo", "description": "", "introduce": "fairy-30008002", "type": 6, "pow": 129, "hit": 0, "dodge": 71, "armor": 41, "critical_harm_rate": 191, "skill_id": "*70003", "category": 2},
+ {"id": 8003, "_copy": 1, "name": "fairy-10008003", "code": "illumine", "description": "", "introduce": "fairy-30008003", "type": 1, "pow": 43, "hit": 153, "dodge": 81, "armor": 0, "critical_harm_rate": 191, "skill_id": "*70004", "category": 2}
+]

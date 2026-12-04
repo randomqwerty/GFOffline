@@ -4,6 +4,8 @@
 -- login scene (LoginController.CheckAndRequestUpdate), after PatchList has loaded, so the URL
 -- builder can be wrapped here: keep the path, replace the host with the local server.
 -- Asset bundle/video downloads use the resource config's resUrl, which the server rewrites.
+-- Pictures (CommonCDNFileDownloader: the Gashapon banners, activity/ and cartoon/) are fetched with
+-- System.Net too, from the root its cdnRoot getter returns, so that root is the local server.
 -- {{LOCAL_BASE}} is filled in by tools/build_lpatch.py.
 
 local util = require 'xlua.util'
@@ -18,6 +20,10 @@ util.hotfix_ex(CS.CatchDataController, 'GetDataFileFullUrl', function(self, data
 		url = LOCAL_BASE .. path
 	end
 	return url
+end)
+
+xlua.hotfix(CS.CommonCDNFileDownloader, 'get_cdnRoot', function()
+	return LOCAL_BASE
 end)
 
 print("[gf-offline] data package downloads -> " .. LOCAL_BASE)

@@ -33,7 +33,8 @@ SECTIONS = (
 # records whose own "id" other entries point at; they get a new one if it was taken meanwhile
 OWN_IDS = {"gun_with_user_info", "sangvis_with_user_info", "fairy_with_user_info", "equip_with_user_info",
            "squad_with_user_info"}
-TEAMED = {"gun_with_user_info": ("team_id", "location", "position"), "fairy_with_user_info": ("team_id",)}
+TEAMED = {"gun_with_user_info": ("team_id", "location", "position"), "fairy_with_user_info": ("team_id",),
+          "equip_with_user_info": ("gun_with_user_id",)}
 SKINNED = (("gun_with_user_info", "gun_id"), ("sangvis_with_user_info", "sangvis_id"))
 ASIDE = "_mod_aside"
 
@@ -112,6 +113,11 @@ def _let_go(state, section, rid):
         ex = state.get("_explore") or {}
         if isinstance(ex.get("guns"), list):
             ex["guns"] = [g for g in ex["guns"] if str(g) != rid]
+    elif section == "equip_with_user_info":
+        for g in state.get("gun_with_user_info") or []:
+            for f in EQUIP_SLOTS:
+                if str(g.get(f)) == rid:
+                    g[f] = "0"
     elif section == "sangvis_with_user_info":
         for c in state.get("sangvis_chip_with_user_info") or []:
             if str(c.get("sangvis_with_user_id")) == rid:
@@ -120,6 +126,23 @@ def _let_go(state, section, rid):
             for slot in (t.get("info") or {}).values():
                 if str(slot.get("sangvis_with_user_id")) == rid:
                     slot.update(sangvis_with_user_id="0", position="0")
+
+
+EQUIP_SLOTS = ("equip1", "equip2", "equip3", "equip4")
+
+
+def unworn_missing(state):
+    """Doll equipment slots naming equipment the save doesn't have (put aside, or removed by a mod's renumber)
+    are emptied. Returns how many."""
+    eqs = state.get("equip_with_user_info") or {}
+    have = {str(e.get("id")) for e in (eqs.values() if isinstance(eqs, dict) else eqs)}
+    n = 0
+    for g in state.get("gun_with_user_info") or []:
+        for f in EQUIP_SLOTS:
+            if str(g.get(f) or "0") not in ("0", "") and str(g[f]) not in have:
+                g[f] = "0"
+                n += 1
+    return n
 
 
 def reconcile(state, tables=None):

@@ -350,7 +350,7 @@
   "open_mission_keys": "",
   "mission_describe": "mission-20010046",
   "force_type": "0",
-  "round_config": "",
+  "round_config": "1:1,2:2,3:3",
   "color_change_type": "0",
   "color_change_number": "0",
   "color_change_result": "0",

@@ -1,0 +1,4 @@
+[
+ {"id": 8001, "_copy": 5, "name": "squad-10008001", "en_name": "squad-20008001", "introduce": "squad-30008001", "assist_damage": 102, "assist_reload": 117, "assist_hit": 125, "assist_def_break": 87, "skill1": 9100634, "skill2": 9100635, "skill3": 9100636},
+ {"id": 8002, "_copy": 3, "name": "squad-10008002", "en_name": "squad-20008002", "introduce": "squad-30008002", "assist_damage": 104, "assist_reload": 103, "assist_hit": 128, "assist_def_break": 150, "skill1": 9100639, "skill2": 9100640, "skill3": 9100641, "passive_skill": "501001,330005,9100637,9100638"}
+]

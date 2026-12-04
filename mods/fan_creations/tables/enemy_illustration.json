@@ -1,0 +1,9 @@
+[
+ {"sub_id": 7901001, "_copy": 46001, "id": 7901, "name": "enemy_illustration-17901001", "sub_name": "enemy_illustration-57901001", "introduce": "enemy_illustration-27901001", "counter": "", "enemy_skill": "19001,19002,19003"},
+ {"sub_id": 7902001, "_copy": 39001, "id": 7902, "name": "enemy_illustration-17902001", "sub_name": "enemy_illustration-57902001", "introduce": "enemy_illustration-27902001", "counter": "", "enemy_skill": "19004,19005,19006,19007,19008"},
+ {"sub_id": 7903001, "_copy": 67001, "id": 7903, "name": "enemy_illustration-17903001", "sub_name": "enemy_illustration-57903001", "introduce": "enemy_illustration-27903001", "counter": "", "enemy_skill": "19009,19010,19011,19012,19013"},
+ {"sub_id": 7904001, "_copy": 70001, "id": 7904, "name": "enemy_illustration-17904001", "sub_name": "enemy_illustration-57904001", "introduce": "enemy_illustration-27904001", "counter": "", "enemy_skill": "19014,19015,19016,19017,19018"},
+ {"sub_id": 7905001, "_copy": 16001, "id": 7905, "name": "enemy_illustration-17905001", "sub_name": "enemy_illustration-57905001", "introduce": "enemy_illustration-27905001", "counter": "", "enemy_skill": "19019,19020,19021,19022,19023"},
+ {"sub_id": 7906001, "_copy": 43001, "id": 7906, "name": "enemy_illustration-17906001", "sub_name": "enemy_illustration-57906001", "introduce": "enemy_illustration-27906001", "counter": "", "enemy_skill": "19024,19025,19026,19027,19028"},
+ {"sub_id": 7907001, "_copy": 43001, "id": 7907, "name": "enemy_illustration-17907001", "sub_name": "enemy_illustration-57907001", "introduce": "", "counter": "", "enemy_skill": "19029,19030,19031,19032,19033"}
+]

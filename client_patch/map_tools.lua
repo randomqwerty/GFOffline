@@ -1,0 +1,644 @@
+-- [gf-offline] Map tools: an Undo button on the map screen and a Supply all button on the echelon panel.
+-- Each button is a copy of the one it sits beside, with a new onClick so the original's listeners don't come along:
+-- Undo right of the planning mode button (DeploymentPlanModeController.btnStartPlan, UI_ExButton_StartPlan of the
+-- PlanMode prefab that InitDeployment puts under the map UI's Bottom on every map; the controller itself is kept
+-- across scenes, so its Start runs once), Supply all left of the echelon panel's Retreat button
+-- (DeploymentTeamInfoController.goLeaveButton). In a parent with a LayoutGroup the copy joins it as the button's
+-- neighbour; elsewhere it is offset from the button, again at each refresh (the button's own place can come later).
+-- The first time each is made, and at its next refresh, the buttons' paths, siblings and places go to mod_errors.txt
+-- ("map tools layout").
+--
+-- Undo sends Mission/undoOffline (gfserver/map_undo.py) the way the game's own Lua sends its calls:
+-- ConnectionController.CreateConnection(name, "", StringBuilder, handler, handler, false). The handler is given
+-- JsonData or the UnityWebRequest (its downloadHandler.text is the '#' reply DecodeAndMapJson reads), whichever
+-- overload xLua takes; the first reply is logged to mod_errors.txt ("undo reply seen"). Its "redraw" is the map as the login
+-- reply has it, and the client's map data is made from it the way GameData.ReadUserInfo does at login: ClearMissionActionData,
+-- GameData.listSpotAction from spot_act_info, GameData.missionAction = MissionAction(mission_act_info) and its Read*/Load*
+-- calls for the parts it has, and the turn's side (currentTurnBelong, set by the login after them). The units' life,
+-- exp, ammo and rations, the item counts (Fairy Command points, combat reports) and the player's resources are put back
+-- in the client's own records (GameData.listGun, listSangvisGun, listFairy, dictTeam, listSquad, listVehicle, SetItem,
+-- userInfo), and dolls, Coalition units and equipment the undone battles gave are taken out. Then the Deployment
+-- scene is loaded again, as after a battle, and draws the map from that data. No login. (ResCenter.LoadSceneAsync:
+-- ResCenter.LoadScene does nothing when asked for the scene already open.) Its InitTeamSpots first takes off every
+-- echelon that left its spot, so each is made again on the spot it is back on.
+-- When the reply has no "redraw" (the undo took back more than that; its "relogin_for" lists what, logged as
+-- "undo relogin") or the redraw fails,
+-- the game logs in again (ConnectionController.ReLogin) and LoginController.EnterGame opens the map from the login reply;
+-- the login screen's tap is made for the player (gf_undo_relogin.txt next to the game data marks it).
+-- {"undone": 0, "reason"} shows the reason.
+--
+-- Supply all fills every unit of ours on the selected node and on the nodes of ours chained to it through linked nodes
+-- (SpotInfo.stringRoute, either way) that each hold one of our units, where it needs supply and can be paid for
+-- (CheckTeamNeedCanSupply). Mobile Armor is supplied only on a heavy heliport and doesn't pass the chain on. (The game's
+-- own supply is only on a supply node of ours: DeploymentController.CanSupply.) Mission/undoGroupOffline goes first, so
+-- the server keeps one undo step for all of them. They go in the client's own supply queue
+-- (queueTeamToSupply) and AutoSupply sends them one at a time: RequestSupplyHandle calls AutoSupply again after each
+-- reply, as for the game's own auto supply (SupplyAllEvent). The usual supply button is unchanged.
+--
+-- xLua: C# indexers are obj[i] (no get_Item method); JsonData keys are read with GetValue; tostring() of a C# object
+-- adds ": <hash>", so values are read with ToString().
+
+do
+	local ok, err = pcall(function()
+		local util = require 'xlua.util'
+		local U = CS.UnityEngine
+		local Info = CS.DeploymentTeamInfoController
+		local Plan = CS.DeploymentPlanModeController
+		local Conn = CS.ConnectionController
+		xlua.private_accessible(Info)
+		xlua.private_accessible(Plan)
+		xlua.private_accessible(Conn)
+
+		local UNDO_CALL = "Mission/undoOffline"
+		local GROUP_CALL = "Mission/undoGroupOffline"
+		local MARKER = U.Application.dataPath .. "/../gf_undo_relogin.txt"
+		local File = CS.System.IO.File
+		local GAP = 12
+
+		local function tip(text)
+			pcall(function() CS.CommonController.LightMessageTips(text) end)
+		end
+
+		local function guarded(where, fn)
+			return function(...)
+				local good, e = pcall(fn, ...)
+				if not good then
+					GF_MOD_ERROR(where, e)
+				end
+			end
+		end
+
+		local function path_of(t)
+			local parts = {}
+			while t ~= nil do
+				table.insert(parts, 1, t.name)
+				t = t.parent
+			end
+			return table.concat(parts, "/")
+		end
+
+		local function describe(go)
+			local r = go:GetComponent(typeof(U.RectTransform))
+			local out = {string.format("%s active=%s pos=(%.0f,%.0f) size=(%.0f,%.0f) anchors=(%.2f,%.2f)-(%.2f,%.2f) pivot=(%.2f,%.2f)",
+				path_of(go.transform), tostring(go.activeInHierarchy), r.anchoredPosition.x, r.anchoredPosition.y, r.rect.width, r.rect.height,
+				r.anchorMin.x, r.anchorMin.y, r.anchorMax.x, r.anchorMax.y, r.pivot.x, r.pivot.y)}
+			local texts = go:GetComponentsInChildren(typeof(U.UI.Text), true)
+			for i = 0, texts.Length - 1 do
+				local t = texts[i]
+				out[#out + 1] = string.format("text %s=%q color=%s", t.name, tostring(t.text), t.color:ToString())
+			end
+			local parent = r.parent
+			if parent ~= nil then
+				local layout = parent:GetComponent(typeof(U.UI.LayoutGroup))
+				out[#out + 1] = "parent layout=" .. (layout ~= nil and layout:GetType().Name or "none")
+				local names = {}
+				for i = 0, parent.childCount - 1 do
+					local c = parent:GetChild(i)
+					names[#names + 1] = c.name .. (c.gameObject.activeSelf and "" or "(off)")
+				end
+				out[#out + 1] = "siblings " .. table.concat(names, ", ")
+			end
+			return table.concat(out, "; ")
+		end
+
+		local function log_layout(what, copy)
+			pcall(function()
+				GF_MOD_ERROR("map tools layout", what .. ": source " .. describe(copy.source) .. " | copy " .. describe(copy.go))
+			end)
+		end
+
+		-- the copy's place: in a LayoutGroup, the sibling next to source; elsewhere offset by its size, GAP apart
+		local function follow(copy)
+			local from = copy.source:GetComponent(typeof(U.RectTransform))
+			local rect = copy.go:GetComponent(typeof(U.RectTransform))
+			if copy.in_layout then
+				-- SetSiblingIndex takes the copy out before it puts it back
+				local at, mine = from:GetSiblingIndex(), rect:GetSiblingIndex()
+				local want
+				if copy.dx > 0 then
+					want = mine > at and at + 1 or at
+				else
+					want = mine < at and at - 1 or at
+				end
+				if mine ~= want then
+					rect:SetSiblingIndex(want)
+				end
+			else
+				local p, size = from.anchoredPosition, from.rect
+				rect.anchoredPosition = U.Vector2(p.x + copy.dx * (size.width + GAP), p.y + copy.dy * (size.height + GAP))
+			end
+			copy.go:SetActive(copy.source.activeSelf)
+			if copy.logs > 0 then
+				copy.logs = copy.logs - 1
+				log_layout(copy.go.name .. (copy.logs == 1 and " made" or " refreshed"), copy)
+			end
+		end
+
+		-- a copy of source beside it (dx, dy: -1, 0 or 1), every label of it set to label, clicks going to on_click
+		local logged = {}
+		local function copy_beside(source, name, label, dx, dy, on_click)
+			source = source.gameObject
+			local go = U.Object.Instantiate(source)
+			go.name = name
+			local from = source:GetComponent(typeof(U.RectTransform))
+			go:GetComponent(typeof(U.RectTransform)):SetParent(from.parent, false)
+			local copy = {go = go, source = source, dx = dx, dy = dy, logs = logged[name] and 0 or 2}
+			logged[name] = true
+			copy.in_layout = from.parent ~= nil and from.parent:GetComponent(typeof(U.UI.LayoutGroup)) ~= nil
+			if not copy.in_layout then
+				local layout = go:GetComponent(typeof(U.UI.LayoutElement))
+				if layout == nil then
+					layout = go:AddComponent(typeof(U.UI.LayoutElement))
+				end
+				layout.ignoreLayout = true
+			end
+			local button = go:GetComponentInChildren(typeof(U.UI.Button), true)
+			button.onClick = U.UI.Button.ButtonClickedEvent()
+			button.interactable = true
+			pcall(function() button.action = nil end)        -- ExButton's own click action
+			pcall(function() button.isDisable = false end)
+			button.onClick:AddListener(on_click)
+			local texts = go:GetComponentsInChildren(typeof(U.UI.Text), true)
+			local labelled = false
+			for i = 0, texts.Length - 1 do
+				local t = texts[i]
+				pcall(function() t.HasTextId = false; t.mStartID = 0; t.mXMLID = "" end)    -- ExText: no game text over ours
+				if t.text ~= nil and t.text ~= "" then           -- the label and any shadow or outline copy of it
+					t.text = label
+					labelled = true
+				end
+			end
+			if not labelled and texts.Length > 0 then
+				texts[0].text = label
+			end
+			follow(copy)
+			return copy
+		end
+
+		-- ------------------------------------------------------------ undo
+
+		-- JsonData helpers: a key's value or nil, a number, each item of a list. The client's JsonData answers a
+		-- missing key with JsonData(0), so presence is checked first (Contains).
+		local function get(j, k)
+			if j == nil then
+				return nil
+			end
+			local good, v = pcall(function()
+				if j.IsObject and j:Contains(k) then
+					return j:GetValue(k)
+				end
+			end)
+			if good then
+				return v
+			end
+			return nil
+		end
+		local function num(j, k)
+			local v = get(j, k)
+			return v ~= nil and tonumber(v:ToString()) or nil
+		end
+		local function each(j, fn)
+			if j ~= nil then
+				for i = 0, j.Count - 1 do
+					fn(j[i])
+				end
+			end
+		end
+
+		local GD = CS.GameData
+
+		local function put_units(r)
+			each(get(r, "guns"), function(g)
+				local gun = GD.listGun:GetDataById(num(g, "id"))
+				if gun ~= nil then
+					gun.life = num(g, "life")
+					gun.ammo = num(g, "ammo")
+					gun.mre = num(g, "mre")
+					pcall(function() gun.experience = num(g, "exp") end)
+					pcall(function() gun:set_level(num(g, "level")) end)
+					pcall(function() gun:set_favor(num(g, "favor")) end)
+				end
+			end)
+			each(get(r, "fairies"), function(f)
+				local fairy = GD.listFairy:GetDataById(num(f, "id"))
+				if fairy ~= nil then
+					pcall(function() fairy.exp = num(f, "exp") end)
+					pcall(function() fairy.level = num(f, "level") end)
+				end
+			end)
+			-- Coalition echelons: the team record (listSangvisDynamicTeamInfo, by teamId) and its SangvisTeam in dictTeam
+			each(get(r, "sangvis"), function(t)
+				local id, ammo, mre = num(t, "id"), num(t, "ammo"), num(t, "mre")
+				local infos = GD.listSangvisDynamicTeamInfo
+				for i = 0, infos.Count - 1 do
+					local info = infos:GetDataByIndex(i)
+					if info ~= nil and info.teamId == id then
+						info.ammo, info.mre = ammo, mre
+					end
+				end
+				pcall(function()
+					local found, team = GD.dictTeam:TryGetValue(id)
+					if found and team ~= nil and team:GetType().Name == "SangvisTeam" then
+						team.ammo, team.mre = ammo, mre
+					end
+				end)
+			end)
+			each(get(r, "sangvis_units"), function(u)
+				local unit = GD.listSangvisGun:GetDataById(num(u, "id"))
+				if unit ~= nil then
+					unit.life = num(u, "life")
+					pcall(function() unit.experience = num(u, "exp") end)
+					pcall(function() unit:set_level(num(u, "level")) end)
+					pcall(function() unit:set_favor(num(u, "favor")) end)
+				end
+			end)
+			-- squads and vehicles: supplies, and life and exp where the record changed
+			for key, list in pairs({squads = "listSquad", vehicles = "listVehicle"}) do
+				each(get(r, key), function(u)
+					local unit = GD[list]:GetDataById(num(u, "id"))
+					if unit ~= nil then
+						for _, k in ipairs({"ammo", "mre", "life", "exp", "level"}) do
+							local v = num(u, k)
+							if v ~= nil then
+								pcall(function() unit[k] = v end)
+							end
+						end
+					end
+				end)
+			end
+			-- every item whose count changed (Fairy Command points, combat reports, drops), as the login sets them
+			each(get(r, "items"), function(it)
+				GD.SetItem(num(it, "item_id"), num(it, "number"))
+			end)
+			for key, list in pairs({remove_guns = "listGun", remove_equips = "listEquip", remove_sangvis = "listSangvisGun"}) do
+				each(get(r, key), function(id)
+					GD[list]:Remove(tonumber(id:ToString()))
+				end)
+			end
+			local user, info = get(r, "user"), GD.userInfo
+			if user ~= nil and info ~= nil then
+				for _, k in ipairs({"mp", "ammo", "mre", "part", "gem"}) do
+					pcall(function() info["set_" .. k](info, num(user, k)) end)
+				end
+				pcall(function() info.core = num(user, "core") end)
+				pcall(function() info.Exp = num(user, "exp") end)
+				pcall(function() info.level = num(user, "level") end)
+			end
+		end
+
+		-- the map part of GameData.ReadUserInfo, in its order
+		local function put_map(map)
+			local act, spots = get(map, "mission_act_info"), get(map, "spot_act_info")
+			if act == nil or spots == nil then
+				error("the undo reply has no map")
+			end
+			GD.ClearMissionActionData()
+			local list = GD.listSpotAction
+			list:Clear()
+			each(spots, function(s) list:Add(CS.SpotAction(s), -1) end)
+			local ma = CS.MissionAction(act)
+			GD.missionAction = ma
+			local turn = num(act, "turn_belong")
+			if turn ~= nil then
+				ma.currentTurnBelong = turn
+			end
+			-- each part where the login has it; read from the map's top level too, where the server also puts some
+			local function part(key, fn)
+				local v = get(act, key)
+				if v == nil then
+					v = get(map, key)
+				end
+				if v ~= nil then
+					fn(v)
+				end
+			end
+			part("spots_change", function(v) ma:ReadChangeSpot(v) end)
+			part("enemy_instance_info", function(v) ma:ReadEnemyTeamData(v, true) end)
+			part("ally_instance_info", function(v) ma:ReadAllyTeamData(v, true) end)
+			part("friend_act_info", function(v) ma:ReadMission_Friend_info(v) end)
+			part("building_info", function(v) ma:ReadBuildingAction(v, true) end)
+			part("squad_info", function(v) ma:ReadSquadTeam(v, true) end)
+			part("vehicle_info", function(v) ma:ReadVehicleTeam(v, true) end)
+			part("sangvis_teams_info", function(v) ma:ReadSangvisTeam(v, true) end)
+			part("special_skill_102_enemy", function(v) ma:ReadStealData(v, true) end)
+			part("spot_trans_info", function(v) ma:LoadSpotTransData(v, true) end)
+			ma:LoadRangeAttackData(act, true)
+			ma:LoadDieEnemy(act, true)
+			ma:LoadTeleportData(act, true)
+			ma:LoadSkillData(act, true, true, true, true)
+			ma:LoadBattleEnvironment(act)
+			ma:LoadTriggerDisplay(act, true)
+		end
+
+		local function relogin()
+			pcall(File.WriteAllText, MARKER, tostring(os.time()))
+			Conn.ReLogin()
+		end
+
+		-- set by a redraw for the next DeploymentController.InitTeamSpots (hooked below)
+		local teams_moved = false
+
+		local function undone(json)
+			local r = get(json, "redraw")
+			if r == nil then
+				-- what the redraw can't put back, as the server lists it
+				pcall(function() GF_MOD_ERROR("undo relogin", get(json, "relogin_for"):ToJson()) end)
+				tip("Undone. This one took back more than the map, so the game logs in again...")
+				return relogin()
+			end
+			local good, e = pcall(function()
+				put_map(get(r, "map"))
+				put_units(r)
+				teams_moved = true
+				CS.ResCenter.instance:LoadSceneAsync("Deployment", false)
+			end)
+			if not good then
+				GF_MOD_ERROR("undo redraw", e)
+				tip("Undone. The map couldn't be redrawn here, so the game logs in again...")
+				return relogin()
+			end
+			tip("Undone (" .. tostring(num(json, "left") or 0) .. " more can be undone).")
+		end
+
+		-- the reply as JsonData, whichever handler xLua bound the Lua function to: JsonResultHandler (JsonData),
+		-- JsonWWWResultHandler (JsonData, text) or WWWResultHandler (the UnityWebRequest: downloadHandler.text)
+		local function reply_json(a, b)
+			local kind = type(a)
+			pcall(function() kind = a:GetType().Name end)
+			if kind == "JsonData" then
+				return a, kind
+			end
+			local text = nil
+			pcall(function() text = a.downloadHandler.text end)
+			if type(text) ~= "string" then
+				pcall(function() text = a.text end)
+			end
+			if type(text) ~= "string" and type(b) == "string" then
+				text = b
+			end
+			if type(text) ~= "string" then
+				return nil, kind
+			end
+			return Conn.DecodeAndMapJson(text), kind
+		end
+
+		-- the first reply of a game session goes to mod_errors.txt ("undo reply seen"), as the client gave it
+		local reply_logged = false
+		local function log_reply(kind, json)
+			if reply_logged then
+				return
+			end
+			reply_logged = true
+			pcall(function()
+				local s = json ~= nil and json:ToJson() or "nil"
+				GF_MOD_ERROR("undo reply seen", "handler arg " .. tostring(kind) .. ": " .. string.sub(s, 1, 800))
+			end)
+		end
+
+		local busy = false
+		local function undo_now()
+			if busy then
+				return
+			end
+			busy = true
+			local good, e = pcall(function()
+				Conn.CreateConnection(UNDO_CALL, "", CS.System.Text.StringBuilder("{}"), guarded("undo reply", function(a, b)
+					busy = false
+					local json, kind = reply_json(a, b)
+					log_reply(kind, json)
+					if json == nil then
+						tip("Undo: the server's reply couldn't be read. Log in again to see the map as it is.")
+					elseif num(json, "undone") == 1 then
+						undone(json)
+					else
+						local why = get(json, "reason")
+						tip(why ~= nil and why:ToString() or "Nothing to undo.")
+					end
+				end), guarded("undo failed", function() busy = false; tip("Undo failed.") end), false)
+			end)
+			if not good then
+				busy = false
+				error(e)
+			end
+		end
+
+		-- one per map: the planning mode button is made again by every InitDeployment
+		local undo_of = setmetatable({}, {__mode = "k"})
+		util.hotfix_ex(Plan, 'InitDeployment', function(self)
+			self:InitDeployment()
+			guarded("undo button", function()
+				local start = self.btnStartPlan
+				if start == nil then
+					error("no planning mode button")
+				end
+				if undo_of[start] == nil then
+					undo_of[start] = copy_beside(start, "GFUndo", "Undo", 1, 0, guarded("undo", undo_now))
+				end
+			end)()
+		end)
+		util.hotfix_ex(Plan, 'RefreshPlanUI', function(self)
+			self:RefreshPlanUI()
+			guarded("undo button", function()
+				local copy = self.btnStartPlan ~= nil and undo_of[self.btnStartPlan] or nil
+				if copy ~= nil then
+					follow(copy)
+				end
+			end)()
+		end)
+
+		-- The map's echelons are kept across the scene load. InitTeamSpots goes through the spots in turn: the spot's
+		-- CheckDeleteTeam takes off the echelon its data no longer has, then an echelon its data has is made unless it is
+		-- still on the map. An undone echelon can be back on a spot that comes before the one it left: there it is still
+		-- on the map, so it isn't made, then the spot it left takes it off. So after a redraw every spot is checked first
+		-- (as the game's loop: those in missionAction.growSpots aren't). Logged once ("undo redraw teams").
+		local Deploy = CS.DeploymentController
+		xlua.private_accessible(Deploy)
+		local teams_logged = false
+		util.hotfix_ex(Deploy, 'InitTeamSpots', function(self)
+			if teams_moved then
+				teams_moved = false
+				guarded("undo redraw teams", function()
+					local mine = function()
+						local bg = CS.DeploymentBackgroundController.Instance
+						return bg ~= nil and bg.playerTeams ~= nil and bg.playerTeams.Count or -1
+					end
+					local before, checked = mine(), 0
+					local grow = GD.missionAction ~= nil and GD.missionAction.growSpots or nil
+					local list = GD.listSpotAction
+					for i = 0, list.Count - 1 do
+						local action = list:GetDataByIndex(i)
+						if action ~= nil and action.spot ~= nil and not (grow ~= nil and grow:Contains(action)) then
+							action.spot:CheckDeleteTeam()
+							checked = checked + 1
+						end
+					end
+					if not teams_logged then
+						teams_logged = true
+						GF_MOD_ERROR("undo redraw teams", "spots checked " .. checked .. ", our echelons on the map " .. before .. " -> " .. mine())
+					end
+				end)()
+			end
+			self:InitTeamSpots()
+		end)
+
+		local Login = CS.LoginController
+		xlua.private_accessible(Login)
+		util.hotfix_ex(Login, 'OnRequestServerListHandle', function(self, servers)
+			self:OnRequestServerListHandle(servers)
+			local good, e = pcall(function()
+				if File.Exists(MARKER) then
+					local when = tonumber(File.ReadAllText(MARKER)) or 0
+					File.Delete(MARKER)
+					if os.time() - when <= 120 then
+						self:ClickLogin()
+					end
+				end
+			end)
+			if not good then
+				GF_MOD_ERROR("undo login", e)
+			end
+		end)
+
+		-- ------------------------------------------------------------ supply all
+
+		local function route(spot)
+			local ids = {}
+			local text = ""
+			pcall(function() text = spot.spotInfo.stringRoute or "" end)
+			for id in string.gmatch(tostring(text), "%d+") do
+				ids[tonumber(id)] = true
+			end
+			return ids
+		end
+
+		local HEAVY_HELIPORT = 7       -- SpotAction.currentSpotType
+
+		local function is_vehicle(spot)
+			local name = ""
+			pcall(function() name = spot.currentTeam:GetType().Name end)
+			return name == "DeploymentVehicleTeamController"
+		end
+
+		local function spot_type(spot)
+			local t = nil
+			pcall(function() t = spot.spotAction.currentSpotType:GetHashCode() end)
+			return t
+		end
+
+		local function ours(spot)
+			local good, yes = pcall(function() return spot.currentTeam ~= nil and spot:HasFriendlyTeam() end)
+			return good and yes
+		end
+
+		-- the node, then every node of ours chained to it through linked nodes (SpotInfo.stringRoute, either way) that
+		-- hold one of our units. Mobile Armor doesn't pass the chain on.
+		local function reach(center)
+			local all, routes = {}, {}
+			local list = CS.DeploymentBackgroundController.Instance.listSpot
+			for i = 0, list.Count - 1 do
+				local s = list[i]
+				if s ~= nil then
+					all[#all + 1] = s
+					routes[s] = route(s)
+				end
+			end
+			routes[center] = routes[center] or route(center)
+			local out, seen, todo = {}, {[center] = true}, {center}
+			while #todo > 0 do
+				local s = table.remove(todo, 1)
+				out[#out + 1] = s
+				if s == center or not is_vehicle(s) then
+					local sid = s.spotInfo.id
+					for _, n in ipairs(all) do
+						if not seen[n] and (routes[s][n.spotInfo.id] or routes[n][sid]) and ours(n) then
+							seen[n] = true
+							todo[#todo + 1] = n
+						end
+					end
+				end
+			end
+			return out
+		end
+
+		-- Mobile Armor is supplied only on a heavy heliport
+		local function needs_supply(spot)
+			if not ours(spot) or (is_vehicle(spot) and spot_type(spot) ~= HEAVY_HELIPORT) then
+				return false
+			end
+			local good, yes = pcall(Info.CheckTeamNeedCanSupply, spot.currentTeam, false)
+			return good and yes
+		end
+
+		local function supply_all(panel)
+			local center = Info.currentSelectedSpot
+			if center == nil then
+				return tip("Pick a heliport or Command Post first.")
+			end
+			local todo = {}
+			for _, s in ipairs(reach(center)) do
+				if needs_supply(s) then
+					todo[#todo + 1] = s.spotAction
+				end
+			end
+			if #todo == 0 then
+				return tip("Nothing here needs supplies, or there isn't enough ammo and rations.")
+			end
+			local queue = Info.queueTeamToSupply
+			queue:Clear()
+			for _, a in ipairs(todo) do
+				queue:Enqueue(a)
+			end
+			pcall(function() panel:Hide() end)
+			-- Mission/undoGroupOffline first, so the supplies are one undo step (gfserver/map_undo.GROUP); either way the
+			-- game's AutoSupply then sends them
+			local started = false
+			local function start()
+				if not started then
+					started = true
+					Info.AutoSupply()
+				end
+			end
+			local good = pcall(Conn.CreateConnection, GROUP_CALL, "", CS.System.Text.StringBuilder("{}"),
+				guarded("supply all group", start), guarded("supply all group", start), false)
+			if not good then
+				start()
+			end
+			tip("Supplying " .. #todo .. (#todo == 1 and " unit" or " units") .. ".")
+		end
+
+		local supply_of = setmetatable({}, {__mode = "k"})
+		local function sync(panel)
+			local good, e = pcall(function()
+				local source, leave = panel.buttonSupply, panel.goLeaveButton
+				if source == nil or leave == nil then
+					return
+				end
+				local copy = supply_of[panel]
+				if copy == nil then
+					copy = copy_beside(leave, "GFSupplyAll", "Supply all", -1, 0, guarded("supply all", function() supply_all(panel) end))
+					supply_of[panel] = copy
+				else
+					follow(copy)
+				end
+				copy.go:SetActive(source.gameObject.activeSelf and leave.activeSelf)      -- where supplying is offered
+			end)
+			if not good then
+				GF_MOD_ERROR("supply all button", e)
+			end
+		end
+
+		util.hotfix_ex(Info, 'OnClickTeam', function(self, spot)
+			self:OnClickTeam(spot)
+			sync(self)
+		end)
+		util.hotfix_ex(Info, 'RefreshFixSupplyUI', function(self)
+			self:RefreshFixSupplyUI()
+			sync(self)
+		end)
+
+		print("[gf-offline] map tools on")
+	end)
+	if not ok then
+		GF_MOD_ERROR("map tools", err)
+	end
+end

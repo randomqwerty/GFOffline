@@ -13,12 +13,12 @@ const SK = {
   trig: { 6: "Has at least N stacks of a buff", 7: "Has fewer than N stacks of a buff", 18: "A formula is true",
           2: "HP at or below %", 3: "HP at or above %", 11: "Random chance %", 10: "Just dodged", 13: "Just took damage",
           5: "Is being targeted", 4: "Is dead", 14: "Force Shield at or below %", 15: "Force Shield at or above %",
-          16: "Barrier at or below", 17: "Barrier at or above", 21: "This skill has killed at least N",
-          20: "Battle node belongs to (1 Griffin, 2 enemy, 3 neutral)", 19: "Battle background is one of",
-          8: "Mission is one of (ids)", 9: "The user is on the enemy side", 1: "Always", 0: "Always" },
+          16: "HP Shield at or below", 17: "HP Shield at or above", 21: "This skill has killed at least N",
+          20: "The battle is on a spot held by", 19: "Battle background is one of",
+          8: "The mission is one of", 9: "The user is on the enemy side", 1: "Always", 0: "Always" },
   trigWho: { 1: "the user", 2: "the user's target", 3: "any unit on the user's side", 4: "any enemy" },
   noParam: [0, 1, 4, 5, 9, 10, 13],
-  targetType: { 1: "Enemies in range", 4: "The user", 2: "All allies", 3: "Allies except the user", 7: "Own vehicle and parts", 8: "Own vehicle parts" },
+  targetType: { 1: "Enemies in range", 4: "The user", 2: "Allies (the user included)", 3: "Allies (not the user)", 7: "Own vehicle and parts", 8: "Own vehicle parts" },
   sort: { 0: "—", 1: "HP", 2: "HP %", 3: "Max HP", 4: "Distance", 5: "Firepower", 6: "Evasion", 7: "Armor",
           9: "Left-right distance", 10: "Left-right distance (2)", 11: "Front-back distance", 12: "Damage dealt so far",
           13: "Force Shield", 14: "Max Force Shield", formula: "A formula…" },
@@ -50,7 +50,7 @@ const SK = {
     110: ["Damage taken (100 = normal)", "damage_reduce_number", "%"], 810: ["Damage taken +flat", "damage_reduce_number", "flat"],
     111: ["Armor penetration up", "arp_number", "%"], 811: ["Armor penetration +flat", "arp_number", "flat"],
     112: ["Critical damage up", "critical_damage_number", "%"], 812: ["Critical damage +flat", "critical_damage_number", "flat"],
-    109: ["Barrier (absorbs damage)", "shield_number", "points"], 122: ["Force Shield", "def_number", "points"],
+    109: ["HP Shield (absorbs damage)", "shield_number", "points"], 122: ["Force Shield", "def_number", "points"],
     124: ["Max Force Shield up", "maxdef_number", "%"], 224: ["Max Force Shield down", "maxdef_number", "%"],
     126: ["Shield break up", "defbreak_number", "%"], 226: ["Shield break down", "defbreak_number", "%"], 826: ["Shield break +flat", "defbreak_number", "flat"],
     830: ["Range +flat", "range_number", "flat"], 128: ["Skill cooldown (100 = normal)", "cdr_number", "%"], 129: ["Cut remaining cooldowns", "cdr_number", "%"],
@@ -77,6 +77,9 @@ const pairs = (row, a, b) => {
 };
 const idList = (v) => String(v ?? "").split(",").map(x => x.trim()).filter(x => x && x !== "0" && x !== "-1");
 const isFormulaRef = (tree, v) => /^1\d{9}$/.test(String(v ?? "").trim()) && (String(Number(v) - 1000000000) in (tree.formulas || {}));
+// why a piece is locked as inner workings (guard.py), "" when it isn't
+const lockWhy = (tree, part, id) => ((tree.locked || {})[part] || {})[String(id)] || "";
+const keepOpen = (el) => { el.classList.add("keep"); return el; };
 const buffLabel = (type) => (SK.buff[type] || [`Effect type ${type}`])[0];
 
 function blankOf(table) {
@@ -110,8 +113,37 @@ function setPool(tree, name, i, v) {
   dirty();
 }
 
-// start_type / destination_type: a word is a named point on the unit's model (doc/stc-guide/04)
+// start_type / destination_type: a word is a named point on the unit's model
 const modelPoint = (v) => /^\d+$/.test(String(v)) ? `${v} (kept as it is)` : `Point on the model: ${v}`;
+
+// pool entries are numbered for people: list 1's entries first, then list 2's
+const poolLen = (tree, p) => poolList(tree, `data_pool_${p}`).filter(x => x !== "").length;
+const numberName = (tree, p, i) => `Number ${(Number(p) === 2 ? poolLen(tree, 1) : 0) + i + 1}`;
+const FIELD_WORDS = { duration: "how long", probability: "chance", max_tier: "max stacks", damage_ratio: "damage %", fix_damage: "damage formula",
+  exist_duration: "how long", effect_param_1: "size", effect_param_2: "size", cd_time: "cooldown", start_cd_time: "first cooldown",
+  skill_duration: "how long", parameter: "value", target_parameter: "filter value", buff_rate: "chance", hurt_cd: "repeat time",
+  buff_cd: "repeat time", trigger_creation_delay: "delay", speed: "speed", record_chara1: "remembered value" };
+
+/** {"*XY": ["Firepower up: amount", ...]}: where this skill's numbers are used. */
+function poolUses(tree) {
+  const out = {};
+  const look = (label, row, main) => {
+    for (const [f, v] of Object.entries(row || {})) for (const part of String(v ?? "").split(/[,:]/)) {
+      const m = part.trim().match(/^\*([12])(\d+)$/);         // *101 = list 1, entry 1
+      if (!m) continue;
+      const key = `*${m[1]}${Number(m[2])}`, word = f === main ? "amount" : FIELD_WORDS[f] || f.replace(/_/g, " ");
+      (out[key] ||= []).includes(`${label}: ${word}`) || out[key].push(`${label}: ${word}`);
+    }
+  };
+  look("Skill", tree.row);
+  look("Targets", tree.target);
+  for (const t of Object.values(tree.triggers || {})) look("Condition", t);
+  for (const b of Object.values(tree.buffs || {})) look(buffLabel(b.type), b, (SK.buff[b.type] || [])[1]);
+  for (const c of Object.values(tree.creations || {})) look("Object", c);
+  for (const x of Object.values(tree.hurts || {})) look("Hit", x);
+  for (const w of Object.values(tree.watches || {})) look("Watcher", w);
+  return out;
+}
 
 /** A value that may be a number, a pool reference (*XY: pool X, entry Y) or a formula (1e9 + id). */
 function valueInput(tree, obj, key, opts = {}) {
@@ -119,7 +151,8 @@ function valueInput(tree, obj, key, opts = {}) {
   const pool = v.match(/^\*([12])(\d+)$/);
   if (pool) {
     const p = pool[1], i = Number(pool[2]) - 1;
-    const box = h("span", { class: "row poolref", title: `Number ${i + 1} of the skill's list ${p} (other skills using the same effect keep their own numbers)` });
+    const box = h("span", { class: "row poolref", title: "Shared with the Numbers card: changing it here changes it everywhere this skill uses it" },
+      h("span", { class: "muted small" }, numberName(tree, p, i)));
     for (const [name, label] of [[`data_pool_${p}`, ""], [`sp_data_pool_${p}`, "special"], [`night_data_pool_${p}`, "night"]]) {
       if (label && !String(tree.pools[name] || "").trim()) continue;
       const el = h("input", { type: "text", style: "width:80px" });
@@ -128,8 +161,8 @@ function valueInput(tree, obj, key, opts = {}) {
       if (label) box.append(h("span", { class: "muted small" }, label));
       box.append(el);
     }
-    box.append(h("button", { class: "small", title: "Give this effect its own fixed number (it is then copied for this skill)", onclick: () => {
-      obj[key] = poolList(tree, `data_pool_${p}`)[i] ?? "0"; dirty(); renderEditor(); } }, "Fixed"));
+    box.append(h("button", { class: "small", title: "Stop using the shared number: type a value just for this", onclick: () => {
+      obj[key] = poolList(tree, `data_pool_${p}`)[i] ?? "0"; dirty(); renderEditor(); } }, "Own value"));
     return box;
   }
   if (isFormulaRef(tree, v)) return formulaInput(tree, String(Number(v) - 1000000000), () => { obj[key] = typeof obj[key] === "number" ? 0 : "0"; dirty(); renderEditor(); });
@@ -146,8 +179,10 @@ function formulaInput(tree, fid, onRemove) {
   const inp = h("input", { type: "text", class: "formula", placeholder: "e.g. sbuffidtier(7000001)>=3" });
   inp.value = tree.formulas[fid] ?? "";
   inp.addEventListener("input", () => { tree.formulas[fid] = inp.value; dirty(); });
-  return h("span", { class: "row" }, h("span", { class: "pill", title: `formula ${fid}` }, "ƒ"), inp,
-    onRemove ? h("button", { class: "small", title: "Use a plain number instead", onclick: onRemove }, "Number") : null);
+  const own = Object.entries(tree.buffs || {}).map(([id, b]) => [id, buffLabel(b.type)]);
+  const help = formulaHelp(inp, own);
+  return lockIf(h("div", { class: "fx" }, h("span", { class: "row" }, h("span", { class: "pill", title: `formula ${fid}` }, "ƒ"), inp, help.toggle,
+    onRemove ? h("button", { class: "small", title: "Use a plain number instead", onclick: onRemove }, "Number") : null), help.status), lockWhy(tree, "formulas", fid));
 }
 
 async function newFormula(tree) {
@@ -163,14 +198,15 @@ function numbersCard(tree) {
   const p = tree.pools;
   const hasSp = String(p.sp_data_pool_1 || "").trim() || String(p.sp_data_pool_2 || "").trim();
   const hasNight = String(p.night_data_pool_1 || "").trim() || String(p.night_data_pool_2 || "").trim();
+  const uses = poolUses(tree);
   const table = h("table", { class: "grid" });
-  const cols = [["data_pool", "Normal"]].concat(hasSp ? [["sp_data_pool", "Special"]] : [], hasNight ? [["night_data_pool", "Night"]] : []);
+  const cols = [["data_pool", hasSp || hasNight ? "Normal" : "Value"]].concat(hasSp ? [["sp_data_pool", "Special"]] : [], hasNight ? [["night_data_pool", "Night"]] : []);
+  table.append(h("tr", {}, h("th", {}, ""), ...cols.map(([, label]) => h("th", {}, label)), h("th", {}, "Used for")));
   for (const n of ["1", "2"]) {
     const len = Math.max(...cols.map(([c]) => poolList(tree, `${c}_${n}`).filter(x => x !== "").length), 0);
-    if (!len) continue;
-    table.append(h("tr", {}, h("th", {}, `List ${n}`), ...cols.map(([, label]) => h("th", {}, label))));
     for (let i = 0; i < len; i++) {
-      table.append(h("tr", {}, h("td", { class: "muted small" }, `*${n}${i + 1}`), ...cols.map(([c]) => {
+      const used = uses[`*${n}${i + 1}`] || [];
+      table.append(h("tr", {}, h("td", { class: "muted small", title: `list ${n}, entry ${i + 1}` }, numberName(tree, n, i)), ...cols.map(([c]) => {
         const cur = poolList(tree, `${c}_${n}`)[i] ?? "";
         const fm = cur.match(/^\*(\d+)$/);
         if (fm && fm[1] in tree.formulas)      // "*N" in a list = formula N
@@ -179,12 +215,12 @@ function numbersCard(tree) {
         el.value = cur;
         el.addEventListener("input", () => setPool(tree, `${c}_${n}`, i, el.value));
         return h("td", {}, el);
-      })));
+      }), h("td", { class: "muted small" }, used.length ? used.join("; ") : "not used by this skill (the game's text may show it)")));
     }
   }
   const box = h("div");
-  box.append(h("p", { class: "muted small" }, "Values written as *XY in the effects below read number Y of list X. Effects shared with other skills read each skill's own numbers, so changing them here changes only this skill."));
-  box.append(table.childElementCount ? table : h("p", { class: "muted small" }, "This skill has no number lists (its values are fixed in the effects)."));
+  box.append(h("p", { class: "muted small" }, "The skill's numbers. Change one here and every place that uses it changes. Effects shared with other skills keep those skills' own numbers."));
+  box.append(table.childElementCount > 1 ? table : h("p", { class: "muted small" }, "This skill has no number list; its values are typed into the effects below."));
   if (hasSp) box.append(field("Use the special numbers when", conditionList(tree, r, "sppool_trigger_id")));
   box.append(h("div", { class: "row" },
     !hasSp ? h("button", { class: "small", onclick: () => { p.sp_data_pool_1 = p.data_pool_1 || ""; p.sp_data_pool_2 = p.data_pool_2 || ""; dirty(); renderEditor(); } }, "+ Different numbers under conditions") : null,
@@ -195,25 +231,62 @@ function numbersCard(tree) {
 
 // ------------------------------------------------------------------ conditions
 
-/** Buff id input that shows what the buff is and which skills hand it out. */
+/** Pick an effect: this skill's own first, then every effect a skill of the game hands out. Resolves to an id or null. */
+async function pickEffect(tree, title = "Pick an effect") {
+  const own = Object.entries(tree.buffs || {}).map(([id, b]) => ({ id, name: buffLabel(b.type), desc: "In this skill" }));
+  const game = (await catalog("buff")).map(r => ({ id: String(r.id), name: buffLabel(r.type), desc: r.desc }));
+  const ownIds = new Set(own.map(r => r.id));
+  return pickDialog("buff", title, { list: own.concat(game.filter(r => !ownIds.has(r.id))) });
+}
+
+/** An effect chosen by name (and the skills that give it); the id box is shown with Advanced editing. */
 function buffRef(tree, obj, key, opts = {}) {
-  const info = h("span", { class: "muted small ref" });
+  const info = h("span", { class: "ref" });
   const show = async () => {
     const id = String(obj[key] ?? "").trim();
-    if (!id || id === "0") { info.textContent = ""; return; }
+    if (!id || id === "0") { info.textContent = "none picked"; return; }
     if (opts.isType && opts.isType()) { info.textContent = `any ${buffLabel(Number(id))} effect`; return; }
     const own = (tree.buffs || {})[id];
     const res = (await api(`buffinfo?ids=${id}`))[id] || {};
     const type = own ? own.type : res.type;
-    const givers = (res.givers || []).map(g => g.name || g.id);
+    const givers = [...new Set((res.givers || []).map(g => g.name || `hidden skill ${g.id}`))];
     info.textContent = `${type !== undefined && type !== null ? buffLabel(type) : "unknown effect"}` +
-      (givers.length ? ` · given by ${givers.slice(0, 3).join(", ")}${givers.length > 3 ? "…" : ""}` : "");
+      (own ? " (this skill)" : givers.length ? ` from ${givers.slice(0, 3).join(", ")}${givers.length > 3 ? "…" : ""}` : "");
+    info.title = `effect ${id}`;
   };
-  const el = h("input", { type: "text", style: "width:100px", list: "own-buffs" });
+  const set = (v) => { obj[key] = typeof obj[key] === "number" ? (parseInt(v, 10) || 0) : String(v); dirty(); show(); };
+  const el = h("input", { type: "text", style: "width:100px", title: "Effect id" });
   el.value = obj[key] ?? "";
-  el.addEventListener("change", () => { obj[key] = typeof obj[key] === "number" ? (parseInt(el.value, 10) || 0) : el.value; dirty(); show(); });
+  el.addEventListener("change", () => set(el.value));
   show();
-  return h("span", { class: "row" }, el, h("datalist", { id: "own-buffs" }, ...Object.entries(tree.buffs || {}).map(([id, b]) => h("option", { value: id }, buffLabel(b.type)))), info);
+  const pick = h("button", { class: "small", onclick: async () => {
+    if (opts.isType && opts.isType()) {
+      const types = Object.entries(SK.buff).filter(([, v], i, a) => a.findIndex(([, w]) => w[0] === v[0]) === i).map(([t, v]) => ({ id: t, name: v[0] }));
+      const t = await pickDialog("bufftype", "Pick a kind of effect", { list: types });
+      if (t !== null) { set(t); el.value = t; }
+      return;
+    }
+    const id = await pickEffect(tree);
+    if (id !== null) { set(id); el.value = id; }
+  } }, "Pick…");
+  return h("span", { class: "row" }, info, pick, S.advanced ? el : null);
+}
+
+/** A comma list of missions, shown by name. */
+function missionList(obj, key) {
+  const box = h("span", { class: "row" });
+  const draw = async () => {
+    const ids = idList(obj[key]);
+    const all = ids.length ? await catalog("mission") : [];
+    const name = (id) => { const m = all.find(r => String(r.id) === id); return m ? `${m.campaign}-${m.sub}${m.kind == 3 ? "N" : m.kind == 1 ? "E" : ""} ${m.name || ""}`.trim() : `mission ${id}`; };
+    box.replaceChildren(...ids.map((id, i) => h("span", { class: "pill" }, name(id) + " ",
+      h("button", { class: "small", onclick: () => { ids.splice(i, 1); obj[key] = ids.join(",") || "0"; dirty(); draw(); } }, "✕"))),
+      h("button", { class: "small", onclick: async () => {
+        const id = await pickDialog("mission", "Add a mission"); if (id === null) return;
+        obj[key] = [...ids, String(id)].join(","); dirty(); draw(); } }, "+ Mission"));
+  };
+  draw();
+  return box;
 }
 
 /** Conditions stored as a list of battle_trigger ids in holder[field]; all must be true. */
@@ -248,11 +321,16 @@ function conditionRow(tree, id, i, onRemove) {
     row.append(h("span", { class: "muted small" }, type === 6 ? "at least" : "fewer than"), valueInput(tree, t, "parameter", { allowFormula: false }),
       h("span", { class: "muted small" }, "stacks of"), buffRef(tree, t, "buff_id", { isType: () => isType.v }),
       checkbox(isType, "v", "any effect of this type", { onChange: () => { t.is_buff_type = isType.v ? 1 : 0; renderEditor(); } }));
+  } else if (type === 8) {
+    row.append(missionList(t, "parameter"));
+  } else if (type === 20) {
+    row.append(selectInput(t, "parameter", { 1: "Griffin", 2: "the enemy", 3: "a neutral side" }, { text: true }));
   } else if (!SK.noParam.includes(type)) {
-    row.append(valueInput(tree, t, "parameter", { allowFormula: false }));
+    row.append(valueInput(tree, t, "parameter", { allowFormula: false }),
+      [2, 3, 11, 14, 15].includes(type) ? h("span", { class: "muted small" }, "%") : null);
   }
   row.append(h("button", { class: "small danger", onclick: onRemove }, "✕"));
-  return row;
+  return lockIf(row, lockWhy(tree, "triggers", id));
 }
 
 // ------------------------------------------------------------------ the editor
@@ -270,9 +348,13 @@ window.skillEditor = function (tree) {
   const charge = Number(r.cd_type) > 1000000000;
   wrap.append(card("Basics",
     h("div", { class: "fields" },
-      field("Name", textInput(tree.texts, "name")),
+      field("Name", keepOpen(textInput(tree.texts, "name"))),
       field("Kind", selectInput(r, "type", SK.types, { onChange: renderEditor }), "Triggered and instant skills fire whenever their conditions are true and their cooldown is ready."),
-      field("Icon", textInput(r, "code"), "Icon name from an existing skill."),
+      field("Icon", h("span", { class: "row" }, (() => { const el = textInput(r, "code"); el.style.width = "120px"; return el; })(),
+        h("button", { class: "small", onclick: async () => {
+          const g = await pickDialog("skill", "Use the icon of which skill?"); if (g === null) return;
+          const sk = (await catalog("skill")).find(x => String(x.id) === String(g)); if (sk) { r.code = sk.code; dirty(); renderEditor(); } } }, "Pick…")),
+        "The icon of an existing skill."),
       charge ? field("Cooldown", h("span", { class: "muted small" }, `charges (type ${Number(r.cd_type) - 1000000000})`))
              : field("Cooldown counts in", selectInput(r, "cd_type", SK.cdTypes)),
       field("Cooldown", secondsInput(r, "cd_time", { tree }), "99999 frames ≈ once per battle."),
@@ -280,7 +362,7 @@ window.skillEditor = function (tree) {
       field("Effect lasts", secondsInput(r, "skill_duration", { tree }), "Used by some actions and effects."),
       field("Day / night", selectInput(r, "daynight_only", SK.daynight)),
       field("Priority", numberInput(r, "skill_priority"), "A running skill can only be replaced by one with a higher priority.")),
-    field("Description (shown in game)", textInput(tree.texts, "description", { area: true })),
+    field("Description (shown in game)", keepOpen(textInput(tree.texts, "description", { area: true }))),
     h("div", { class: "row" },
       checkbox(cdr, "v", "Shortened by cooldown reduction", { onChange: () => { r.is_cdr = cdr.v ? 1 : 0; } }),
       checkbox(manual, "v", "Manual cast by default", { onChange: () => { r.is_manual = manual.v ? 1 : 0; } }),
@@ -299,8 +381,13 @@ window.skillEditor = function (tree) {
   wrap.append(objectsCard(tree));
   const fids = Object.keys(tree.formulas);
   if (fids.length) wrap.append(card("Formulas", h("p", { class: "muted small" },
-    "@ = the user's stat, # = the target's, sbuffidtier(id) / tbuffidtier(id) = stacks of an effect on the user / target, ? : = if / else. See doc/stc-guide/04-combat.md (battle_formula)."),
+    "Formulas work out a number or check something. Under each one is what it means; Help next to it has buttons to build one."),
     ...fids.map(fid => field(`Formula ${fid}`, formulaInput(tree, fid)))));
+  const helper = (tree.locked || {}).helper;
+  if (helper && !S.advanced) {
+    for (const c of wrap.children) lockIf(c, helper, { quiet: true });
+    wrap.prepend(h("div", { class: "banner" }, `Inner workings: ${helper} Only its name and description can be changed. Turn on Advanced editing to change the rest.`));
+  }
   return wrap;
 };
 
@@ -338,13 +425,22 @@ function targetsCard(tree) {
     const fid = String(Number(t.target_parameter) - 1000000000);
     filterBox.append(fid in tree.formulas ? formulaInput(tree, fid) : h("button", { class: "small", onclick: async () => { const f = await newFormula(tree); t.target_parameter = String(1000000000 + Number(f)); dirty(); renderEditor(); } }, "Write the formula…"));
   }
+  // a group (allies, enemies) can be taken whole or picked from; the user or a vehicle is just itself
+  const group = [1, 2, 3].includes(Number(t.target_type));
+  const some = group && Number(t.target_number) !== 0;
+  const count = { v: some ? "some" : "all" };
   return card("Targets", h("div", { class: "fields" },
     field("Who", selectInput(t, "target_type", SK.targetType, { onChange: renderEditor })),
-    field("How many (0 = all)", numberInput(t, "target_number", { min: 0 })),
-    field("Take the Nth after sorting", numberInput(t, "list_ranking", { min: 1 })),
+    group ? field("How many", h("span", { class: "row" },
+      selectInput(count, "v", { all: "All of them", some: "Only" }, { text: true, onChange: () => { t.target_number = count.v === "all" ? 0 : 1; dirty(); renderEditor(); } }),
+      some ? numberInput(t, "target_number", { min: 1 }) : null)) : null,
+    some ? field("Skip the first", h("span", { class: "row" }, (() => {
+      const skip = { v: Math.max(0, Number(t.list_ranking || 1) - 1) };
+      return numberInput(skip, "v", { min: 0, onChange: () => { t.list_ranking = Number(skip.v) + 1; } });
+    })(), h("span", { class: "muted small" }, "after sorting")), "0 = take the best match.") : null,
     field("Special", selectInput(t, "target_priority", SK.priority)),
     field("If the target is lost", selectInput(r, "target_lost", SK.lost))),
-    sortRows,
+    some ? sortRows : null,
     field("Filter", h("div", {}, selectInput(filt, "v", SK.filter, { text: true, onChange: () => {
       if (filt.v === "none") { t.buff_trigger_type = 6; t.target_buff_id = 0; t.target_parameter = typeof t.target_parameter === "number" ? 0 : ""; }
       else t.buff_trigger_type = Number(filt.v);
@@ -389,12 +485,12 @@ function newBuff(tree, type) {
 
 /** Refer to a buff by id (for example a marker another skill of the kit checks); not copied unless edited. */
 async function pickExistingBuff(tree) {
-  const v = prompt("Effect id (for example a marker given by another skill of this unit):");
-  if (!v || !/^\d+$/.test(v.trim())) return null;
+  const v = await pickEffect(tree, "Use an existing effect");
+  if (v === null || !/^\d+$/.test(String(v).trim())) return null;
   const row = await api(`row/battle_buff/${v.trim()}`);
   if (!row) { toast("No such effect"); return null; }
-  tree.buffs[v.trim()] ||= row;
-  return v.trim();
+  tree.buffs[String(v).trim()] ||= row;
+  return String(v).trim();
 }
 
 function newCreation(tree) {
@@ -463,6 +559,16 @@ function skillLinks(obj, key, label, opts = {}) {
 function buffCard(tree, id, ctx, visited) {
   const b = tree.buffs[id];
   const remove = ctx.onRemove ? h("button", { class: "small danger", onclick: ctx.onRemove }, "✕") : null;
+  if (!b && isFormulaRef(tree, id)) {
+    // a formula that picks the effect (Suomi MOD: "sbuffidtier(480901)>0?478501:4785"): the effects after its ? and :
+    const fid = String(Number(id) - 1000000000);
+    const picks = [...String(tree.formulas[fid] || "").matchAll(/[?:]\s*(\d+)(?![\d.])/g)].map(m => m[1]).filter(x => x !== "0" && x !== "1");
+    return h("div", { class: "node buff" },
+      h("div", { class: "node-head" }, h("strong", {}, "Effect picked by a formula"), remove),
+      h("p", { class: "muted small" }, "The formula's result is the effect given: after ? when its condition holds, after : when it doesn't."),
+      formulaInput(tree, fid, null),
+      h("div", { class: "children" }, picks.map(p => tree.buffs[p] ? buffCard(tree, p, {}, visited) : h("div", { class: "node muted" }, `Effect ${p}`))));
+  }
   if (!b) return h("div", { class: "node missing" }, `Effect ${id} (not in the game data)`, remove);
   if (visited.has("b" + id)) return h("div", { class: "node muted" }, `${buffLabel(b.type)} · effect ${id} (shown above)`, remove);
   visited = new Set(visited); visited.add("b" + id);
@@ -478,7 +584,7 @@ function buffCard(tree, id, ctx, visited) {
   };
   drawKids();
   const watchId = idList(b.watch_id)[0];
-  return h("div", { class: "node buff" },
+  return lockIf(h("div", { class: "node buff" },
     h("div", { class: "node-head" }, h("strong", {}, info[0]), h("span", { class: "muted small" }, ` effect ${id}`), remove),
     h("div", { class: "fields" },
       field("Effect", selectInput(b, "type", typeChoices, { onChange: renderEditor })),
@@ -496,7 +602,7 @@ function buffCard(tree, id, ctx, visited) {
     h("div", { class: "sub" }, h("div", { class: "subhead" }, "Watcher"),
       watchId ? watcherCard(tree, watchId, () => { b.watch_id = typeof b.watch_id === "number" ? 0 : "0"; dirty(); renderEditor(); }, visited)
               : h("button", { class: "small", onclick: () => { const wid = newTemp(); tree.watches[wid] = Object.assign(blankOf("battle_watch"), { id: Number(wid), watch_trigger_type: 1, watch_sp_trigger: "0", activation_skills: "", sp_skill_target: "" }); b.watch_id = typeof b.watch_id === "number" ? Number(wid) : wid; dirty(); renderEditor(); } }, "+ Watcher (cast skills when something happens)")),
-    children);
+    children), lockWhy(tree, "buffs", id));
 }
 
 function watcherCard(tree, wid, onRemove, visited) {
@@ -518,7 +624,7 @@ function watcherCard(tree, wid, onRemove, visited) {
     }), h("button", { class: "small", onclick: async () => { const g = await pickDialog("skill", "Skill the watcher casts"); if (g !== null) { list.push(String(g)); targets.push("0"); write(); drawSkills(); } } }, "+ Skill to cast"));
   };
   drawSkills();
-  return h("div", { class: "node watch" },
+  return lockIf(h("div", { class: "node watch" },
     h("div", { class: "node-head" }, h("strong", {}, "Watcher"), h("span", { class: "muted small" }, ` ${wid}`), h("button", { class: "small danger", onclick: onRemove }, "✕")),
     h("div", { class: "fields" },
       field("When", selectInput(wch, "watch_trigger_type", SK.watchEvent, { onChange: renderEditor })),
@@ -529,7 +635,7 @@ function watcherCard(tree, wid, onRemove, visited) {
       trigId ? watchTriggerCard(tree, trigId, Number(wch.watch_trigger_type))
              : h("button", { class: "small", onclick: () => { const id = newTemp(); tree.watch_triggers[id] = Object.assign(blankOf("battle_watch_trigger"), { id: Number(id), hurt_from: "0", available_gun_type: "0", hurt_type: "0" }); wch.activation_watch_trigger = Number(id); dirty(); renderEditor(); } }, "+ Event condition")),
     h("div", { class: "sub" }, h("div", { class: "subhead" }, "And these must be true"), conditionList(tree, wch, "watch_sp_trigger")),
-    h("div", { class: "sub" }, h("div", { class: "subhead" }, "Then cast"), skillsBox));
+    h("div", { class: "sub" }, h("div", { class: "subhead" }, "Then cast"), skillsBox)), lockWhy(tree, "watches", wid));
 }
 
 function watchTriggerCard(tree, id, event) {
@@ -579,6 +685,21 @@ function objectsCard(tree) {
     h("p", { class: "muted small" }, "Objects are what the skill creates: bullets, thrown grenades, explosions and zones. They deal the hits and hand out area effects."), objs);
 }
 
+/** A creation's look: picked from the effects the game's skills use. */
+function lookInput(obj, key) {
+  const name = h("span", { class: "ref" });
+  const show = async () => {
+    const code = String(obj[key] || "").trim();
+    if (!code) { name.textContent = "none (invisible)"; return; }
+    const r = (await catalog("look")).find(x => x.id === code);
+    name.textContent = r ? `${code} · ${r.desc.replace(/^Seen in: /, "as in ")}` : code;
+  };
+  show();
+  return h("span", { class: "row" }, name,
+    h("button", { class: "small", onclick: async () => { const v = await pickDialog("look", "Pick how it looks (by the skills that use it)"); if (v !== null) { obj[key] = v; dirty(); show(); } } }, "Pick…"),
+    h("button", { class: "small", onclick: () => { obj[key] = ""; dirty(); show(); } }, "None"));
+}
+
 function creationCard(tree, id, ctx, visited, depth) {
   const c = tree.creations[id];
   const remove = ctx.onRemove ? h("button", { class: "small danger", onclick: ctx.onRemove }, "✕") : null;
@@ -613,10 +734,10 @@ function creationCard(tree, id, ctx, visited, depth) {
   const delay = ctx.delay ? h("span", { class: "row small" }, h("span", { class: "muted" }, ctx.delayLabel),
     (() => { const el = h("input", { type: "number", step: "any", value: ctx.delay.v, style: "width:80px" }); el.addEventListener("input", () => ctx.onDelay(parseFloat(el.value) || 0)); return el; })(),
     h("span", { class: "muted" }, ctx.delayLabel === "Then, after" ? "s (-1 = when this one ends or hits)" : "s")) : null;
-  return h("div", { class: `node creation depth${Math.min(depth, 3)}` },
+  return lockIf(h("div", { class: `node creation depth${Math.min(depth, 3)}` },
     h("div", { class: "node-head" }, h("strong", {}, ctx.label ? `${ctx.label}: ${kind}` : kind), h("span", { class: "muted small" }, ` object ${id}`), delay, remove),
     h("div", { class: "fields" },
-      field("Looks like", textInput(c, "code"), "Effect name from the game; empty = invisible."),
+      field("Looks like", lookInput(c, "code"), "The picture shown in battle; none = invisible."),
       field("Starts at", selectInput(c, "start_type", SK.start, { text: true, other: modelPoint })),
       field("Goes to", selectInput(c, "destination_type", SK.start, { text: true, other: modelPoint })),
       field("Movement", selectInput(c, "route_type", SK.route)),
@@ -637,7 +758,7 @@ function creationCard(tree, id, ctx, visited, depth) {
     String(c.summoner_order || "").trim() && c.summoner_order !== "0" ? h("p", { class: "muted small" }, `Summons ${c.summoner_order} (kept as is).`) : null,
     h("div", { class: "sub" }, h("div", { class: "subhead" }, "Hits"), hits),
     h("div", { class: "sub" }, h("div", { class: "subhead" }, "Area effects"), zone),
-    h("div", { class: "sub" }, h("div", { class: "subhead" }, "Follow-up objects"), kids));
+    h("div", { class: "sub" }, h("div", { class: "subhead" }, "Follow-up objects"), kids)), lockWhy(tree, "creations", id));
 }
 
 function hurtCard(tree, id, ctx, visited) {
@@ -654,7 +775,7 @@ function hurtCard(tree, id, ctx, visited) {
       field("Critical hits", selectInput(x, "is_critical_hit", SK.crit)),
       field("Accuracy roll", selectInput(x, "hit_type", SK.hitType)),
       field("Ignores Force Shield %", numberInput(x, "is_ricochet")),
-      field("Goes through barriers %", numberInput(x, "is_shield")),
+      field("Goes through HP Shield %", numberInput(x, "is_shield")),
       field("Damage spread ± %", numberInput(x, "float_wide")),
       field("Knock-back chance %", numberInput(x, "beat_back_percent")),
       checkbox(miss, "v", "Can miss", { onChange: () => { x.is_miss = miss.v ? 1 : 0; } }),

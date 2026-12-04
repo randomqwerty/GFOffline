@@ -10,7 +10,9 @@ from . import config
 
 CLIENT_OPTIONS_FILE = "gf_client_options.txt"
 TOOL_SWITCHES = ("damage_log", "damage_csv", "skill_overlay", "battle_log", "simulator", "mobile_armor", "old_target_order")
-SERVER_SWITCHES = ("confirm_battles",)     # read by the server as it runs (gfserver/battle_hold.py), not sent to the game
+SERVER_SWITCHES = ("confirm_battles",       # read by the server as it runs (gfserver/battle_hold.py), not sent to the game
+                   "theater_core")                                                 # gfserver/theater.py
+RULE_SWITCHES = ("same_doll_repeat",)       # client_patch/formation_rules.lua: any number of copies of a doll in an echelon
 LAUNCHER_SWITCHES = {"map_ids": False, "map_buildings": True, "map_chibis": True,     # the Map tab's switches
                      "check_updates": True}                                         # look for a new release at start
 # The simulator's settings, written only while it is on: (lowest, highest). 0 for the enemy team or the seed means unset.
@@ -21,13 +23,25 @@ SIM_SWITCHES = ("sim_no_random",)
 SIM_LIMITS = {"sim_limit_drone": "sim_limit_drone_seconds", "sim_limit_other": "sim_limit_other_seconds"}
 LIMIT_SECONDS = 60      # until the player picks another
 DEFAULTS = {"damage_log": False, "damage_csv": False, "skill_overlay": False, "battle_log": False, "simulator": False, "mobile_armor": False, "old_target_order": False,
-            "confirm_battles": False,
+            "confirm_battles": False, "same_doll_repeat": False, "theater_core": False,
             "sim_enemy_team": 0, "sim_runs": 1, "sim_seed": 0, "sim_no_random": False,
             "sim_limit_drone": False, "sim_limit_drone_seconds": LIMIT_SECONDS,
             "sim_limit_other": False, "sim_limit_other_seconds": LIMIT_SECONDS,
-            "custom_keys": False, "keys": {}, "game_config": {}, "account": "own", "new_account": 1, "target_practice": "",
+            "custom_keys": False, "keys": {}, "game_config": {}, "account": "own", "new_account": 1, "sample_account": 1, "perfect_account": 1, "own_file": "",
+            "target_practice": "", "theater_event": 0, "theater_start": 0, "theater_construction": 3, "theater_assaults": "daily", "theater_ap_refill": 0, "skin_gachas": [], "skin_gachas_start": 0,
+            "coalition_gachas": [], "coalition_gachas_start": 0,
             **LAUNCHER_SWITCHES}
 ACCOUNTS = ("own", "sample", "new", "perfect")     # gfserver/new_account.py
+# Reruns (the launcher's Events tab): theater_event, a theater season (stc theater_event id) run again from
+# theater_start (client_patch/theater_rerun.lua moves its dates); skin_gachas, the dorm Gashapon pools on offer in place
+# of the recorded ones (gfserver/gashapon.py); coalition_gachas, the Coalition capture areas open (gfserver/recruit.py).
+# Each runs RERUN_DAYS from when it was picked.
+RERUN_DAYS = 14
+# theater_construction: the level every Theater construction shows (0-3, the game's highest), or -1 for the level
+# built with the season's materials (gfserver/theater.py)
+# theater_assaults: "daily", the season's assaults each day, unused ones lost; "full", never used up.
+# theater_ap_refill: a time; assaults used before it are given back (the launcher's Refill button)
+THEATER_ASSAULTS = ("daily", "full")
 # target_practice: enemy team ids, "1,2,3"; when set, target practice lists them in place of the saved list
 # (account.target_practice_list), which stays in the save untouched.
 
@@ -43,11 +57,13 @@ GAME_CONFIG = (
     ("max_locked_mails", "Locked mails kept", 1, 5000),
     ("support_daily_limit", "Friend echelons: uses a day", 1, 999),
     ("dorm_visit_prize_limit", "Dorm likes that pay friendship points, a day", 0, 999),
+    ("sangvis_team_cost", "Coalition echelon: highest total cost", 1, 999),     # read by Data.GetSangvisTeamBasicCost
 )
 GAME_CONFIG_NAMES = {name: (lo, hi) for name, _, lo, hi in GAME_CONFIG}
 
 RENAMED = {"fight_log": "battle_log"}     # in settings.json files from before the rename
-RETIRED = {"sim_vehicle", "sim_vehicle_name"}     # the Mobile Armor is now chosen in the game
+RETIRED = {"sim_vehicle", "sim_vehicle_name",      # the Mobile Armor is now chosen in the game
+           "cheat_resources"}                      # replaced by the Mod Studio's account editor
 
 # (action, what it does, group, default key). Actions of one group can't share a key. The default fight keys are in
 # BattleUIController$$AddKeyboardEvent and KeyCodeUtil, the story's in AVGController$$AddKeyboardEvent.
@@ -111,7 +127,7 @@ def clean(settings):
             continue
         if k == "keys":
             out[k] = {a: key for a, key in (v or {}).items() if key != defaults.get(a)}
-        elif k in TOOL_SWITCHES or k in SERVER_SWITCHES or k in SIM_SWITCHES or k in SIM_LIMITS or k in LAUNCHER_SWITCHES or k == "custom_keys":
+        elif k in TOOL_SWITCHES or k in RULE_SWITCHES or k in SERVER_SWITCHES or k in SIM_SWITCHES or k in SIM_LIMITS or k in LAUNCHER_SWITCHES or k == "custom_keys":
             out[k] = bool(v)
         elif k == "game_config":
             out[k] = {}
@@ -138,11 +154,35 @@ def clean(settings):
             if v not in ACCOUNTS:
                 raise SettingsError(f"account must be one of {', '.join(ACCOUNTS)}, not {v!r}")
             out[k] = v
-        elif k == "new_account":
+        elif k in ("new_account", "sample_account", "perfect_account"):
             try:
                 out[k] = max(1, int(v or 1))
             except (TypeError, ValueError):
-                raise SettingsError(f"new_account must be a whole number, not {v!r}")
+                raise SettingsError(f"{k} must be a whole number, not {v!r}")
+        elif k == "theater_assaults":
+            if v not in THEATER_ASSAULTS:
+                raise SettingsError(f"theater_assaults must be one of {', '.join(THEATER_ASSAULTS)}, not {v!r}")
+            out[k] = v
+        elif k in ("theater_event", "theater_start", "theater_ap_refill", "skin_gachas_start", "coalition_gachas_start"):
+            try:
+                out[k] = max(0, int(v or 0))
+            except (TypeError, ValueError):
+                raise SettingsError(f"{k} must be a whole number, not {v!r}")
+        elif k == "theater_construction":
+            try:
+                out[k] = max(-1, min(3, int(v)))
+            except (TypeError, ValueError):
+                raise SettingsError(f"{k} must be a whole number, not {v!r}")
+        elif k in ("skin_gachas", "coalition_gachas"):
+            try:
+                out[k] = sorted({int(x) for x in (v or [])})
+            except (TypeError, ValueError):
+                raise SettingsError(f"{k} must be a list of ids, not {v!r}")
+        elif k == "own_file":
+            v = str(v or "").strip()
+            if v and (v != Path(v).name or not v.endswith(".json")):
+                raise SettingsError(f"own_file must be the name of a .json file in player/, not {v!r}")
+            out[k] = v
         elif k in SIM_NUMBERS:
             lo, hi = SIM_NUMBERS[k]
             try:
@@ -184,16 +224,30 @@ def save(settings, path=None):
 
 def options_text(settings):
     """The file the client reads."""
-    lines = [f"{k}=1" for k in TOOL_SWITCHES if settings.get(k)]
+    lines = [f"{k}=1" for k in TOOL_SWITCHES + RULE_SWITCHES if settings.get(k)]
     if settings.get("simulator"):
         lines += [f"{k}={settings[k]}" for k in SIM_NUMBERS if settings.get(k) and k not in SIM_LIMITS.values()]
         lines += [f"{k}=1" for k in SIM_SWITCHES if settings.get(k)]
         lines += [f"{k}={settings[seconds]}" for k, seconds in SIM_LIMITS.items() if settings.get(k)]
     lines += [f"config.{name}={value}" for name, value in sorted((settings.get("game_config") or {}).items())]
+    if settings.get("theater_event") and settings.get("theater_start"):
+        lines += [f"theater.event={settings['theater_event']}", f"theater.start={settings['theater_start']}"]
     if settings.get("custom_keys"):
         for action, key in sorted((settings.get("keys") or {}).items()):
             lines += [f"key.{action}={key}", f"label.{action}={KEY_LABELS[key]}"]
     return "".join(line + "\n" for line in lines)
+
+
+def upgrades_text():
+    """The mod-made Neural Upgrades (upgrades.plain_upgrades), for client_patch/mod_upgrade_art.lua."""
+    from . import upgrades
+    try:
+        ids, codes = upgrades.plain_upgrades(), upgrades.plain_codes()
+    except (OSError, ValueError, KeyError):
+        return ""
+    if not ids:
+        return ""
+    return f"plain_upgrades={','.join(map(str, ids))}\nplain_codes={','.join(codes)}\n"
 
 
 def sync(game_dir=None, settings=None):
@@ -203,7 +257,7 @@ def sync(game_dir=None, settings=None):
     target = game / CLIENT_OPTIONS_FILE
     if not game.is_dir() or "steamapps" in str(game.resolve()).lower():
         return None
-    text = options_text(clean(settings) if settings is not None else load())
+    text = options_text(clean(settings) if settings is not None else load()) + upgrades_text()
     if (target.read_text("utf-8") if target.is_file() else "") == text:
         return None
     target.write_text(text, "utf-8")
