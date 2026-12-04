@@ -252,12 +252,12 @@ do
 					pcall(function() unit:set_favor(num(u, "favor")) end)
 				end
 			end)
-			-- squads and vehicles: supplies, and life and exp where the record changed
+			-- squads and vehicles: supplies, and life, exp and vehicle energy where the record changed
 			for key, list in pairs({squads = "listSquad", vehicles = "listVehicle"}) do
 				each(get(r, key), function(u)
 					local unit = GD[list]:GetDataById(num(u, "id"))
 					if unit ~= nil then
-						for _, k in ipairs({"ammo", "mre", "life", "exp", "level"}) do
+						for _, k in ipairs({"ammo", "mre", "life", "exp", "level", "energy", "energyExr"}) do
 							local v = num(u, k)
 							if v ~= nil then
 								pcall(function() unit[k] = v end)
@@ -569,20 +569,64 @@ do
 			return good and yes
 		end
 
+		local send     -- set below supply_all
+
+		-- Mobile Armor energy: missing energy per supply item (VehicleTeam.supplyEnergyItemId, 57) above what is stored.
+		-- The game's own vehicle supply asks the same (DeploymentVehicleInfoController.CheckSupply).
+		local function energy_short(spots)
+			local need, have = {}, {}
+			for _, s in ipairs(spots) do
+				if is_vehicle(s) then
+					pcall(function()
+						local vt = s.currentTeam.vehicleTeam
+						local v = vt.vehicle
+						local item = vt.supplyEnergyItemId
+						need[item] = (need[item] or 0) + (v.maxEnergy - v.energy) + (v.energyExrMax - v.energyExr)
+						have[item] = vt.CanSupplyEnergy
+					end)
+				end
+			end
+			for item, n in pairs(need) do
+				if n > (have[item] or 0) then
+					return true
+				end
+			end
+			return false
+		end
+
+		local function energy_prompt(go)
+			local text = "Not enough energy. Convert resources into energy?"
+			pcall(function() text = CS.Data.GetLang(290026) end)
+			local convert = function() CS.CommonResExchangeItem.GetInstance():ShowVehicleEnergyExchange() end
+			if not pcall(CS.CommonController.ConfirmBox, text, guarded("supply all energy", convert), guarded("supply all", go)) then
+				go()
+			end
+		end
+
 		local function supply_all(panel)
 			local center = Info.currentSelectedSpot
 			if center == nil then
 				return tip("Pick a heliport or Command Post first.")
 			end
-			local todo = {}
+			local todo, spots = {}, {}
 			for _, s in ipairs(reach(center)) do
 				if needs_supply(s) then
 					todo[#todo + 1] = s.spotAction
+					spots[#spots + 1] = s
 				end
 			end
 			if #todo == 0 then
 				return tip("Nothing here needs supplies, or there isn't enough ammo and rations.")
 			end
+			-- too little stored energy: OK opens the conversion window, Cancel supplies with what is stored
+			if energy_short(spots) then
+				pcall(function() panel:Hide() end)
+				return energy_prompt(function() send(panel, todo) end)
+			end
+			send(panel, todo)
+		end
+
+		send = function(panel, todo)
 			local queue = Info.queueTeamToSupply
 			queue:Clear()
 			for _, a in ipairs(todo) do

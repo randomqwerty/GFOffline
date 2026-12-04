@@ -4784,11 +4784,12 @@ def supply_team(state, body):
     """Mission/supplyTeam {mission_id, target_type (1 dolls, 8 Coalition), target_id, spot_id,
     item_cost} (RequestSupply), also Mission/supplySangvis / supplySquad {spot_id}: the unit is full
     again. Reply as recorded: {"max_ammo", "max_mre", "supply_count" (the spot's supplies so far),
-    "type5_score"}."""
+    "type5_score"}, plus "cost_item" for a vehicle's energy (_supply_energy)."""
     m = _mission(state)
     if m is None:
         return None
     body = body or {}
+    cost = {}
     spot = _spot_of(m, body.get("spot_id"))
     target, uid = int(body.get("target_type") or 0), str(body.get("target_id") or 0)
     sangvis = str((spot or {}).get("sangvis_team_id") or "0")
@@ -4805,6 +4806,7 @@ def supply_team(state, body):
         full = (str(full[0]), str(full[1]))
     elif spot is not None and int(spot.get("vehicle_with_user_id") or 0):
         full = _fill(state, m, "vehicle", spot["vehicle_with_user_id"])
+        cost = _supply_energy(state, spot["vehicle_with_user_id"], body.get("item_cost"))
     else:
         full = FULL["gun"]
     count = 1
@@ -4815,7 +4817,65 @@ def supply_team(state, body):
         _rule_points(m, "supply", 1)      # field 17: resupplying away from a Command Post or heliport (player report)
     if spot is not None:
         _use_crate(m, spot)                 # a dropped crate (_crate_plan); the map's own score nothing used
-    return {"max_ammo": full[0], "max_mre": full[1], "type5_score": 0, "supply_count": str(count)}
+    reply = {"max_ammo": full[0], "max_mre": full[1], "type5_score": 0, "supply_count": str(count)}
+    if cost:
+        reply["cost_item"] = cost
+    return reply
+
+
+def _supply_energy(state, vid, item_cost):
+    """A vehicle's energy refill: item_cost {"<item>": "n"} (DeploymentTeamInfoController$$RequestSupply:
+    n = min(stored, missing), item VehicleTeam.supplyEnergyItemId, 57) is taken from the stored item and
+    added to the vehicle's energy, the overflow to its reserve (energy_bak). Returns cost_item
+    {"<item>": -n}: MissionAction$$ReadCostItemSupply adds it to the item and |n| to the vehicle's
+    tanks. Too little stored energy is the client's prompt (DeploymentVehicleInfoController$$CheckSupply)."""
+    if not isinstance(item_cost, dict):
+        return {}
+    veh = _res_record(state, "vehicle", vid)
+    out = {}
+    for item, n in item_cost.items():
+        used = squads._spend(state, item, int(n or 0))
+        out[str(item)] = -used
+        if veh is None or not used:
+            continue
+        top, bak_top = vehicle_energy_caps(state, veh)
+        energy, bak = int(veh.get("energy") or 0), int(veh.get("energy_bak") or 0)
+        add = max(0, min(used, top - energy))
+        veh["energy"] = str(energy + add)
+        veh["energy_bak"] = str(max(bak, min(bak + used - add, bak_top)))
+    return out
+
+
+def vehicle_energy_caps(state, veh):
+    """(energy, reserve) maxima: stc vehicle energy_max / energy_bak_max plus the energy / energy_bak
+    of each equipped component (Vehicle$$UpdateVehicleBaseData: info + GetComponentsExtraBonus 15 / 20).
+    Never below what the record holds."""
+    veh = veh or {}
+    row = next((r for r in stc.table("vehicle") if int(r["id"]) == int(veh.get("vehicle_id") or 0)), {})
+    top, bak = int(row.get("energy_max") or 0), int(row.get("energy_bak_max") or 0)
+    for field in ("component", "common_component"):
+        for part in str(veh.get(field) or "").split(","):
+            cid = part.partition(":")[2]
+            comp = workshop._find(state.get("vehicle_component_with_user_info"), cid) if cid else None
+            top += int((comp or {}).get("energy") or 0)
+            bak += int((comp or {}).get("energy_bak") or 0)
+    return max(top, int(veh.get("energy") or 0)), max(bak, int(veh.get("energy_bak") or 0))
+
+
+def _move_energy(state, m, vid):
+    """A vehicle move spends its energy (not the reserve): stc vehicle energy_cost less its buffs'
+    vehicle_engine_efficacy (DeploymentVehicleTeamController$$MoveEnergyCost). Returns the energy
+    left, the move reply's after_energy (DeploymentController$$RequestMoveTeamHandle sets it)."""
+    veh = _res_record(state, "vehicle", vid)
+    if veh is None:
+        return None
+    row = next((r for r in stc.table("vehicle") if int(r["id"]) == int(veh.get("vehicle_id") or 0)), {})
+    free = sum(int(_mission_buffs().get(b["buff_id"], {}).get("vehicle_engine_efficacy") or 0)
+               for b in (m.get("effects") or {}).get("buffs", {}).values()
+               if b["kind"] == _UNIT_KIND["vehicle"] and b["unit"] == str(vid))
+    left = max(0, int(veh.get("energy") or 0) - max(0, int(row.get("energy_cost") or 0) - free))
+    veh["energy"] = str(left)
+    return left
 
 
 def reinforce_team(state, body):
@@ -5822,11 +5882,15 @@ def vehicle_move(state, body):
     dst["vehicle_with_user_id"] = int(vid)
     m.setdefault("vehicle_pos", {})[vid] = dst["spot_id"]
     m["ap"] = max(0, int(m.get("ap") or 0) - cost)
+    base = {"ap": m["ap"], "type5_score": 0}
+    energy = _move_energy(state, m, vid)
+    if energy is not None:
+        base["after_energy"] = energy
     if _hostile_here(m, dst):
         m["pending_battle"] = {"team": vid, "spot": dst["spot_id"], "from": src["spot_id"] if src else "",
                                "vehicle": True}
-        return _reveal(state, m, _with_steps(m, {"ap": m["ap"], "type5_score": 0}))
-    return _reveal(state, m, _hazard_reply(state, m, dst["spot_id"], ("vehicle", vid), {"ap": m["ap"], "type5_score": 0}))
+        return _reveal(state, m, _with_steps(m, base))
+    return _reveal(state, m, _hazard_reply(state, m, dst["spot_id"], ("vehicle", vid), base))
 
 
 def reinforce_vehicle(state, body):

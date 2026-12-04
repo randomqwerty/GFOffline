@@ -20,8 +20,8 @@ Mission/undoOffline (client_patch/map_tools.lua) replies {"undone": 0, "reason":
 logging in: "map", the map parts of the login reply (missions.resume_info: spot_act_info, mission_act_info,
 spot_trans_info), and the values to put back in the client's own records: "guns" [{id, life, exp, level, favor, ammo,
 mre}], "fairies" [{id, exp, level}], "sangvis" [{id (team), ammo, mre}], "sangvis_units" [{id, life, exp, level,
-favor}], "squads" [{id, ammo, mre, life, exp, level}] and "vehicles" [{id, ammo, mre, life, exp}] (life and exp where the
-record changed), "items" [{item_id, number}] for every item count that changed (Fairy Command points, combat reports),
+favor}], "squads" [{id, ammo, mre, life, exp, level}] and "vehicles" [{id, ammo, mre, life, exp, energy, energyExr}] (life, exp and
+energy where the record changed), "items" [{item_id, number}] for every item count that changed (Fairy Command points, combat reports),
 "user" {mp, ammo, mre, part, gem, core, exp, level}, and "remove_guns" / "remove_equips" / "remove_sangvis", the ids of
 what the undone battles gave. RECORDS lists what that covers; when the undo changed anything else, redraw is left out
 and "relogin_for" names what (uncovered()). The client then logs in again, and the login reply reopens the map.
@@ -219,7 +219,7 @@ RECORDS = {"gun_with_user_info": ("id", GUN_FIELDS), "fairy_with_user_info": ("i
            "sangvis_with_user_info": ("id", {"life", "sangvis_exp", "sangvis_level", "favor"}),
            "sangvis_team_with_user_info": ("team_id", {"ammo", "mre"}),
            "squad_with_user_info": ("id", {"life", "squad_exp", "squad_level", "ammo", "mre"}),
-           "vehicle_with_user_info": ("id", {"life", "exp", "ammo", "mre"}),
+           "vehicle_with_user_info": ("id", {"life", "exp", "ammo", "mre", "energy", "energy_bak"}),
            # every item's count (Fairy Command points spent by fairy skills, combat reports from free exp, drops)
            "item_with_user_info": ("item_id", {"number", "last_recover_time"})}
 # what an undone battle gave (taken out on the client); items gained or spent are set to their count
@@ -317,7 +317,7 @@ def redraw(now, state):
     # the records' own values (life, exp, level) where they changed: Coalition dolls, squads, vehicles
     for key, name, fields in (("sangvis_with_user_info", "sangvis_units", {"life": "life", "exp": "sangvis_exp", "level": "sangvis_level", "favor": "favor"}),
                               ("squad_with_user_info", "squads", {"life": "life", "exp": "squad_exp", "level": "squad_level"}),
-                              ("vehicle_with_user_info", "vehicles", {"life": "life", "exp": "exp"})):
+                              ("vehicle_with_user_info", "vehicles", {"life": "life", "exp": "exp", "energy": "energy", "energyExr": "energy_bak"})):
         then, rows = _by_id(now.get(key)), {str(r["id"]): r for r in out.get(name, [])}
         for rid, rec in _by_id(state.get(key)).items():
             if then.get(rid) is not None and then[rid] != rec:
