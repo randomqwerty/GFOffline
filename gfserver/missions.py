@@ -5875,7 +5875,7 @@ def vehicle_move(state, body):
         return None
     vid = str(body.get("person_id") or 0)
     src = _spot_of(m, body.get("from_spot_id"))
-    cost = _move_cost(m, "vehicle", vid)
+    cost = 0        # moves cost energy, not AP (DeploymentVehicleTeamController$$CanFreeApMove is always true)
     _count_move(m, "vehicle", vid, at=dst["spot_id"])
     if src is not None and str(src["vehicle_with_user_id"]) == vid:
         src["vehicle_with_user_id"] = 0

@@ -1,4 +1,4 @@
--- [gf-offline] Map tools: an Undo button on the map screen and a Supply all button on the echelon panel.
+-- [gf-offline] Map tools: an Undo button on the map screen and Supply all / Supply here buttons on the echelon panel.
 -- Each button is a copy of the one it sits beside, with a new onClick so the original's listeners don't come along:
 -- Undo right of the planning mode button (DeploymentPlanModeController.btnStartPlan, UI_ExButton_StartPlan of the
 -- PlanMode prefab that InitDeployment puts under the map UI's Bottom on every map; the controller itself is kept
@@ -28,12 +28,14 @@
 -- {"undone": 0, "reason"} shows the reason.
 --
 -- Supply all fills every unit of ours on the selected node and on the nodes of ours chained to it through linked nodes
--- (SpotInfo.stringRoute, either way) that each hold one of our units, where it needs supply and can be paid for
+-- (SpotInfo.stringRoute, two-way links only) that each hold one of our units, where it needs supply and can be paid for
 -- (CheckTeamNeedCanSupply). Mobile Armor is supplied only on a heavy heliport and doesn't pass the chain on. (The game's
 -- own supply is only on a supply node of ours: DeploymentController.CanSupply.) Mission/undoGroupOffline goes first, so
 -- the server keeps one undo step for all of them. They go in the client's own supply queue
 -- (queueTeamToSupply) and AutoSupply sends them one at a time: RequestSupplyHandle calls AutoSupply again after each
 -- reply, as for the game's own auto supply (SupplyAllEvent). The usual supply button is unchanged.
+-- Supply here (beside Retreat, off a supply node) fills the selected doll, Coalition or HOC unit when it is linked to a
+-- supply node of ours the same way; not Mobile Armor. The HOC panel gets its own small copies (sync_squad).
 --
 -- xLua: C# indexers are obj[i] (no get_Item method); JsonData keys are read with GetValue; tostring() of a C# object
 -- adds ": <hash>", so values are read with ToString().
@@ -111,7 +113,9 @@ do
 		local function follow(copy)
 			local from = copy.source:GetComponent(typeof(U.RectTransform))
 			local rect = copy.go:GetComponent(typeof(U.RectTransform))
-			if copy.in_layout then
+			if copy.place ~= nil then
+				copy.place(copy, from, rect)
+			elseif copy.in_layout then
 				-- SetSiblingIndex takes the copy out before it puts it back
 				local at, mine = from:GetSiblingIndex(), rect:GetSiblingIndex()
 				local want
@@ -134,17 +138,18 @@ do
 			end
 		end
 
-		-- a copy of source beside it (dx, dy: -1, 0 or 1), every label of it set to label, clicks going to on_click
+		-- a copy of source beside it (dx, dy: -1, 0 or 1), every label of it set to label, clicks going to on_click;
+		-- place(copy, source rect, copy rect), when given, puts it instead (outside any layout)
 		local logged = {}
-		local function copy_beside(source, name, label, dx, dy, on_click)
+		local function copy_beside(source, name, label, dx, dy, on_click, place)
 			source = source.gameObject
 			local go = U.Object.Instantiate(source)
 			go.name = name
 			local from = source:GetComponent(typeof(U.RectTransform))
 			go:GetComponent(typeof(U.RectTransform)):SetParent(from.parent, false)
-			local copy = {go = go, source = source, dx = dx, dy = dy, logs = logged[name] and 0 or 2}
+			local copy = {go = go, source = source, dx = dx, dy = dy, place = place, logs = logged[name] and 0 or 2}
 			logged[name] = true
-			copy.in_layout = from.parent ~= nil and from.parent:GetComponent(typeof(U.UI.LayoutGroup)) ~= nil
+			copy.in_layout = place == nil and from.parent ~= nil and from.parent:GetComponent(typeof(U.UI.LayoutGroup)) ~= nil
 			if not copy.in_layout then
 				local layout = go:GetComponent(typeof(U.UI.LayoutElement))
 				if layout == nil then
@@ -530,9 +535,9 @@ do
 			return good and yes
 		end
 
-		-- the node, then every node of ours chained to it through linked nodes (SpotInfo.stringRoute, either way) that
-		-- hold one of our units. Mobile Armor doesn't pass the chain on.
-		local function reach(center)
+		-- every node and its routes. SpotInfo.stringRoute lists where a unit can move from the node, so a two-way link is
+		-- on both nodes' routes and a one-way link on one only.
+		local function routes_of(center)
 			local all, routes = {}, {}
 			local list = CS.DeploymentBackgroundController.Instance.listSpot
 			for i = 0, list.Count - 1 do
@@ -543,14 +548,24 @@ do
 				end
 			end
 			routes[center] = routes[center] or route(center)
+			return all, routes
+		end
+
+		local function two_way(routes, a, b)
+			return routes[a][b.spotInfo.id] and routes[b][a.spotInfo.id]
+		end
+
+		-- the node, then every node of ours chained to it through two-way links (one-way links don't count) that hold one
+		-- of our units. Mobile Armor doesn't pass the chain on.
+		local function reach(center)
+			local all, routes = routes_of(center)
 			local out, seen, todo = {}, {[center] = true}, {center}
 			while #todo > 0 do
 				local s = table.remove(todo, 1)
 				out[#out + 1] = s
 				if s == center or not is_vehicle(s) then
-					local sid = s.spotInfo.id
 					for _, n in ipairs(all) do
-						if not seen[n] and (routes[s][n.spotInfo.id] or routes[n][sid]) and ours(n) then
+						if not seen[n] and two_way(routes, s, n) and ours(n) then
 							seen[n] = true
 							todo[#todo + 1] = n
 						end
@@ -603,8 +618,8 @@ do
 			end
 		end
 
-		local function supply_all(panel)
-			local center = Info.currentSelectedSpot
+		local function supply_all(panel, center)
+			center = center or Info.currentSelectedSpot
 			if center == nil then
 				return tip("Pick a heliport or Command Post first.")
 			end
@@ -650,7 +665,57 @@ do
 			tip("Supplying " .. #todo .. (#todo == 1 and " unit" or " units") .. ".")
 		end
 
-		local supply_of = setmetatable({}, {__mode = "k"})
+		-- ------------------------------------------------------------ supply here
+
+		-- a supply node of ours, as the game decides it (DeploymentController.CanSupply / CanSquadSupply)
+		local function supply_node(spot)
+			local good, yes = pcall(function()
+				return CS.DeploymentController.CanSupply(spot) or CS.DeploymentController.CanSquadSupply(spot)
+			end)
+			return good and yes == true
+		end
+
+		-- a doll, Coalition or HOC unit of ours off a supply node, linked to a supply node of ours through two-way links
+		-- whose nodes each hold one of our units (Mobile Armor neither gets it nor passes it on), that needs supply
+		local function linked_supply(center)
+			if center == nil or not ours(center) or is_vehicle(center) or supply_node(center) then
+				return false
+			end
+			local good, needs = pcall(Info.CheckTeamNeedCanSupply, center.currentTeam, false)
+			if not (good and needs) then
+				return false
+			end
+			local all, routes = routes_of(center)
+			local seen, todo = {[center] = true}, {center}
+			while #todo > 0 do
+				local s = table.remove(todo, 1)
+				for _, n in ipairs(all) do
+					if not seen[n] and two_way(routes, s, n) then
+						seen[n] = true
+						if supply_node(n) then
+							return true
+						elseif ours(n) and not is_vehicle(n) then
+							todo[#todo + 1] = n
+						end
+					end
+				end
+			end
+			return false
+		end
+
+		local function supply_here(panel, center)
+			center = center or Info.currentSelectedSpot
+			if not linked_supply(center) then
+				return tip("This unit isn't linked to a heliport or Command Post of ours.")
+			end
+			local queue = Info.queueTeamToSupply
+			queue:Clear()
+			queue:Enqueue(center.spotAction)
+			pcall(function() panel:Hide() end)
+			Info.AutoSupply()
+		end
+
+		local supply_of, here_of = setmetatable({}, {__mode = "k"}), setmetatable({}, {__mode = "k"})
 		local function sync(panel)
 			local good, e = pcall(function()
 				local source, leave = panel.buttonSupply, panel.goLeaveButton
@@ -665,11 +730,104 @@ do
 					follow(copy)
 				end
 				copy.go:SetActive(source.gameObject.activeSelf and leave.activeSelf)      -- where supplying is offered
+				-- Supply here: off a supply node, where the game offers no supply
+				local here = here_of[panel]
+				if here == nil then
+					here = copy_beside(leave, "GFSupplyHere", "Supply here", -1, 0, guarded("supply here", function() supply_here(panel) end))
+					here_of[panel] = here
+				else
+					follow(here)
+				end
+				here.go:SetActive(not source.gameObject.activeSelf and linked_supply(Info.currentSelectedSpot))
 			end)
 			if not good then
 				GF_MOD_ERROR("supply all button", e)
 			end
 		end
+
+		-- HOC panel (DeploymentSquadInfoController): a small copy of its Resupply button (btnSupply) left of the Resupply
+		-- and Retreat (btnDraw, SquadFixup/Button_Retreat) column, for the HOC the panel shows (its team controller's currentSpot): Supply all on a
+		-- supply node, Supply here off one. Mobile Armor gets none: it can't swap places with an echelon.
+		local Squad = CS.DeploymentSquadInfoController
+		pcall(xlua.private_accessible, Squad)
+		local shown = setmetatable({}, {__mode = "k"})       -- panel -> the team controller it shows
+		local copies = setmetatable({}, {__mode = "k"})      -- panel -> {name -> copy}
+		local SMALL = 0.55                                   -- the copy's scale
+
+		local function shown_spot(panel)
+			local team = nil
+			pcall(function() team = panel.teamController end)
+			team = team or shown[panel]
+			local spot = nil
+			pcall(function() spot = team.currentSpot end)
+			return spot
+		end
+
+		-- a rect's centre, in its parent's space
+		local function centre(r)
+			local p, size, pv = r.anchoredPosition, r.rect, r.pivot
+			return p.x + (0.5 - pv.x) * size.width, p.y + (0.5 - pv.y) * size.height
+		end
+
+		-- SMALL size, GAP left of Resupply, level with the middle of Resupply and Retreat (Resupply alone if Retreat is
+		-- hidden or elsewhere)
+		local function left_of_column(panel)
+			return function(copy, from, rect)
+				rect.localScale = U.Vector3(SMALL, SMALL, 1)
+				local size, pv = from.rect, from.pivot
+				local cx, cy = centre(from)
+				pcall(function()
+					local r = panel.btnDraw:GetComponent(typeof(U.RectTransform))
+					if r.parent == from.parent and r.gameObject.activeSelf then
+						local _, ry = centre(r)
+						cy = (cy + ry) / 2
+					end
+				end)
+				local w, h = size.width * SMALL, size.height * SMALL
+				local left = cx - size.width / 2
+				rect.anchoredPosition = U.Vector2(left - GAP - w / 2 - (0.5 - pv.x) * w, cy - (0.5 - pv.y) * h)
+			end
+		end
+
+		local function place(panel, name, label, fn)
+			local mine = copies[panel] or {}
+			copies[panel] = mine
+			local copy = mine[name]
+			if copy == nil then
+				copy = copy_beside(panel.btnSupply, name, label, -1, 0, guarded(name, function() fn(panel) end), left_of_column(panel))
+				mine[name] = copy
+			else
+				follow(copy)
+			end
+			return copy
+		end
+
+		local function sync_squad(panel)
+			local good, e = pcall(function()
+				if panel.btnSupply == nil then
+					return
+				end
+				local center = shown_spot(panel)
+				local on_node = center ~= nil and supply_node(center)
+				local all = place(panel, "GFSquadSupplyAll", "Supply all", function(p) supply_all(p, shown_spot(p)) end)
+				local here = place(panel, "GFSquadSupplyHere", "Supply here", function(p) supply_here(p, shown_spot(p)) end)
+				all.go:SetActive(on_node)
+				here.go:SetActive(center ~= nil and not on_node and linked_supply(center))
+			end)
+			if not good then
+				GF_MOD_ERROR("HOC supply buttons", e)
+			end
+		end
+
+		util.hotfix_ex(Squad, 'Show', function(self, team)
+			self:Show(team)
+			shown[self] = team
+			sync_squad(self)
+		end)
+		util.hotfix_ex(Squad, 'RefreshUI', function(self)
+			self:RefreshUI()
+			sync_squad(self)
+		end)
 
 		util.hotfix_ex(Info, 'OnClickTeam', function(self, spot)
 			self:OnClickTeam(spot)
