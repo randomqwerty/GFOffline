@@ -47,8 +47,11 @@ MANIFEST = BUILD_DIR / "manifest.json"
 # Part of data_version: bump when the builder's output changes for the same mods, so clients
 # re-download (2: sorted tables; 3: map copies point at their own nodes; 4: new enemy team members walk forward;
 # 5: new rows get 0 in text fields the game never leaves empty; 6: so do rows that give "" there, and target
-# orders get one entry per sort key).
-BUILD_REVISION = 7
+# orders get one entry per sort key; 8: a one-way link is listed in map_route at both of its ends; 9: mod dolls'
+# buffed tiles outside the shown 3x3 are dropped, and a skin's live2d row is added for custom art with a base look; 10: each
+# layer of a map's map_information has its three parts; 11: fog and background settings have no more layers than
+# the map).
+BUILD_REVISION = 11
 STORY_CUE = re.compile(r"<(?!/?Speaker\b)[^<>]+>[^<>|;]*")
 
 
@@ -673,6 +676,8 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
             need |= {"enemy_team", "enemy_in_team"}
         if _copied_missions(mods):
             need |= set(COPY_TABLES)
+    if _base_looks(mods):
+        need |= {"live2d", "gun"}
     tables = {}
     for t in sorted(need):
         tid, fields = schema[t]
@@ -695,6 +700,22 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
             log(f"  {m['name']}: {t} {len(keys)} row(s)")
 
     copies = copy_maps(_copied_missions(mods), tables, changed)
+    if "spot" in changed:
+        changed["spot"] |= two_sided_lines(tables["spot"], changed["spot"])
+    for r in tables.get("mission", ()) if "mission" in changed else ():
+        if str(r["id"]) in changed["mission"] and r.get("map_information"):
+            full = full_map_information(r["map_information"])
+            if full != r["map_information"]:
+                log(f"  map {r['id']}: map size and view {r['map_information']!r} completed to {full!r}")
+                r["map_information"] = full
+            for msg in match_layers(r):
+                log(f"  map {r['id']}: {msg}")
+    if "gun" in changed:
+        for msg in tiles_in_view(tables["gun"], changed["gun"]):
+            log(f"  {msg}")
+    looks = base_look_live2d(_base_looks(mods), tables) if "live2d" in tables else set()
+    if looks:
+        changed.setdefault("live2d", set()).update(looks)
 
     lines = None
     cd_changed = {}
@@ -822,6 +843,138 @@ def _swap(text, remap, only=None):
     if only < len(parts) and parts[only].strip().isdigit():
         parts[only] = str(remap.get(int(parts[only]), parts[only].strip()))
     return ",".join(parts)
+
+
+def full_map_information(text):
+    """mission.map_information with each layer as "map w,h|visible w,h|offset x,y": MissionInfo.InitDeployment reads all
+    three and stops the map loading (index out of range) when one is missing. A missing visible size is the map size,
+    a missing offset 0,0."""
+    out = []
+    for layer in str(text or "").split(";"):
+        parts = [p for p in layer.split("|") if p.strip()]
+        if parts and len(parts) < 3:
+            parts = parts + ([parts[0]] if len(parts) == 1 else []) + ["0,0"]
+        out.append("|".join(parts))
+    return ";".join(out)
+
+
+LAYER_FIELDS = ("fog_length", "fog_color", "is_snow")     # one entry per layer, never more (fewer in a few game maps)
+
+
+def match_layers(row):
+    """A mission's per-layer fields to its map_information layers: MissionInfo.InitDeployment stops the map loading
+    (index out of range) on a fog setting for a layer the map hasn't got, as when a two-layer template's map was cut
+    to one layer. Longer fields are cut; a missing background name repeats the last one. Returns what changed."""
+    n = str(row.get("map_information") or "").count(";") + 1
+    out = []
+    for f in LAYER_FIELDS:
+        v = str(row.get(f) or "")
+        if v and v.count(";") + 1 > n:
+            row[f] = ";".join(v.split(";")[:n])
+            out.append(f"{f} {v!r} cut to {row[f]!r} ({n} layer{'s' if n > 1 else ''})")
+    bg = str(row.get("map_res_name") or "")
+    if bg:
+        names = bg.split(";")
+        names = (names + [names[-1]] * n)[:n]
+        if ";".join(names) != bg:
+            row["map_res_name"] = ";".join(names)
+            out.append(f"map_res_name {bg!r} made {row['map_res_name']!r} ({n} layer{'s' if n > 1 else ''})")
+    return out
+
+
+TILE_CENTERS = (7, 8, 9, 12, 13, 14, 17, 18, 19)
+
+
+def tile_view(center):
+    """The 5x5 tile cells (gun effect_grid_pos numbering) of the 3x3 the client draws around effect_grid_center."""
+    return {center + dr + 5 * dc for dr in (-1, 0, 1) for dc in (-1, 0, 1)}
+
+
+def tiles_in_view(guns, keys):
+    """Mod dolls' tiles the stat page can draw: TilePrefabController.Init looks each buffed cell up in the 3x3 around
+    effect_grid_center (GridPos.map25to9) and throws on one outside it, freezing the page; the center must be one
+    of TILE_CENTERS. Cells outside are dropped, as is the doll's own cell 13. Returns what was changed, in words."""
+    out = []
+    for r in guns:
+        if str(r["id"]) not in keys:
+            continue
+        center = int(r.get("effect_grid_center") or 13)
+        if center not in TILE_CENTERS:
+            out.append(f"T-Doll {r['id']}: tile view centre {center} can't be shown; centred on the doll")
+            r["effect_grid_center"] = center = 13
+        cells = [int(c) for c in str(r.get("effect_grid_pos") or "").replace(";", ",").split(",") if c.strip().lstrip("-").isdigit()]
+        keep = [c for c in cells if c in tile_view(center) and c != 13]
+        if keep != cells:
+            gone = sorted(set(cells) - set(keep))
+            out.append(f"T-Doll {r['id']}: buffed tile(s) {gone} dropped (outside the 3x3 the game shows, or the doll's own)")
+            r["effect_grid_pos"] = ",".join(map(str, keep))
+    return out
+
+
+def _base_looks(mods):
+    """{custom art code: the skin's code} of the art whose default look is a skin (custom_art "base"); later mods win."""
+    out = {}
+    for m in mods:
+        for code, spec in (m.get("custom_art") or {}).items():
+            spec = spec or {}
+            if int(spec.get("base") or 0) and spec.get("from"):
+                out[str(code)] = f"{spec['from']}_{int(spec['base'])}"
+            else:
+                out.pop(str(code), None)
+    return out
+
+
+def base_look_live2d(looks, tables):
+    """A live2d row for each code in looks whose skin has Live2D: the skin's row (same motions, same Live2D model)
+    under the new code, for the first gun using the code, as its default look. The client finds a doll's Live2D by
+    its code (tools/custom_art.py). Returns the keys added."""
+    rows = tables["live2d"]
+    by_code = {r["code"]: r for r in rows}
+    guns = {}
+    for r in tables["gun"]:
+        guns.setdefault(r.get("code"), int(r["id"]))
+    next_id = max((int(r["id"]) for r in rows), default=0) + 1
+    keys = set()
+    for code, skin_code in sorted(looks.items()):
+        src = by_code.get(skin_code)
+        if src is None or code in by_code:
+            continue
+        rows.append(dict(src, id=next_id, code=code, fit_gun=guns.get(code, 0), skin=0))
+        keys.add(str(next_id))
+        next_id += 1
+    return keys
+
+
+def two_sided_lines(spots, keys):
+    """Each map_route (the drawn links) of the maps with changed nodes lists every link at both of its ends, a one-way
+    route too, as the game's maps do: DeploymentSpotController.CreateLines looks up the other end's line and stops the
+    whole map from drawing (no nodes, no background) when it isn't there. curve_control keeps one entry per map_route
+    entry; an added one takes the other end's curve. Returns the keys of the rows changed."""
+    ids = lambda v: [x.strip() for x in str(v or "").split(",") if x.strip()]
+    keys = {str(k) for k in keys}
+    maps = {str(r.get("mission_id")) for r in spots if str(r["id"]) in keys}
+    rows = {str(r["id"]): r for r in spots if str(r.get("mission_id")) in maps}
+    curve = {}
+    for sid, r in rows.items():
+        cc = str(r.get("curve_control") or "").split("|")
+        for i, o in enumerate(ids(r.get("map_route"))):
+            curve[(sid, o)] = cc[i] if i < len(cc) and cc[i] else "0,0"
+    ends = {sid: set(ids(r.get("map_route"))) | set(ids(r.get("route"))) for sid, r in rows.items()}
+    for sid in rows:
+        for o in list(ends[sid]):
+            if o in ends:
+                ends[o].add(sid)
+    out = set()
+    for sid, r in rows.items():
+        have = ids(r.get("map_route"))
+        extra = sorted(ends[sid] - set(have), key=lambda x: int(x) if x.lstrip("-").isdigit() else 0)
+        if not extra:
+            continue
+        cc = [curve.get((sid, o), "0,0") for o in have]
+        r["map_route"] = ",".join(have + extra)
+        r["curve_control"] = "|".join(cc + [curve.get((o, sid), "0,0") for o in extra])
+        out.add(sid)
+    return out
 
 
 def copy_maps(copied, tables, changed):
@@ -1160,8 +1313,9 @@ SANGVIS_OPTIONS = {"max": (0, 1)}
 FAIRY_OPTIONS = {"max": (0, 1)}
 EQUIP_OPTIONS = {"count": (1, 99)}
 SQUAD_OPTIONS = {"max": (0, 1)}
+ITEM_OPTIONS = {"count": (1, 9999)}     # topped back up to count at each sign-in
 OPTIONS = {"guns": GUN_OPTIONS, "sangvis": SANGVIS_OPTIONS, "fairies": FAIRY_OPTIONS, "equips": EQUIP_OPTIONS,
-           "squads": SQUAD_OPTIONS}
+           "squads": SQUAD_OPTIONS, "items": ITEM_OPTIONS}
 MOD_OFFSET = 20000      # a doll's Neural Upgrade row
 
 
@@ -1172,7 +1326,7 @@ def apply_grants(state, uid, man=None):
               "sangvis": [...], "fairies": [...], "missions": [...], "equips": [{"id", "count": copies}],
               "squads": [{"id", "max": 1}] (HOCs; max: level 100, 5 stars, research and skills maxed, its chips at +20),
               "items": [item ids: one of each, e.g. a mod's
-              own profile picture or home background]}
+              own profile picture or home background; {"id", "count": n} keeps n of it, topped up at each sign-in]}
     Granted ids are remembered in the save's "_mod_grants". When a doll's options change in a later
     build, the granted doll is updated to match. Granted dolls are locked at full affection; granted equipment
     is at its top level with full calibration (copies granted by earlier builds too, once). Returns
@@ -1197,7 +1351,13 @@ def apply_grants(state, uid, man=None):
                 _keep(state, kind, unit)
                 applied[f"{key}:kept"] = 1
             if unit in done.get(kind, []):
-                if kind == "guns" and opts and applied.get(key) != opts:
+                if kind == "items" and opts.get("count"):
+                    from . import squads
+                    rec = squads._item(state, unit)
+                    if int(rec["number"] or 0) < int(opts["count"]):
+                        rec["number"] = str(int(opts["count"]))
+                        added.setdefault(kind, []).append(unit)
+                elif kind == "guns" and opts and applied.get(key) != opts:
                     rec = next((g for g in state.get("gun_with_user_info", [])
                                 if int(g["gun_id"]) in (unit, unit + MOD_OFFSET)), None)
                     if rec is not None:
@@ -1262,7 +1422,7 @@ def apply_grants(state, uid, man=None):
             elif kind == "items":
                 from . import squads
                 rec = squads._item(state, unit)
-                rec["number"] = str(max(1, int(rec["number"] or 0)))
+                rec["number"] = str(max(int(opts.get("count") or 1), int(rec["number"] or 0)))
             else:
                 continue
             done.setdefault(kind, []).append(unit)

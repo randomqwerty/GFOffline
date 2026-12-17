@@ -1,7 +1,7 @@
 {
  "name": "collab_events",
  "description": "Keeps every collaboration event playable from the campaign list, with its banner.",
- "version": "5",
+ "version": "8",
  "enabled": false,
  "banners": [
   {
@@ -41,7 +41,7 @@
    "pic": "Pics/Icons/OPS/missionselect_RabbitHunt"
   }
  ],
- "_comment": "Lists the collaboration events in the permanent campaign (normal_activity: one tag per collab, at most 4 chapters a tag) and makes them permanent (mission_event type 2). Banners: the event list loads Pics/Title/<bg_code>, so each collab's mission-select image (Pics/Icons/OPS) gets a second path there (\"art\"). story_util: Operation Rabbit Hunt (BlazBlue / Guilty Gear, campaign -8) lost its rows in the EN tables, so its maps played no story; its story files are still in the game. Rows 98001-98004 restore them, laid out like the other old events' (start -8-<stage>-1, first-clear -8-<stage>-2First, later clears -8-<stage>-2End where there is one), titled with the map's own name.",
+ "_comment": "Lists the collaboration events in the permanent campaign (normal_activity: one tag per collab, at most 4 chapters a tag) and makes them permanent (mission_event type 2). Banners: the event list loads Pics/Title/<bg_code>, so each collab's mission-select image (Pics/Icons/OPS) gets a second path there (\"art\"). story_util: Operation Rabbit Hunt (BlazBlue / Guilty Gear, campaign -8) lost its rows in the EN tables, so its maps played no story; its story files are still in the game. Rows 98001-98004 restore them, laid out like the other old events' (start -8-<stage>-1, first-clear -8-<stage>-2First, later clears -8-<stage>-2End where there is one), titled with the map's own name. Gunslinger Girl: the summoned drones 910127/910128 come 5 to a unit with 1 HP; the client divides HP by members (Gun.UpdateMemberAmount, also on a worker thread for the map's power colour) and crashed on 0, so they get 5 HP, still 1 a member.",
  "tables": {
   "normal_activity": [
    {
@@ -348,6 +348,16 @@
     "first": "-8-4-2First",
     "end": "-8-4-2End"
    }
+  ],
+  "enemy_character_type": [
+   {
+    "id": 910127,
+    "maxlife": 5
+   },
+   {
+    "id": 910128,
+    "maxlife": 5
+   }
   ]
  },
  "text": {
@@ -419,5 +429,21 @@
   "Pics/Title/collab_missionselect_2024Ghost.png": "Pics/Icons/OPS/missionselect_2024Ghost.png",
   "Pics/Title/collab_missionselect_breakout.png": "Pics/Icons/OPS/missionselect_breakout.png",
   "Pics/Title/collab_missionselect_RabbitHunt.png": "Pics/Icons/OPS/missionselect_RabbitHunt.png"
+ },
+ "grant": {
+  "items": [
+   {
+    "id": 520,
+    "count": 999
+   },
+   {
+    "id": 521,
+    "count": 999
+   },
+   {
+    "id": 522,
+    "count": 999
+   }
+  ]
  }
 }

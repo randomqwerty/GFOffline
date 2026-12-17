@@ -239,11 +239,28 @@ function artCard(e) {
     const state = !a.custom ? h("p", { class: "muted small" }, `Starts from ${a.from}. Portraits: upload any picture; it is converted to the game's format (plain background removed, sized and placed like ${a.from}'s). Chibi sheets: paint over the template.`)
       : !a.in_use ? h("p", { class: "pill warn" }, "Not used yet: save the T-Doll to switch it to these pictures.")
       : h("p", { class: "muted small" }, `Own pictures, built on ${a.from}'s poses and animations. They reach the game when you build mods.`);
-    const reset = a.custom ? h("button", { class: "small danger", onclick: async () => {
-      if (!(await confirmDialog("Remove all of this T-Doll's own pictures? It goes back to its model's art."))) return;
+    const useModel = (res, saved) => {
+      const model = res.custom ? res.code : res.from;
+      if (e.model !== model) { e.model = model; dirty(); toast(saved, 6000); renderEditor(); } else render();
+    };
+    const reset = a.custom && a.slots.some(s => s.uploaded) ? h("button", { class: "small danger", onclick: async () => {
+      if (!(await confirmDialog(a.base ? "Remove all of this T-Doll's own pictures? It keeps the default look picked above."
+                                       : "Remove all of this T-Doll's own pictures? It goes back to its model's art."))) return;
       const res = await api(`mod/${encodeURIComponent(S.mod)}/art-remove`, { id: e.id, model: a.code, slot: "all" });
-      if (e.model !== res.from) { e.model = res.from; dirty(); renderEditor(); } else render();
-    } }, "Remove all and use the model's art") : null;
+      useModel(res, "Pictures removed. Save the T-Doll.");
+    } }, a.base ? "Remove all my pictures" : "Remove all and use the model's art") : null;
+    const base = a.bases.length > 1 ? h("div", { class: "field" }, h("label", {}, "Default look"),
+      h("select", { onchange: async ev => {
+        const v = Number(ev.target.value);
+        if (a.slots.some(s => s.uploaded) && !(await confirmDialog("Your pictures were made for the current look and will be removed. Change the default look?"))) { render(); return; }
+        try {
+          const res = await api(`mod/${encodeURIComponent(S.mod)}/art-base`, { id: e.id, model: e.model, base: v });
+          useModel(res, "Default look changed. Save the T-Doll to use it.");
+        } catch (err) { toast(err.message, 9000); render(); }
+      } }, a.bases.map(l => h("option", { value: l.skin, selected: l.skin === a.base ? "" : null },
+                                   l.skin ? l.name : `${a.from}'s own look`))),
+      h("div", { class: "doc" }, "Pick a skin to make it this T-Doll's normal look, for example a skin that belongs to another doll. "
+        + "The skin's portraits, chibi and Live2D are used. The T-Doll then has no other skins.")) : null;
     look = a.skin;
     const pick = a.looks.length > 1 ? h("div", { class: "field" }, h("label", {}, "Which look these pictures replace"),
       h("select", { onchange: async ev => {
@@ -255,7 +272,7 @@ function artCard(e) {
         render();
       } }, a.looks.map(l => h("option", { value: l.skin, selected: l.skin === a.skin ? "" : null }, l.name))),
       h("div", { class: "doc" }, "Your pictures replace this look only. The doll's other looks keep their own art.")) : null;
-    box.replaceChildren(state, pick, ...rows, chibi, reset);
+    box.replaceChildren(state, base, pick, ...rows, chibi, reset);
   };
   render();
   return card("Own pictures", box);
@@ -1114,11 +1131,10 @@ function tileCard(e) {
     modes.replaceChildren(
       h("button", { class: "small" + (mode === "doll" ? " primary" : ""), onclick: () => { mode = mode === "doll" ? "buff" : "doll"; draw(); } },
         mode === "doll" ? "Now click where the doll stands" : "Move the doll"));
-    const hidden = t.cells.filter(c => !win.includes(c));
-    const n = hidden.length, many = n > 1;
-    note.replaceChildren(...(n ? [
-      `${n} buffed cell${many ? "s are" : " is"} outside this 3×3. The game still buffs ${many ? "them" : "it"} but doesn't show ${many ? "them" : "it"}. `,
-      h("button", { class: "small", onclick: () => { t.cells = t.cells.filter(c => win.includes(c)); dirty(); draw(); } }, "Remove")] : []));
+    // a buffed cell outside the 3×3 freezes the game's stat page, so moving the doll drops those
+    const n = t.cells.filter(c => !win.includes(c)).length;
+    if (n) { t.cells = t.cells.filter(c => win.includes(c)); dirty(); }
+    note.replaceChildren(n ? `${n} buffed cell${n > 1 ? "s" : ""} outside the new 3×3 removed: the game can only buff cells it shows.` : "");
   };
   draw();
   const buffs = h("div");
@@ -1266,7 +1282,7 @@ function teamEditor(e) {
       dirty(); renderEditor();
     } }, "+ Add enemy")),
     battlefield(e), h("div", { class: "tablewrap" }, memberTable(e)),
-    h("p", { class: "muted small" }, "Drag the dots to place enemies (Griffin echelons stand on the left). Links multiply HP; wave 2+ arrives later. When targets tie, the enemy listed first is chosen.")));
+    h("p", { class: "muted small" }, "Drag the dots to place enemies. The squares on the left are the 9 Griffin positions; dashed lines show where enemies of range 2 and 3 reach the front column. Links multiply HP; wave 2+ arrives later. When targets tie, the enemy listed first is chosen.")));
   return wrap;
 }
 
@@ -1299,7 +1315,11 @@ function memberTable(e) {
   return tbl;
 }
 
-const BF = { x0: 0, x1: 22, y0: -2, y1: 11 };
+const BF = { x0: -3, x1: 22, y0: -2, y1: 10 };
+// The 9 Griffin positions in enemy coordinates, numbered like a numpad as GFLMaps does (1-3 the bottom row, 3/6/9 the
+// front): column c at 2.4c - 1.7, row r at 4.2r - 0.09 (skill-analyzer field.js).
+const BF_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => [n, -1.7 + ((n - 1) % 3) * 2.4, -0.09 + Math.floor((n - 1) / 3) * 4.2]);
+const BF_RANGES = [[8.76, "range 2 moving"], [9.76, "range 2"], [10.76, "range 3 moving"], [11.76, "range 3"]];
 function battlefield(e) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", `${BF.x0} ${-BF.y1} ${BF.x1 - BF.x0} ${BF.y1 - BF.y0}`);
@@ -1321,8 +1341,16 @@ function drawBattlefield(e) {
   svg.replaceChildren();
   for (let x = BF.x0; x <= BF.x1; x++) svg.append(el("line", { x1: x, y1: -BF.y0, x2: x, y2: -BF.y1, stroke: "currentColor", "stroke-opacity": x % 5 ? .08 : .2, "stroke-width": .03 }));
   for (let y = BF.y0; y <= BF.y1; y++) svg.append(el("line", { x1: BF.x0, y1: -y, x2: BF.x1, y2: -y, stroke: "currentColor", "stroke-opacity": y % 5 ? .08 : .2, "stroke-width": .03 }));
-  svg.append(el("rect", { x: -2.9, y: -8.6, width: 7.2, height: 9.1, fill: "var(--griffin)", "fill-opacity": .08, rx: .3 }));
-  const lbl = el("text", { x: -2.7, y: -8.8, "font-size": .5, fill: "var(--muted)" }); lbl.textContent = "Griffin echelon"; svg.append(lbl);
+  for (const [x, label] of BF_RANGES) {
+    svg.append(el("line", { x1: x, y1: -BF.y0, x2: x, y2: -BF.y1, stroke: "var(--griffin)", "stroke-opacity": .35, "stroke-width": .04, "stroke-dasharray": ".2 .2" }));
+    // written up the line, so the four labels (1 unit apart) don't overlap
+    const r = el("text", { x: x - .08, y: -BF.y0 - .2, "font-size": .3, fill: "var(--muted)", transform: `rotate(-90 ${x - .08} ${-BF.y0 - .2})` }); r.textContent = label; svg.append(r);
+  }
+  for (const [n, x, y] of BF_SLOTS) {
+    svg.append(el("rect", { x: x - .55, y: -y - .55, width: 1.1, height: 1.1, rx: .2, fill: "var(--griffin)", "fill-opacity": .18, stroke: "var(--griffin)", "stroke-opacity": .5, "stroke-width": .05 }));
+    const s = el("text", { x, y: -y + .17, "font-size": .45, "text-anchor": "middle", fill: "var(--muted)", "pointer-events": "none" }); s.textContent = n; svg.append(s);
+  }
+  const lbl = el("text", { x: -2.2, y: -9.4, "font-size": .45, fill: "var(--muted)" }); lbl.textContent = "Griffin positions (3, 6, 9 in front)"; svg.append(lbl);
   e.members.forEach((m, i) => {
     svg.append(el("circle", { cx: m.x, cy: -m.y, r: .42, fill: m.wave > 1 ? "var(--third)" : "var(--enemy)", stroke: e.leader === i ? "var(--text)" : "none", "stroke-width": .08, "data-i": i, style: "cursor:grab" }));
     const t = el("text", { x: m.x, y: -m.y + .17, "font-size": .45, "text-anchor": "middle", fill: "#fff", "pointer-events": "none" });

@@ -15,6 +15,9 @@ from pathlib import Path
 
 import UnityPy
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gfserver import config  # noqa: E402
+
 KEY = b"lvbb3zfc3faa8mq1rx0r0gl61b4338fa"
 PATCHLIST = "assets/resources/dabao/luapatch/patchlist.lua.txt"
 BEGIN, END = "-- >>> gf-offline begin", "-- <<< gf-offline end"
@@ -33,8 +36,6 @@ def script_bytes(asset):
 
 def local_base():
     """The offline server's base URL ("http://127.0.0.1:8080/"), from gfserver.config."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from gfserver import config
     return config.PUBLIC_BASE.rstrip("/") + "/"
 
 
@@ -52,11 +53,41 @@ def unfilled(text):
     return re.findall(r"\{\{[A-Z_]+\}\}", text)
 
 
+MODS_DIR = Path(__file__).resolve().parent.parent / "mods"
+
+
+def old_scripts():
+    """mods/<mod>/luapatch/<folder>/<name>.lua: scripts of older client versions that this client's bundle lacks
+    (the collab mod's 2060 / 2070 event panels), as text for the patches to load by path ("2060/OPSPanelController").
+    Only data: a patch decides whether to run them (collab_events.lua, with its mod on)."""
+    found = {}
+    for f in sorted(MODS_DIR.glob("*/luapatch/*/*.lua")):
+        found[f"{f.parent.name}/{f.stem}"] = f.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+    return found
+
+
+def lua_string(text):
+    """A Lua long string holding text exactly (Lua drops the newline right after the opening bracket)."""
+    level = 0
+    while f"]{'=' * level}]" in text:
+        level += 1
+    eq = "=" * level
+    return f"[{eq}[\n{text}]{eq}]"
+
+
+def old_scripts_chunk():
+    scripts = old_scripts()
+    if not scripts:
+        return ""
+    lines = ["GF_OLD_LUA = GF_OLD_LUA or {}"] + [f'GF_OLD_LUA["{k}"] = {lua_string(v)}' for k, v in scripts.items()]
+    return "-- mods/*/luapatch\n" + "\n".join(lines) + "\n"
+
+
 def inject(plain, patches):
     text = plain.decode("utf-8")
     if BEGIN in text:  # rebuild from a previously modded bundle: replace our block
         text = text[:text.index(BEGIN)].rstrip("\n") + "\n" + text[text.index(END) + len(END):].lstrip("\n")
-    block = "\n".join(f"-- {p.name}\n{fill(p.read_text('utf-8')).rstrip()}" for p in patches)
+    block = old_scripts_chunk() + "\n".join(f"-- {p.name}\n{fill(p.read_text('utf-8')).rstrip()}" for p in patches)
     return (text.rstrip("\n") + f"\n\n{BEGIN}\n{block}\n{END}\n").encode("utf-8")
 
 
@@ -87,7 +118,7 @@ def main():
     asset.save()
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(env.file.save(packer="original"))
+    config.write_new(out, env.file.save(packer="original"))
 
     # verify: reload, decrypt, and check the block and every other asset survived
     check = UnityPy.load(out.read_bytes())

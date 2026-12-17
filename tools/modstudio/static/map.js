@@ -342,6 +342,70 @@ function duplicateNodes(e) {
 const GRID_STEPS = { 0: "No grid", 50: "Grid 50", 100: "Grid 100", 200: "Grid 200", 400: "Grid 400" };
 const snap = (v) => (S.mapGrid ? Math.round(v / S.mapGrid) * S.mapGrid : Math.round(v));
 
+// In game a node is about 200 map units across (heliports and HQ a little more) whatever the zoom; game maps keep
+// their nodes NODE_GAP or more apart (95% of them), so closer nodes overlap.
+const NODE_GAP = 250, NODE_R = 100;
+
+/** Closest pairs: [[a, b], ...] of nodes nearer than NODE_GAP. */
+function crowded(e) {
+  const out = [];
+  for (let i = 0; i < e.spots.length; i++) for (let j = i + 1; j < e.spots.length; j++) {
+    const a = e.spots[i], b = e.spots[j];
+    if (Math.hypot(a.coordinator_x - b.coordinator_x, a.coordinator_y - b.coordinator_y) < NODE_GAP) out.push([a, b]);
+  }
+  return out;
+}
+
+/** The move (dx, dy) nearest the wanted one, on the grid, that keeps the moved nodes NODE_GAP from all others. */
+function freeMove(e, moving, dx, dy) {
+  const still = e.spots.filter(s => !moving.has(String(s.id)));
+  const at = [...moving].map(id => spotById(e, id)).filter(Boolean);
+  const ok = (mx, my) => at.every(m => still.every(o => Math.hypot(m.coordinator_x + mx - o.coordinator_x, m.coordinator_y + my - o.coordinator_y) >= NODE_GAP));
+  if (!S.mapApart || ok(dx, dy)) return [dx, dy];
+  const step = S.mapGrid || 50;
+  for (let ring = 1; ring <= 40; ring++) {
+    let best = null;
+    for (let i = -ring; i <= ring; i++) for (let j = -ring; j <= ring; j++) {
+      if (Math.max(Math.abs(i), Math.abs(j)) !== ring) continue;
+      const mx = dx + i * step, my = dy + j * step;
+      if (ok(mx, my) && (!best || Math.hypot(i, j) < best[2])) best = [mx, my, Math.hypot(i, j)];
+    }
+    if (best) return [best[0], best[1]];
+  }
+  return [dx, dy];
+}
+
+/** Scale the whole layout (nodes, curves, map size and visible area) up about the map's middle until no nodes overlap. */
+function spreadOut(e) {
+  let near = Infinity;
+  for (let i = 0; i < e.spots.length; i++) for (let j = i + 1; j < e.spots.length; j++) {
+    const a = e.spots[i], b = e.spots[j];
+    const d = Math.hypot(a.coordinator_x - b.coordinator_x, a.coordinator_y - b.coordinator_y);
+    if (d > 0) near = Math.min(near, d);
+  }
+  if (!isFinite(near) || near >= NODE_GAP) return toast("No nodes overlap");
+  // in steps of 0.05, until the layout on the grid keeps every pair apart
+  const g = S.mapGrid || 1;
+  const fits = (f) => e.spots.every((a, i) => e.spots.every((b, j) => j <= i || (a.coordinator_x === b.coordinator_x && a.coordinator_y === b.coordinator_y)
+    || Math.hypot(Math.round(a.coordinator_x * f / g) * g - Math.round(b.coordinator_x * f / g) * g,
+                  Math.round(a.coordinator_y * f / g) * g - Math.round(b.coordinator_y * f / g) * g) >= NODE_GAP));
+  let f = Math.ceil(NODE_GAP / near * 20) / 20;
+  while (!fits(f) && f < 20) f = Math.round((f + .05) * 100) / 100;
+  pushUndo(e);
+  const sc = (v) => Math.round(v * f / g) * g;
+  for (const s of e.spots) {
+    s.coordinator_x = sc(s.coordinator_x); s.coordinator_y = sc(s.coordinator_y);
+    s.curve_control = String(s.curve_control || "").split("|").map(c => {
+      const p = c.split(",").map(Number);
+      return p.length === 2 && (p[0] || p[1]) ? `${Math.round(p[0] * f)},${Math.round(p[1] * f)}` : c;
+    }).join("|");
+  }
+  if (e.frame) e.frame = String(e.frame).split(";").map(part => /^\d+,\d+\|-?\d+,-?\d+\|-?\d+,-?\d+$/.test(part)
+    ? part.split("|").map(pair => pair.split(",").map(v => Math.round(Number(v) * f)).join(",")).join("|") : part).join(";");
+  e._view = null; dirty(); renderEditor();
+  toast(`Map spread out ${f}×: nodes, map size and visible area`);
+}
+
 /** Snap the picked nodes to the grid, keeping them where they are as closely as possible. */
 function alignNodes(e) {
   const pick = (S.mapMulti || []).length ? S.mapMulti : S.mapSel ? [String(S.mapSel)] : e.spots.map(sp => String(sp.id));
@@ -357,10 +421,17 @@ function layoutTab(e) {
   if (S.mapGrid === undefined) S.mapGrid = 100;
   S.mapMulti ||= [];
   if (S.mapPics === undefined) S.mapPics = true;
+  if (S.mapGame === undefined) S.mapGame = true;
+  if (S.mapApart === undefined) S.mapApart = true;
   if (!e._view) { const b = fitBox(e); e._view = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, w: b.x1 - b.x0 + 240 }; }
   const panel = h("div");
   const svg = sv("svg");
-  const zoom = (f) => { e._view.w = Math.max(300, Math.min(40000, e._view.w * f)); draw(); };
+  // zoom about a map point (the cursor for the wheel), which stays under the cursor
+  const zoom = (f, at) => {
+    const v = e._view, w = Math.max(300, Math.min(40000, v.w * f)), r = w / v.w;
+    if (at) { v.cx = at[0] + (v.cx - at[0]) * r; v.cy = at[1] + (v.cy - at[1]) * r; }
+    v.w = w; draw();
+  };
   const tools = h("div", { class: "map-tools" },
     [["move", "Move / select"], ["link2", "Link (two-way)"], ["link1", "Link (one-way)"], ["add", "Add node"], ["del", "Delete node"]]
       .map(([k, label]) => h("button", { class: "small" + (S.mapTool === k ? " on" : ""), onclick: () => { S.mapTool = k; S.linkFrom = null; renderEditor(); } }, label)),
@@ -373,29 +444,44 @@ function layoutTab(e) {
       sel.value = String(S.mapGrid); sel.addEventListener("change", () => { S.mapGrid = Number(sel.value); draw(); }); return sel; })(),
     h("button", { class: "small", title: "Put the picked nodes (or all, with none picked) on the grid", onclick: () => alignNodes(e) }, "Align"),
     h("label", { class: "check small" }, (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapPics; cb.addEventListener("change", () => { S.mapPics = cb.checked; draw(); }); return cb; })(), " Pictures"),
+    h("label", { class: "check small", title: "Nodes at the size they have in game, whatever the zoom" },
+      (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapGame; cb.addEventListener("change", () => { S.mapGame = cb.checked; draw(); }); return cb; })(), " In-game node size"),
+    h("label", { class: "check small", title: "Placed and dragged nodes move to the nearest spot where they don't overlap another" },
+      (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapApart; cb.addEventListener("change", () => { S.mapApart = cb.checked; }); return cb; })(), " Keep nodes apart"),
+    h("button", { class: "small", title: "Make the whole map bigger until no nodes overlap (the background is stretched with it)", onclick: () => spreadOut(e) }, "Spread out"),
     h("button", { class: "small", title: "Zoom in", onclick: () => zoom(1 / 1.3) }, "+"),
     h("button", { class: "small", title: "Zoom out", onclick: () => zoom(1.3) }, "−"),
     h("button", { class: "small", title: "Fit the whole map", onclick: () => { e._view = null; renderEditor(); } }, "Fit"));
   const hint = h("div", { class: "muted small", style: "padding:0 8px 6px" }, {
-    move: "Drag nodes to move them (they snap to the grid), drag empty space to pan, scroll to zoom. Click a node to edit it or type its position; shift-click to pick several (to copy or move them together).",
+    move: "Drag nodes to move them (they snap to the grid when let go, and with Keep nodes apart, off other nodes), drag empty space or right-drag anywhere to pan, scroll to zoom at the cursor. Click a node to edit it or type its position; shift-click to pick several (to copy or move them together). Nodes that overlap in game get a red ring.",
     link2: "Click two nodes to link or unlink them.", link1: "Click the node units leave from, then the one they can reach.",
     add: "Click an empty spot to add a node.", del: "Click a node to remove it." }[S.mapTool]);
   const legend = h("div", { class: "legend" }, h("span", { style: "color:var(--griffin)" }, "Griffin"), h("span", { style: "color:var(--enemy)" }, "Enemy"),
     h("span", { style: "color:var(--neutral)" }, "Neutral"), h("span", { style: "color:var(--third)" }, "win node (ring)"),
     h("span", { class: "muted" }, "■ HQ  ◆ heliport  ● node  · red dot = enemy team · blue dot = allied force · ⌂ = building · ✚ = hostage · ↻ = spawn point · dashed = one-way"));
   const where = h("span", { class: "muted small" });
-  const draw = () => drawMap(e, svg);
+  // one redraw per frame while dragging, panning or zooming
+  let queued = false;
+  const draw = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; drawMap(e, svg); }); } };
   draw();
   let drag = null, pan = null, moved = false, dragFrom = null;
   const toXY = (ev) => { const pt = svg.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY; const p = pt.matrixTransform(svg.getScreenCTM().inverse()); return [Math.round(p.x), Math.round(-p.y)]; };
-  svg.addEventListener("wheel", ev => { ev.preventDefault(); zoom(ev.deltaY > 0 ? 1.15 : 1 / 1.15); }, { passive: false });
+  svg.addEventListener("wheel", ev => { ev.preventDefault(); zoom(ev.deltaY > 0 ? 1.15 : 1 / 1.15, toXY(ev)); }, { passive: false });
+  svg.addEventListener("contextmenu", ev => ev.preventDefault());
   svg.addEventListener("pointerdown", ev => {
+    if (ev.button === 2) { pan = { x: ev.clientX, y: ev.clientY, cx: e._view.cx, cy: e._view.cy }; svg.setPointerCapture(ev.pointerId); return; }
     const id = ev.target.closest("[data-spot]")?.dataset.spot;
     const tool = S.mapTool;
     if (tool === "add" && !id) {
       pushUndo(e);
-      const [x, y] = toXY(ev).map(snap);
+      let [x, y] = toXY(ev).map(snap);
       const nid = newSpotId(e);
+      if (S.mapApart) {
+        const ghost = { id: "_new", coordinator_x: x, coordinator_y: y };
+        e.spots.push(ghost);
+        const [mx, my] = freeMove(e, new Set(["_new"]), 0, 0);
+        e.spots.pop(); x += mx; y += my;
+      }
       e.spots.push({ id: nid, mission_id: e.id, type: 2, belong: 3, coordinator_x: x, coordinator_y: y, route: "", map_route: "",
                      curve_control: "", map_type: 2, map_code: "road", random_get: "0", durability: "0", enemy_team_id: 0, win: false });
       S.mapSel = nid; dirty(); renderEditor();
@@ -447,16 +533,28 @@ function layoutTab(e) {
     }
     if (!drag) return;
     const [x, y] = toXY(ev);
-    // the grabbed node lands on the grid; the others keep their places relative to it
+    // nodes follow the pointer; the grabbed one lands on the grid when let go, the others keep their places relative to it
     const [gx, gy] = dragFrom.at[drag];
-    const dx = snap(gx + x - dragFrom.x) - gx, dy = snap(gy + y - dragFrom.y) - gy;
+    const dx = x - dragFrom.x, dy = y - dragFrom.y;
     const [cx0, cy0] = [spotById(e, drag).coordinator_x - gx, spotById(e, drag).coordinator_y - gy];
     if (dx === cx0 && dy === cy0) return;
     if (!moved) pushUndo(e);
     for (const [n, [ox, oy]] of Object.entries(dragFrom.at)) { const sp = spotById(e, n); if (sp) { sp.coordinator_x = ox + dx; sp.coordinator_y = oy + dy; } }
     moved = true; dirty(); draw();
   });
-  svg.addEventListener("pointerup", () => { if (drag && moved) renderPanel(); drag = null; pan = null; });
+  svg.addEventListener("pointerup", () => {
+    if (drag && moved) {
+      const sp = spotById(e, drag), [gx, gy] = dragFrom.at[drag];
+      // to the grid, then (Keep nodes apart) to the nearest place where the moved nodes overlap none
+      const tx = snap(sp.coordinator_x) - sp.coordinator_x, ty = snap(sp.coordinator_y) - sp.coordinator_y;
+      for (const n of Object.keys(dragFrom.at)) { const o = spotById(e, n); if (o) { o.coordinator_x += tx; o.coordinator_y += ty; } }
+      const [fx, fy] = freeMove(e, new Set(Object.keys(dragFrom.at)), 0, 0);
+      const dx = sp.coordinator_x + fx - gx, dy = sp.coordinator_y + fy - gy;
+      for (const [n, [ox, oy]] of Object.entries(dragFrom.at)) { const o = spotById(e, n); if (o) { o.coordinator_x = ox + dx; o.coordinator_y = oy + dy; } }
+      draw(); renderPanel();
+    }
+    drag = null; pan = null;
+  });
   const renderPanel = () => panel.replaceChildren(nodePanel(e, draw));
   // an edit in the node panel can be undone too
   panel.addEventListener("pointerdown", () => pushUndo(e), true);
@@ -527,7 +625,12 @@ function drawMap(e, svg) {
     }
   }
   const color = { 1: "var(--griffin)", 2: "var(--enemy)", 3: "var(--neutral)" };
+  for (const pair of crowded(e)) for (const s of pair)
+    svg.append(sv("circle", { cx: s.coordinator_x, cy: -s.coordinator_y, r: NODE_GAP / 2, fill: "none", stroke: "var(--enemy)",
+                              "stroke-width": 8 * k, "stroke-dasharray": `${18 * k} ${12 * k}`, "pointer-events": "none" }));
+  const zk = k;
   for (const s of e.spots) {
+    const k = S.mapGame ? NODE_R / 46 : zk;           // in-game node size: a node's size on the map
     const g = sv("g", { "data-spot": s.id, style: "cursor:pointer" });
     const x = s.coordinator_x, y = -s.coordinator_y, c = color[s.belong] || "var(--muted)";
     const sel = String(S.mapSel) === String(s.id) || String(S.linkFrom) === String(s.id) || (S.mapMulti || []).includes(String(s.id));

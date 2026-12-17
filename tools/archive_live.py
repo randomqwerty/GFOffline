@@ -26,6 +26,7 @@ import base64
 import concurrent.futures as cf
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -179,8 +180,12 @@ def get_one(job, use_local):
         return "have", 0
     local = GAME_PC / job["local"] if job["local"] else None
     if use_local and local and local.exists() and local.stat().st_size == job["size"]:
-        shutil.copy2(local, target)
-        return "copied", job["size"]
+        try:
+            os.link(local, target)      # no extra space: the game and the mod tools replace bundles, never write into them
+            return "linked", job["size"]
+        except OSError:                 # another drive, or not NTFS
+            shutil.copy2(local, target)
+            return "copied", job["size"]
     tmp = target.with_suffix(target.suffix + ".part")
     for attempt in range(3):
         try:

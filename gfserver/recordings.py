@@ -2,7 +2,8 @@
 
 Two files, the same layout, added together: data/live_spawns.json ships with the server, and
 config.MAP_RECORDINGS (map_recordings.json) is the player's own, read again whenever it changes.
-  {"logs": [sha256 of each imported log], "missions": {"<mission id>": entry}}
+  {"logs": [sha256 of each imported log], "night_read": [those imported with night maps read from
+  night_enemy], "missions": {"<mission id>": entry}}
 An entry's spawns (import_spawns.py): turns, enemy_turns, grow, start, allies, blocked, other. Its markers:
   marker_runs   one per recorded run: {"reached": {phase: last turn}, "markers": [[spot, special spot,
                 skill, turn, phase, copies]]}, each hidden marker (a special spot of source 99910, the
@@ -61,7 +62,7 @@ def add(into, entry):
         for x in entry.get(key) or []:
             counts[tuple(x[:width])] = counts.get(tuple(x[:width]), 0) + x[width]
         if counts or key in into:
-            into[key] = [[*k, n] for k, n in sorted(counts.items())]
+            into[key] = [[*k, n] for k, n in sorted(counts.items()) if n]
     if entry.get("other"):
         into["other"] = into.get("other", 0) + int(entry["other"])
     if entry.get("marker_runs"):

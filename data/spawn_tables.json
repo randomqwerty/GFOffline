@@ -8965,6 +8965,485 @@
      "_region": "Command Tower: one spawn the enemy turn after it is destroyed (Doppelsoldner or Rodelero)"
     }
    ]
+  },
+  "11262": {
+   "_name": "ZLS mini-game map (Do-Re Me)",
+   "_source": "The stc: three nodes (our start heliport, the mini-game's node, a building). Nothing spawns: the heliport fallback put a second team on our start heliport once the enemy held it, after the NPC lost its fight (player report 2026-12-10: 'the Romero enemy is duplicating').",
+   "spawns": [],
+   "spawn_points": false
+  },
+  "11263": {
+   "_name": "ZLS mini-game map (dance)",
+   "_source": "The stc: three nodes (our start heliport, the mini-game's node, a building). Nothing spawns: the heliport fallback put a second team on our start heliport once the enemy held it, after the NPC lost its fight (player report 2026-12-10: 'the Romero enemy is duplicating').",
+   "spawns": [],
+   "spawn_points": false
+  },
+  "11264": {
+   "_name": "ZLS mini-game map",
+   "_source": "The stc: three nodes (our start heliport, the mini-game's node, a building). Nothing spawns: the heliport fallback put a second team on our start heliport once the enemy held it, after the NPC lost its fight (player report 2026-12-10: 'the Romero enemy is duplicating').",
+   "spawns": [],
+   "spawn_points": false
+  },
+  "10788": {
+   "_name": "Dropkick kitchen map",
+   "_source": "The stc: our start heliport and the kitchen's nodes; the mini-game is the fight. Nothing spawns (the heliport fallback would).",
+   "spawns": [],
+   "spawn_points": false
+  },
+  "10790": {
+   "_name": "Dropkick kitchen map",
+   "_source": "The stc: our start heliport and the kitchen's nodes; the mini-game is the fight. Nothing spawns (the heliport fallback would).",
+   "spawns": [],
+   "spawn_points": false
+  },
+  "10792": {
+   "_name": "Dropkick kitchen map",
+   "_source": "The stc: our start heliport and the kitchen's nodes; the mini-game is the fight. Nothing spawns (the heliport fallback would).",
+   "spawns": [],
+   "spawn_points": false
+  },
+  "10286": {
+   "_name": "Adolescence EX",
+   "_source": "enemy_team ai_content: the patrols 321004 (12869-12870-12873-12872-12866), 321005 (12871-12865-12866-12872) and 321006 (12868-12867-12870-12869) are on no node in the stc. A recorded start (the player, 2026-12-11) had 321004 on 12869, 321005 on 12870 and 321006 on 12871. Each starts on a random free node of the three routes (ASSUMED: the live rule is unknown), then rejoins its own route.",
+   "adds_to_default": true,
+   "spawns": [
+    {
+     "spots": [
+      12865,
+      12866,
+      12867,
+      12868,
+      12869,
+      12870,
+      12871,
+      12872,
+      12873
+     ],
+     "one_of": true,
+     "start": true,
+     "teams": [
+      {
+       "team": 321004,
+       "weight": 1
+      }
+     ]
+    },
+    {
+     "spots": [
+      12865,
+      12866,
+      12867,
+      12868,
+      12869,
+      12870,
+      12871,
+      12872,
+      12873
+     ],
+     "one_of": true,
+     "start": true,
+     "teams": [
+      {
+       "team": 321005,
+       "weight": 1
+      }
+     ]
+    },
+    {
+     "spots": [
+      12865,
+      12866,
+      12867,
+      12868,
+      12869,
+      12870,
+      12871,
+      12872,
+      12873
+     ],
+     "one_of": true,
+     "start": true,
+     "teams": [
+      {
+       "team": 321006,
+       "weight": 1
+      }
+     ]
+    }
+   ]
+  },
+  "10502": {
+   "_name": "Garden of Old EX",
+   "_source": "Video of the live map: one each of 381803-381809 on random free nodes at the start, never on a helipad. The helipads keep their default reinforcements.",
+   "adds_to_default": true,
+   "spawns": [
+    {
+     "spots": [
+      91702,
+      91703,
+      91704,
+      91705,
+      91707,
+      91709,
+      91710,
+      91711,
+      91712,
+      91713,
+      91714,
+      91715,
+      91716,
+      91717,
+      91718,
+      91719,
+      91720,
+      91721,
+      91724,
+      91725,
+      91726,
+      91727,
+      91729,
+      91731,
+      91733
+     ],
+     "one_of": true,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381803
+      }
+     ]
+    },
+    {
+     "spots": [
+      91702,
+      91703,
+      91704,
+      91705,
+      91707,
+      91709,
+      91710,
+      91711,
+      91712,
+      91713,
+      91714,
+      91715,
+      91716,
+      91717,
+      91718,
+      91719,
+      91720,
+      91721,
+      91724,
+      91725,
+      91726,
+      91727,
+      91729,
+      91731,
+      91733
+     ],
+     "one_of": true,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381804
+      }
+     ]
+    },
+    {
+     "spots": [
+      91702,
+      91703,
+      91704,
+      91705,
+      91707,
+      91709,
+      91710,
+      91711,
+      91712,
+      91713,
+      91714,
+      91715,
+      91716,
+      91717,
+      91718,
+      91719,
+      91720,
+      91721,
+      91724,
+      91725,
+      91726,
+      91727,
+      91729,
+      91731,
+      91733
+     ],
+     "one_of": true,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381805
+      }
+     ]
+    },
+    {
+     "spots": [
+      91702,
+      91703,
+      91704,
+      91705,
+      91707,
+      91709,
+      91710,
+      91711,
+      91712,
+      91713,
+      91714,
+      91715,
+      91716,
+      91717,
+      91718,
+      91719,
+      91720,
+      91721,
+      91724,
+      91725,
+      91726,
+      91727,
+      91729,
+      91731,
+      91733
+     ],
+     "one_of": true,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381806
+      }
+     ]
+    },
+    {
+     "spots": [
+      91702,
+      91703,
+      91704,
+      91705,
+      91707,
+      91709,
+      91710,
+      91711,
+      91712,
+      91713,
+      91714,
+      91715,
+      91716,
+      91717,
+      91718,
+      91719,
+      91720,
+      91721,
+      91724,
+      91725,
+      91726,
+      91727,
+      91729,
+      91731,
+      91733
+     ],
+     "one_of": true,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381807
+      }
+     ]
+    },
+    {
+     "spots": [
+      91702,
+      91703,
+      91704,
+      91705,
+      91707,
+      91709,
+      91710,
+      91711,
+      91712,
+      91713,
+      91714,
+      91715,
+      91716,
+      91717,
+      91718,
+      91719,
+      91720,
+      91721,
+      91724,
+      91725,
+      91726,
+      91727,
+      91729,
+      91731,
+      91733
+     ],
+     "one_of": true,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381808
+      }
+     ]
+    },
+    {
+     "spots": [
+      91702,
+      91703,
+      91704,
+      91705,
+      91707,
+      91709,
+      91710,
+      91711,
+      91712,
+      91713,
+      91714,
+      91715,
+      91716,
+      91717,
+      91718,
+      91719,
+      91720,
+      91721,
+      91724,
+      91725,
+      91726,
+      91727,
+      91729,
+      91731,
+      91733
+     ],
+     "one_of": true,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381809
+      }
+     ]
+    }
+   ]
+  },
+  "10503": {
+   "_name": "That Which Must Be Protected EX II",
+   "_source": "Video of the live map: every node that starts the enemy's, helipads aside, has a random team of 382002-382015 at the start. The helipads keep their default reinforcements.",
+   "adds_to_default": true,
+   "spawns": [
+    {
+     "spots": [
+      91781,
+      91782,
+      91783,
+      91784,
+      91785,
+      91786,
+      91787,
+      91788,
+      91789,
+      91790,
+      91791,
+      91792,
+      91793,
+      91794,
+      91795,
+      91796,
+      91797,
+      91798,
+      91799,
+      91800,
+      91801,
+      91802,
+      91803,
+      91804
+     ],
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 382002
+      },
+      {
+       "team": 382003
+      },
+      {
+       "team": 382004
+      },
+      {
+       "team": 382005
+      },
+      {
+       "team": 382006
+      },
+      {
+       "team": 382007
+      },
+      {
+       "team": 382008
+      },
+      {
+       "team": 382009
+      },
+      {
+       "team": 382010
+      },
+      {
+       "team": 382011
+      },
+      {
+       "team": 382012
+      },
+      {
+       "team": 382013
+      },
+      {
+       "team": 382014
+      },
+      {
+       "team": 382015
+      }
+     ]
+    }
+   ]
+  },
+  "10500": {
+   "_name": "Full Length Play EX II",
+   "_source": "Video of the live map: an enemy with the wrench icon starts on 91863. 381702 patrols 91864-91863 and works the buildings of both nodes; the stc places it nowhere.",
+   "adds_to_default": true,
+   "spawns": [
+    {
+     "spot": 91863,
+     "start": true,
+     "max": 1,
+     "chance": 100,
+     "teams": [
+      {
+       "team": 381702
+      }
+     ]
+    }
+   ]
   }
  }
 }

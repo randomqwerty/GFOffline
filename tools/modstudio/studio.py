@@ -1280,6 +1280,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, got[0], got[1]) if got else self._send(404, {"error": "no file"})
                 if route == ["asset-maps"]:
                     return self._send(200, assets.maps_using(q.get("key") or "", q.get("from") or None, mod_name=q.get("mod") or None))
+                if route == ["map-picture"]:
+                    data = assets.map_picture(q.get("mod") or None, q.get("key") or "")
+                    return self._send(200, data, "image/jpeg") if data else self._send(404, {"error": "no picture"})
                 if route == ["own-map-backgrounds"]:
                     return self._send(200, assets.own_map_backgrounds())
                 if route == ["buffinfo"]:
@@ -1350,9 +1353,9 @@ class Handler(BaseHTTPRequestHandler):
             if route and len(route) == 2 and route[0] == "map-config":
                 with LOCK:
                     return self._send(200, map_config_save(route[1], body))
-            if route and len(route) == 3 and route[0] == "mod" and route[2] in ("art-upload", "art-remove", "art-look"):
+            if route and len(route) == 3 and route[0] == "mod" and route[2] in ("art-upload", "art-remove", "art-look", "art-base"):
                 import art
-                act = {"art-upload": art.upload, "art-remove": art.remove, "art-look": art.set_look}[route[2]]
+                act = {"art-upload": art.upload, "art-remove": art.remove, "art-look": art.set_look, "art-base": art.set_base}[route[2]]
                 return self._send(200, act(route[1], body))
             if route and len(route) == 3 and route[0] == "mod" and route[2] in ("asset-upload", "asset-add", "asset-remove", "asset-rename"):
                 import assets

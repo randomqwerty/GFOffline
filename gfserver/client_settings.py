@@ -218,7 +218,7 @@ def save(settings, path=None):
     f = Path(path or config.SETTINGS_FILE)
     tmp = f.with_name(f.name + ".tmp")
     tmp.write_text(json.dumps(good, ensure_ascii=False, indent=1) + "\n", "utf-8")
-    tmp.replace(f)
+    config.replace_file(tmp, f)
     return good
 
 
@@ -250,6 +250,14 @@ def upgrades_text():
     return f"plain_upgrades={','.join(map(str, ids))}\nplain_codes={','.join(codes)}\n"
 
 
+def mods_text():
+    """The mods in the game data now (none when they are off), for patches that belong to one (collab_events)."""
+    from . import mods
+    m = mods.manifest()
+    names = [x["name"] for x in (m or {}).get("mods") or []]
+    return f"mods={','.join(names)}\n" if names else ""
+
+
 def sync(game_dir=None, settings=None):
     """Write the options file into the game copy, for the next time the game starts. Returns its path when written.
     The Steam install is never written to, and nothing is written when the file is already right."""
@@ -257,7 +265,7 @@ def sync(game_dir=None, settings=None):
     target = game / CLIENT_OPTIONS_FILE
     if not game.is_dir() or "steamapps" in str(game.resolve()).lower():
         return None
-    text = options_text(clean(settings) if settings is not None else load()) + upgrades_text()
+    text = options_text(clean(settings) if settings is not None else load()) + upgrades_text() + mods_text()
     if (target.read_text("utf-8") if target.is_file() else "") == text:
         return None
     target.write_text(text, "utf-8")

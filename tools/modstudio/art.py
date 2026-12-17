@@ -2,6 +2,7 @@
 
 The doll keeps its model's poses: the templates are that model's pictures, and uploads are converted
 to their size. Stored as mods/<mod>/art/<code>/<slot>.png, listed in mod.json "custom_art".
+A doll can also take one of its model's skins as its default look ("base"), with or without pictures.
 """
 import base64
 import io
@@ -39,6 +40,16 @@ def _entry(mod, code):
     return ((mod["meta"].get("custom_art") or {}).get(code)) if code else None
 
 
+def _model(entry):
+    """The code the copy is made from: the source, or its skin when the default look comes from one."""
+    return custom_art.look_code(entry["from"], entry.get("base") or 0)
+
+
+def _look(entry):
+    """The code the pictures' templates are named after."""
+    return custom_art.look_code(_model(entry), 0 if entry.get("base") else entry.get("skin") or 0)
+
+
 def looks(src):
     """The model's looks the pictures can replace: [{"skin": 0, "name": "Default look"}, {"skin": id, "name"}...]."""
     def build():
@@ -59,15 +70,18 @@ def info(mod_name, doll_id, model, skin=None):
     code = model if mod and _entry(mod, model) else custom_art.new_code(doll_id)
     entry = _entry(mod, code) if mod else None
     src = entry["from"] if entry else model
-    skin = int((entry or {}).get("skin") or (skin if entry is None else 0) or 0)
+    base = int((entry or {}).get("base") or 0)
+    skin = 0 if base else int((entry or {}).get("skin") or (skin if entry is None else 0) or 0)
+    template = (_look(entry) if entry else custom_art.look_code(src, skin)) if src else ""
     try:
-        tpl = _templates_of(custom_art.look_code(src, skin)) if src else {}
+        tpl = _templates_of(template) if src else {}
     except Exception:
         tpl = {}
     have = set((entry or {}).get("images") or {})
-    return {"code": code, "from": src, "template": custom_art.look_code(src, skin) if src else "",
+    all_looks = looks(src) if src else []
+    return {"code": code, "from": src, "template": template,
             "custom": entry is not None, "in_use": entry is not None and code == model,
-            "skin": skin, "looks": looks(src) if src else [],
+            "skin": skin, "base": base, "looks": [] if base else all_looks, "bases": all_looks,
             "slots": [dict(s, size=list(tpl[s["slot"]].size), uploaded=s["slot"] in have) for s in SLOTS if s["slot"] in tpl]}
 
 
@@ -111,9 +125,9 @@ def _upload(mod_name, body):
         entry = _entry(mod, model)
         code = model if entry else custom_art.new_code(body["id"])
         entry = entry or _entry(mod, code) or {"from": model, "images": {}}
-        if not entry["images"] and body.get("skin") is not None:
+        if not entry["images"] and not entry.get("base") and body.get("skin") is not None:
             entry["skin"] = int(body.get("skin") or 0)
-        tpl = _templates_of(custom_art.look_code(entry["from"], entry.get("skin") or 0))
+        tpl = _templates_of(_look(entry))
         if slot not in tpl:
             raise ValueError(f"the model {entry['from']} has no {slot} picture")
         img = custom_art.fit(slot, _open(body.get("data")), tpl[slot])
@@ -142,6 +156,44 @@ def set_look(mod_name, body):
     return info(mod_name, body["id"], code, skin)
 
 
+def set_base(mod_name, body):
+    """The doll's default look ({"id", "model", "base": skin id or 0}): one of its model's skins, copied as a model of
+    its own (custom_art "base"), or the model's own. Pictures uploaded for another look are removed: they were made
+    on that look's template. Returns the art card; its "code" is the model the doll should use."""
+    base = int(body.get("base") or 0)
+    with w.LOCK:
+        mod = w.load_mod(mod_name)
+        model = str(body.get("model") or "")
+        entry = _entry(mod, model)
+        code = model if entry else custom_art.new_code(body["id"])
+        entry = entry or _entry(mod, code)
+        src = entry["from"] if entry else model
+        if base and base not in custom_art.skins(custom_art._config_tree(), src):
+            raise w.mods.ModError(f"{src} has no such skin.")
+        old = (entry or {}).get("base") or 0
+        if entry is not None and old != base:
+            folder = w.mod_dir(mod_name) / "art" / code
+            for slot in list(entry["images"]):
+                (folder / f"{slot}.png").unlink(missing_ok=True)
+            entry["images"] = {}
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+        if base:
+            entry = entry or {"from": src, "images": {}}
+            entry["base"] = base
+            entry.pop("skin", None)
+            mod["meta"].setdefault("custom_art", {})[code] = entry
+        elif entry is not None:
+            entry.pop("base", None)
+            if not entry["images"]:
+                mod["meta"]["custom_art"].pop(code)
+                if not mod["meta"]["custom_art"]:
+                    mod["meta"].pop("custom_art")
+                code = src
+        w.save_mod(mod_name, mod)
+    return info(mod_name, body["id"], code)
+
+
 def remove(mod_name, body):
     """Remove one picture ({"id", "model", "slot"}), or all of them (slot "all"): the doll goes back to its model's art."""
     with w.LOCK:
@@ -154,14 +206,15 @@ def remove(mod_name, body):
         for slot in list(entry["images"]) if body.get("slot") == "all" else [body.get("slot")]:
             entry["images"].pop(slot, None)
             (folder / f"{slot}.png").unlink(missing_ok=True)
-        if not entry["images"]:
+        keep = entry["images"] or entry.get("base")             # a default look from a skin stays without pictures
+        if not keep:
             mod["meta"]["custom_art"].pop(code)
             if not mod["meta"]["custom_art"]:
                 mod["meta"].pop("custom_art")
-            if folder.is_dir() and not any(folder.iterdir()):
-                folder.rmdir()
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
         w.save_mod(mod_name, mod)
-    return info(mod_name, body["id"], code if entry["images"] else entry["from"])
+    return info(mod_name, body["id"], code if keep else entry["from"])
 
 
 def image_png(mod_name, code, slot):
@@ -174,7 +227,7 @@ def image_png(mod_name, code, slot):
         if "chibi" not in entry["images"]:
             return None
         sheet = Image.open(w.mod_dir(mod_name) / entry["images"]["chibi"]).convert("RGBA")
-        img = custom_art.chibi_preview(custom_art.look_code(entry["from"], entry.get("skin") or 0), sheet)
+        img = custom_art.chibi_preview(_look(entry), sheet)
         return custom_art.png_bytes(img) if img is not None else None
     rel = entry["images"].get(slot)
     f = w.mod_dir(mod_name) / rel if rel else None

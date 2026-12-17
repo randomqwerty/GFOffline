@@ -392,7 +392,7 @@ def _write(uid, state):
     p = _path(uid)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), "utf-8")
-    tmp.replace(p)
+    config.replace_file(tmp, p)
 
 
 def save(uid, body):

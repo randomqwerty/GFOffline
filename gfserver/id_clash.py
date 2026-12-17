@@ -16,6 +16,8 @@ import json
 import re
 from pathlib import Path
 
+from . import config
+
 # the folders under mods/ the release ships (tests/id_clash_test.py checks)
 SHIPPED = {"ck_letters", "collab_events", "fan_creations", "honkai_collab", "retired_rankings"}
 MOD_OFFSET = 20000
@@ -411,7 +413,7 @@ def _write(path, data):
     else:
         body = json.dumps(data, ensure_ascii=False, indent=1) + "\n"
     tmp.write_text(body, "utf-8")
-    tmp.replace(path)
+    config.replace_file(tmp, path)
 
 
 def describe(name, other, ids):

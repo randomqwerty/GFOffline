@@ -87,7 +87,8 @@ function ownRow(x) {
   });
   const shown = c.kind === "picture" ? h("div", { class: "art-thumb" }, h("img", { src: thumbUrl(x.key, true), alt: "" }))
     : x.preview ? h("audio", { controls: true, preload: "none", src: fileUrl(x.key) }) : null;
-  const usage = ASSET.cat === "map_bg" ? `Background name for your maps: ${x.key}` : "";
+  const usage = ASSET.cat === "map_bg" ? `Background name for your maps: ${x.key}`
+    : x.frames ? `Animated: ${x.frames} frames, played on the home screen (a GIF upload).` : "";
   return h("div", { class: "art-slot" }, shown,
     h("div", { class: "art-text" }, name, h("div", { class: "doc" }, usage || `Made from: ${(ASSET.list.items.find(i => i.key === x.from) || {}).name || x.from}`),
       h("div", { class: "row" },

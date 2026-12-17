@@ -5,6 +5,10 @@
                                                "source": "art/assets/<category>/<key>_source.png", "place": {...}}}
   source + place (map and home backgrounds): the uploaded picture and how it lies on the map or the home
   screen, rendered by placed().
+  "frames": {"dir": "art/assets/home_bg/<key>_frames", "ms": [100, ...]} (home backgrounds from an animated GIF):
+  each frame (<dir>/000.png ...) is placed like the picture and written at FRAME_SIZE to build/home_frames/<key>/
+  with frames.txt (one duration in ms a line); build_mods.py copies them to the game copy's gf_frames/, and
+  client_patch/home_frames.lua plays them over the still picture, which is the first frame.
 
 Categories (CATEGORIES), each found by path from the archived resource config:
   profile_pic  Pics/CardAvatar/<code>.png        friend_cosmetic sub_type 1 (code with ".png")
@@ -43,6 +47,7 @@ import hashlib
 import io
 import json
 import re
+import sys
 import zipfile
 from pathlib import Path
 
@@ -50,7 +55,13 @@ import custom_art
 import cri
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from gfserver import config  # noqa: E402
 LIST_FILE = ROOT / "build" / "game_assets.json"
+FRAMES_DIR = ROOT / "build" / "home_frames"
+FRAME_SIZE = (1024, 768)                # half the home frame: the client holds every frame as a texture
+MAX_FRAMES, MIN_FRAME_MS = 120, 20
 PREFIX = "gfmodasset"                   # file names of added bundles and sounds
 DABAO = "Assets/Resources/DaBao/"
 CATEGORIES = {
@@ -160,9 +171,6 @@ def _find_original(fname):
 def find_sound(entry, find=_find_original):
     """The original bytes of a bytesData file: kept by setup or a build, else unpacked from the archive's
     <resname>.dat, else the game copy's (Res/Pc/<fileName>.bytes)."""
-    import sys
-    sys.path.insert(0, str(ROOT))
-    from gfserver import config
     local = entry["fileName"] + ".bytes"
     hits = config.original_bundles(local)
     if hits:
@@ -346,7 +354,45 @@ def collect(found):
             else:
                 source = pl = None
             out[(cat, key)] = {"file": f, "new": new, "from": src, "mod": m["name"], "source": source, "place": pl}
+            fr = spec.get("frames")
+            if cat == "home_bg" and isinstance(fr, dict):
+                d = (Path(m["dir"]) / str(fr.get("dir") or "")).resolve()
+                ms = [max(MIN_FRAME_MS, int(v or 0)) for v in (fr.get("ms") or [])][:MAX_FRAMES]
+                files = [d / f"{i:03d}.png" for i in range(len(ms))]
+                if Path(m["dir"]).resolve() not in d.parents or not files or not all(x.is_file() for x in files):
+                    raise AssetError(f"{m['name']}: game asset {ref}: the frames in {fr.get('dir')} are missing")
+                out[(cat, key)]["frames"] = {"files": files, "ms": ms}
     return out
+
+
+def build_frames(spec, out_dir=None, log=print):
+    """The frames of animated home backgrounds: <out_dir>/<key>/000.png ... at FRAME_SIZE, placed like the picture,
+    and frames.txt. Folders of backgrounds without frames are removed. Returns the keys written."""
+    import shutil
+    from PIL import Image
+    out_dir = Path(out_dir or FRAMES_DIR)
+    keys = {key: s for (cat, key), s in spec.items() if cat == "home_bg" and s.get("frames")}
+    if out_dir.is_dir():
+        for old in out_dir.iterdir():
+            if old.name not in keys:
+                shutil.rmtree(old, ignore_errors=True)
+    for key, s in sorted(keys.items()):
+        d = out_dir / key
+        d.mkdir(parents=True, exist_ok=True)
+        fr = s["frames"]
+        for i, f in enumerate(fr["files"]):
+            img = Image.open(f).convert("RGBA")
+            img = place(img, HOME_AREA, FRAME_SIZE, s["place"]) if s.get("place") else img.resize(FRAME_SIZE)
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, "PNG")
+            if not (d / f"{i:03d}.png").is_file() or (d / f"{i:03d}.png").read_bytes() != buf.getvalue():
+                (d / f"{i:03d}.png").write_bytes(buf.getvalue())
+        for extra in d.glob("*.png"):
+            if not extra.stem.isdigit() or int(extra.stem) >= len(fr["files"]):
+                extra.unlink()
+        (d / "frames.txt").write_text("".join(f"{v}\n" for v in fr["ms"]), "utf-8")
+        log(f"  picture: home background {key} plays {len(fr['files'])} frames")
+    return sorted(keys)
 
 
 def bundle_name(cat, key):
@@ -378,7 +424,7 @@ def build(spec, out_dir, find=_find_original, tree=None, built=(), log=print, so
             if s["new"]:
                 raw = cri.rename_acb(raw, key)
             local = key + ".acb.bytes"
-            (out_dir / local).write_bytes(raw)
+            config.write_new(out_dir / local, raw)
             dat = sound_resname(key) + ".dat" if s["new"] else entry["resname"] + ".dat"
             _zip(out_dir / local, out_dir / dat)
             sounds.append({"fileName": key + ".acb", "file": local, "dat": dat, "from": entry["fileName"], "new": s["new"]})
@@ -414,7 +460,7 @@ def build(spec, out_dir, find=_find_original, tree=None, built=(), log=print, so
         data = custom_art.clone_prefabs(Path(f).read_bytes(), s["from"], key, name, full, {}, {})
         data = _swap(data, {custom_art.rename(p, s["from"], key): imgs.get(i, img) for i, p in enumerate(src_paths)})
         fname = file_of(name)
-        (out_dir / fname).write_bytes(data)
+        config.write_new(out_dir / fname, data)
         listing.append({"code": key, "from": s["from"], "source": e["assetBundleName"], "bundle": name, "file": fname,
                         "section": sec, "built": True, "paths": full, "category": cat})
         result["new"][fname] = name
@@ -425,7 +471,7 @@ def build(spec, out_dir, find=_find_original, tree=None, built=(), log=print, so
         src = out_dir / fname if fname in set(built) and (out_dir / fname).is_file() else find(fname)
         if src is None:
             raise AssetError(f"{fname} (bundle {e['assetBundleName']}) not found: press Set up in the launcher")
-        (out_dir / fname).write_bytes(_swap(Path(src).read_bytes(), images))
+        config.write_new(out_dir / fname, _swap(Path(src).read_bytes(), images))
         result["replaced"][fname] = e["assetBundleName"]
     LIST_FILE.parent.mkdir(parents=True, exist_ok=True)
     if replace or listing or sounds:
@@ -450,7 +496,7 @@ def _new_home_prefab(s, key, name, tex_file, known, find, out_dir, listing, resu
     data = custom_art.clone_prefabs(Path(f).read_bytes(), s["from"], key, pname, [full],
                                     {tex_cab.lower(): custom_art._cab(name)}, {known[(DABAO + paths("home_bg", s["from"])[0]).lower()][1]["assetBundleName"]: name})
     fname = file_of(pname)
-    (out_dir / fname).write_bytes(data)
+    config.write_new(out_dir / fname, data)
     listing.append({"code": key, "from": s["from"], "source": e["assetBundleName"], "bundle": pname, "file": fname,
                     "section": sec, "built": True, "paths": [full], "category": "home_bg"})
     result["new"][fname] = pname

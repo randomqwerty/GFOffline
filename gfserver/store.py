@@ -29,7 +29,7 @@ class Store:
     def _flush(self):
         tmp = self.index_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.index, ensure_ascii=False, indent=1), "utf-8")
-        tmp.replace(self.index_path)
+        config.replace_file(tmp, self.index_path)
 
     def account_for_openid(self, openid, template=None):
         """The account for a login key, made on first use. template "new": started from data/new_account.json;
@@ -65,7 +65,7 @@ class Store:
                 save = self._save_path(uid)
                 if save.exists():
                     backup = save.with_name(f"{save.stem}.{time.strftime('%Y%m%d-%H%M%S')}.bak.json")
-                    save.replace(backup)
+                    config.replace_file(save, backup)
                 self._write_player(uid, state)
                 acct["player_file_sha256"] = sha
                 acct["name"] = name
@@ -137,7 +137,7 @@ class Store:
         p = self._save_path(uid)
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), "utf-8")
-        tmp.replace(p)
+        config.replace_file(tmp, p)
 
     def sign_for_uid(self, uid):
         acct = self.index["by_uid"].get(str(uid))

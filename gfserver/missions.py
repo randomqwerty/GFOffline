@@ -314,8 +314,52 @@ def finish_automission(state, body, rng=random):
 def _spots_by_mission():
     out = {}
     for r in stc.table("spot"):
+        shown = SPOT_PACKAGES.get(int(r["mission_id"]))
+        if shown is not None and int(r.get("package") or 0) and int(r["package"]) not in shown:
+            continue        # another version's node: the client hides it (packageIgnore)
         out.setdefault(int(r["mission_id"]), []).append(r)
     return out
+
+
+# Map versions: a spot's stc "package" (n > 0) is shown only while the mission's combination lists n
+# (DeploymentSpotController$$get_packageIgnore: package 0 always; no combination shows them all). The
+# client asks Mission/combinationInfo {"mission_id"} on the mission's details and deployment, and reads
+# {"mission_combination_info": "<json>"} with "spot_package" "n,..." (MissionCombination$$.ctor; its other
+# keys: special_type, medal_type_silver, win_step, win_type, lose_type, limit_*, force_type, round_config).
+# The live answers weren't recorded. Listed here only maps whose packages are two versions of one node,
+# each with its own force: VA-11's first map 10277 has the Architect 321802 on 94518 (package 1) and
+# 321803 on 94618 (package 2) at the same place, and both walked onto the conveyor in a player's run.
+# Package 1 kept (ASSUMED). Other maps' packages are distinct nodes and stay all shown.
+# The Division's 10609 comes with Springfield's 43140002 (package 2) or 43140004 (3), each with its own win steps; 3 kept:
+# its 43140004 would become the hostage on 93090 that its hidden step 1060908 asks for (93090 stays hidden: DIVISION_UNSEEN). 10610's packages 4 (the way through the
+# building) and 5 (without it) share a node; 4 kept, as most of the map's patrols walk there. ASSUMED.
+# 10608's 5 and 6 are one junction twice (6 adds a way to 93053); 5 kept. ASSUMED.
+# Any combination, even one with only win_step, hides the packages it doesn't list, so every map of
+# COMBINATION_STEPS needs its packages here.
+SPOT_PACKAGES = {10277: (1,), 11086: (1,), 10608: (1, 2, 3, 4, 5), 10609: (1, 3), 10610: (1, 2, 4), 10611: (1,), 10612: (1,)}
+
+
+# The first win steps of maps whose stc row has no objective, so the client shows "kill all enemies". Hudson Refugee
+# Camp EX 10608: "Explore downward to the right" (93022) or a hidden one (93049), as a recording of the live event
+# shows; of the stc's chain 1060801-1060805 these two are the only steps no other step leads to. The other EX maps'
+# are the steps of theirs that no step leads to (10609: those that name package 3's nodes). ASSUMED.
+COMBINATION_STEPS = {10608: "1060801|1060802", 10609: "1060905|1060908", 10610: "1061001", 10611: "1061101",
+                     10612: "1061201"}
+
+
+def _first_steps(mid):
+    """The map's win_step: the combination's, else the stc row's."""
+    return COMBINATION_STEPS.get(mid) or _missions().get(mid, {}).get("win_step")
+
+
+def combination_info(state, body):
+    mid = int((body or {}).get("mission_id") or 0) if isinstance(body, dict) else 0
+    info = {}
+    if mid in SPOT_PACKAGES:
+        info["spot_package"] = ",".join(str(p) for p in SPOT_PACKAGES[mid])
+    if mid in COMBINATION_STEPS:
+        info["win_step"] = COMBINATION_STEPS[mid]
+    return {"mission_combination_info": json.dumps(info)} if info else []
 
 
 @lru_cache(maxsize=1)
@@ -457,7 +501,7 @@ def _hostage_fields(row):
 # 600141 > 600300 > 600132); layer 2 6630124 "2 nodes lower-left of the top-left heliport"
 # (600182 > 600181 > 600224); layer 3 6630115 / 6630118 upper-right of / right of the upper
 # supply node 600200, 6630116 / 6630117 the top-right square's upper-left / lower-right corners.
-EXTRA_ENEMIES = {11497: {
+EXTRA_ENEMIES = {10613: {62465: 6431101, 62464: 6431201}, 11497: {
     600114: 6630101, 600125: 6630128, 600128: 6630130, 600131: 6630130, 600132: 6630129,
     600136: 6630191, 600138: 6630102, 600140: 6630103, 600182: 6630101, 600188: 6630108,
     600195: 6630109, 600196: 6630110, 600201: 6630115, 600203: 6630116, 600206: 6630117,
@@ -520,6 +564,7 @@ def start_mission(state, body, rng=random):
     m["had_units"] = bool(m["team_pos"] or m.get("sangvis_pos") or m.get("vehicle_pos"))
     m["had_hq"] = any(s["belong"] == BELONG_OURS for s in _hq_spots(m))
     m["boss_seen"] = any(int(s["enemy_team_id"]) in _boss_teams(mid) for s in _enemy_spots(m))
+    m["force_goal_seen"] = any(a["belong"] == ALLY_THIRD for a in (m.get("allies") or {}).values())
     m["ap"] = _turn_ap(m)
     rec = _mission_record(state, mid)
     rec["counter"] = str(int(rec["counter"]) + 1)
@@ -543,13 +588,19 @@ def start_mission(state, body, rng=random):
                                  for vid in m["vehicle_pos"]}
     if m.get("buildings"):
         reply["building_info"] = m["buildings"]
+        m["starting"] = True
         reply.update(_building_start_skills(state, m, rng))
+        m.pop("starting", None)
     chips = _chip_skills(state, m)
     if chips:
         reply.update(_merge_replies(chips))
     if m.get("allies"):
         reply["ally_instance_info"] = {iid: _ally_json(m, a) for iid, a in m["allies"].items()}
     if is_night(mid):
+        if m.get("buildings") or chips:
+            # sight again: start skills can give night view (a Division radar's 6430005 gives the force beside it 1
+            # node, so the enemy next to it shows from turn 1; Extraction Point EX 93267, live video)
+            reply["spot_act_info"] = _hidden_view(state, m)
         reply["night_spots"] = [{"spot_id": s["spot_id"], "belong": s["belong"]} for s in spot_list]
         # the client draws night enemies from night_enemy only (spot_act_info alone leaves the
         # spot empty, recorded live 2026-11-27: both carry each enemy in sight at the start)
@@ -558,6 +609,7 @@ def start_mission(state, body, rng=random):
         if seen:
             reply["night_enemy"] = [_night_entry(s, s["spot_id"], s["spot_id"]) for s in seen]
         _enemy_instances(m, reply, {x["enemy_instance_id"] for x in reply["spot_act_info"]})
+        _night_allies(state, m, reply)
     if put_out:
         _corridor_markers(m)
         corridors = _corridor_wave(m, rng)
@@ -803,6 +855,8 @@ def resume_info(state):
     if m.get("died_enemy"):
         # MissionAction$$LoadKillNum (inside the ctor, revet true: strings), as startTurn sends them
         act.update(_kill_counts(m, text))
+    # MissionAction$$LoadDieEnemy, a string here (readObject)
+    act["died_this_section"] = text(_died(m))
     if m.get("moved_step"):
         # who has already stepped this turn (forces the player moves, friends' echelons): read by
         # MissionAction$$.ctor -> LoadMoveStepData, a string there (player report: state lost on resume)
@@ -961,7 +1015,8 @@ def enemy_ai(team_id):
 # A map whose AI-0 teams don't follow its enemy_ai_type: Scorpion Vortex (enemy_ai_type 4, read as
 # random here) has its AI-0 teams on L1, L19, L4 and L23 "on Standby. Enemies on Standby will never
 # move" (the MS guide).
-MAP_AI_DEFAULT = {10674: "standby"}
+# New York Public Library EX's guards (43140009-12, AI 0) stand on their nodes (the user); its patrols have AI 101.
+MAP_AI_DEFAULT = {10674: "standby", 10609: "standby"}
 
 
 # a mod map's "default_ai" for its AI-0 teams, where enemy_ai_type has no code for it
@@ -996,8 +1051,11 @@ def _ids(text):
 @lru_cache(maxsize=None)
 def _links(mid):
     """Spot -> spots an enemy or echelon can move to, in stc spot.route order (some links are
-    one-way). Route order also breaks ties between equally short paths."""
-    return {int(r["id"]): _ids(r["route"]) for r in _spots_by_mission().get(mid, [])}
+    one-way). Route order also breaks ties between equally short paths. Links to nodes the map
+    doesn't have are left out (New York Public Library EX: 93114 and 93116 link to 93113 and 93115)."""
+    rows = _spots_by_mission().get(mid, [])
+    have = {int(r["id"]) for r in rows}
+    return {int(r["id"]): [n for n in _ids(r["route"]) if n in have] for r in rows}
 
 
 @lru_cache(maxsize=None)
@@ -1014,6 +1072,10 @@ def _neighbours(mid):
 @lru_cache(maxsize=None)
 def _spot_types(mid):
     return {int(r["id"]): int(r["type"]) for r in _spots_by_mission().get(mid, [])}
+
+
+def _is_hq(mid, sid):
+    return _spot_types(int(mid)).get(int(sid)) == SPOT_HQ
 
 
 def _distances(mid, start, blocked=()):
@@ -1180,7 +1242,7 @@ def _open_next(state, row):
 # Mission keys and map items. A win drops mission.drop_mission_key: ";"-separated groups of three
 # fields, the keys in the third ("0,0,10051", "0,0,1051000:1|1051002:1|1051003:1"; "key:n", n
 # defaulting to 1; the first two fields are 0 on every map but 11085, and aren't understood). Every
-# key listed drops, "|" ones included, on every win: in the save this account came with, 1,297 keys
+# key listed drops, "|" ones included, on every win (a group repeated word for word, once: _drop_keys): in the save this account came with, 1,297 keys
 # held exactly as many times as their maps were won, and on the 78 maps with "|" every key of the
 # group was held. reset_drop_key_once (91 maps) drops a key only while it isn't held (35 more keys
 # held once though won again). drop_mission_item is the same for inventory items (10194:
@@ -1226,10 +1288,14 @@ def _branch_drops(row, group):
     condition met, at the same place as its mission.type / win_type alternative. Recorded in
     Continuum Turbulence (2026-11-28/29): each first clear dropped one key, the one of the goal
     reached (10106 reached 7239, type 1: 101061 -> 10108; 10130 type "1;101;2": 1013002 -> 10149;
-    10138 won by win_type 260900, the first of "260900|260901": 10143)."""
+    10138 won by win_type 260900, the first of "260900|260901": 10143). A map with as many ";" groups
+    as win_type alternatives branches the same way without branch_next_mission_id (Polarized Light
+    10400 / 10402 / 10404, recorded 2026-12: each route dropped only its own key; 11002-11004)."""
     text = str(row.get("drop_mission_key") or "")
     parts = text.split(";")
-    if group is None or len(parts) < 2 or not str(row.get("branch_next_mission_id") or "").strip("0, "):
+    alternatives = [a for a in str(row.get("win_type") or "").split("|") if a.strip()]
+    branching = str(row.get("branch_next_mission_id") or "").strip("0, ") or len(parts) == len(alternatives)
+    if group is None or len(parts) < 2 or not branching:
         return text
     return parts[group] if group < len(parts) else text
 
@@ -1243,17 +1309,39 @@ def _drop_keys(state, mid, group=None):
     if not isinstance(held, dict):
         held = state["mission_key_with_user_info"] = {}
     keys, items = {}, {}
-    for key, n in _drops(_branch_drops(row, group)):
+    # a group repeated word for word drops once: of the 12 played maps whose groups repeat a key only they drop,
+    # 11 held it exactly as many times as they were won, none twice (ZLS's mini-game maps "0,0,1126200:1;0,0,1126200:1"
+    # move its day on one time slot a win, as its panel counts them)
+    text = ";".join(dict.fromkeys(g for g in _branch_drops(row, group).split(";") if g.strip()))
+    for key, n in _drops(text):
         have = int(held.get(key) or 0)
         if once and have:
             continue
         held[key] = str(have + n)
         keys[key] = have + n
-    for iid, n in _drops(row.get("drop_mission_item")):
+    for iid, n in _drops(row.get("drop_mission_item")) + _score_prizes(row):
         item = _item_row(state, iid)
         item["number"] = str(int(item["number"] or 0) + n)
         items[iid] = int(item["number"])
     return keys, items
+
+
+def _score_prizes(row):
+    """score_prize "3|100:7482,200:7483" (the ZLS mini-game maps 11262-11266): prize rows by score. The mini-games
+    send no score (collaboration/zlsr: an S grade wins the fight, less loses it), so a win gives every row's items
+    (prize.item_ids "id-n,..."). A guess, no recording. The other kinds ("1|item:n", "1-0|item:n") aren't given."""
+    kind, _, rest = str(row.get("score_prize") or "").partition("|")
+    if kind != "3":
+        return []
+    prizes = {int(r["id"]): r for r in stc.table("prize")}
+    out = []
+    for part in rest.split(","):
+        pid = part.partition(":")[2].strip()
+        for pair in str((prizes.get(int(pid)) if pid.isdigit() else {}).get("item_ids") or "").split(","):
+            iid, _, n = pair.partition("-")
+            if iid.strip().isdigit() and n.strip().isdigit():
+                out.append((iid.strip(), int(n)))
+    return out
 
 
 def _requirement_met(text, have):
@@ -1464,11 +1552,26 @@ def _goal_met(m, goal):
     if goal == GOAL_HOSTAGE:
         need = (_ids(row.get("expect_hostage_num")) or [1])[0]
         return int(m.get("hostages_saved") or 0) >= max(1, need)
+    if goal in (GOAL_THIRD_BOSS, GOAL_THIRD_ALL, GOAL_NEUTRAL_ALL):
+        return _forces_beaten(m, goal)
     # 1 reach / 2 capture, and goals that are not simulated, use the win spots
     return _targets_held(m, reach=goal == 1)
 
 
 GOAL_SUPPLY_LINE, GOAL_HOSTAGE = 6, 7      # MissionWinType createSupplyLine, saveHostage
+GOAL_THIRD_BOSS, GOAL_THIRD_ALL, GOAL_NEUTRAL_ALL = 8, 9, 10    # killThirdBoss, killAllThirdTeam, killAllneturalTeam
+
+
+def _forces_beaten(m, goal):
+    """8: the forces of mission.ally_boss_team_id gone; 9 (no map has it) / 10: every third-party force. Recorded: the
+    battleFinish that beat 318201 won 10275 (318301: 10276), the one that beat the last force won 10118."""
+    bosses = set(_ids(_alternative(m["mission_id"], "ally_boss_team_id", m.get("_goal_group")))) - {0}
+    left = [a for a in (m.get("allies") or {}).values()
+            if (int(a["ally_team_id"]) in bosses if goal == GOAL_THIRD_BOSS else a["belong"] == ALLY_THIRD)]
+    if left:
+        m["force_goal_seen"] = True
+        return False
+    return bool(m.get("force_goal_seen")) or goal == GOAL_THIRD_BOSS and any(int(t) in bosses for t in m.get("died_allies") or {})
 SPOT_SUPPLY = 6                            # the supply point a supply line must reach
 
 
@@ -1621,14 +1724,23 @@ def _supply_line_score(m):
         _add_score(m, gains[m["line_turns"] - 1])
 
 
-def _supply_line_held(m, turns):
-    """Win type 6: the supply line has stood for expect_defend_line_turn turns. The turn it was
-    first joined is kept (defend_line_start_turn); a break starts the count again."""
-    if not _supply_line(m):
+def _count_line_turn(m):
+    """At the end of our turn: one more turn the supply line stood (MissionAction.keepSupplyLineTurn,
+    counted by DeploymentController$$CheckSupplyLine), or 0 again once it is broken. The turn it was
+    first joined is kept (defend_line_start_turn)."""
+    if _supply_line(m):
+        m["line_held"] = int(m.get("line_held") or 0) + 1
+        m.setdefault("line_since", int(m["turn"]))
+    else:
+        m.pop("line_held", None)
         m.pop("line_since", None)
-        return False
-    since = m.setdefault("line_since", int(m["turn"]))
-    return int(m["turn"]) - since >= turns
+
+
+def _supply_line_held(m, turns):
+    """Win type 6: the line stands and has stood at the end of expect_defend_line_turn of our turns
+    (DeploymentUIController$$CheckSupplyLineTurn: keepSupplyLineTurn >= the goal). Built on turn 2,
+    a goal of 2 is met at the end of turn 3 (player report, Pioneer EX: it wasn't, 2026-12-11)."""
+    return _supply_line(m) and int(m.get("line_held") or 0) >= turns
 
 
 def _take_hostage(m, spot, team):
@@ -1696,7 +1808,19 @@ def _hostages_out_of_reach(m):
     if not need or not m.get("hostages_lost"):
         return False
     total = sum(1 for r in _spots_by_mission().get(m["mission_id"], []) if _hostage_fields(r))
+    total += int(m.get("hostages_made") or 0) + _hostage_forces(m)
     return total - int(m["hostages_lost"]) < need
+
+
+def _hostage_forces(m):
+    """Allied forces still on the map that a transform turns into a hostage (Sonic Boom EX 10288:
+    321302 and 321303 become hostages "1-1" when we reach 12947 / take the radar on 12954)."""
+    n = 0
+    for a in (m.get("allies") or {}).values():
+        result = str(_ally_teams().get(a["ally_team_id"], {}).get("transform_result") or "")
+        if any(x.partition(":")[2].split("-")[0] not in ("", "0") for x in result.replace(";", ",").split(",")):
+            n += 1
+    return n
 
 
 def save_hostage(state, body):
@@ -1741,7 +1865,7 @@ def _s_rank_misses(m):
         held = sum(1 for sp in m["spots"] if str(sp.get("hostage_id") or "0") != "0"
                    and (str(sp.get("team_id") or "0") != "0" or str(sp.get("sangvis_team_id") or "0") != "0"))
         held += len(m.get("carrying") or {})
-        alive = int(m["hostages_total"]) - int(m.get("hostages_lost") or 0) - held
+        alive = int(m["hostages_total"]) + int(m.get("hostages_made") or 0) - int(m.get("hostages_lost") or 0) - held
         missed += int(m.get("hostages_saved") or 0) < alive
     elif 0 < need_kills < 99 and _all_kills(m) < need_kills:
         missed += 1
@@ -1969,6 +2093,37 @@ def _team_kills(m):
     return out
 
 
+# The enemy teams and forces beaten on this map, each once, as the live server sent them with every reply below
+# (4,000 recorded replies: the list only grows). MissionAction$$LoadDieEnemy replaces the client's list with it;
+# DeploymentController$$CheckBuildCastSkillOnDeath then sends buildingSkillPerformOnDeath for the buildings on view whose
+# missionskill_on_death names one and drops that id. No recording shows the list after that: ours drops it too, since
+# sending it again would cast the skill again.
+DIED_REPLIES = frozenset("Mission/" + f for f in (
+    "teamMove", "sangvisMove", "squadMove", "vehicleMove", "battleFinish", "sangvisBattleFinish", "vehicleBattleFinish",
+    "vehicleRangeAtkFinish", "allyMySideMove", "endTurn", "startEnemyTurn", "enemyTurnMove", "endEnemyTurn",
+    "startOtherSideTurn", "othersideTurnMove", "endOtherSideTurn", "startTurn", "withdrawTeam", "withdrawSangvisTeam",
+    "reinforceTeam", "reinforceSangvisTeam", "reinforceAllyTeam", "fairySkillPerform", "buildingSkillPerform",
+    "myforceSkillPerform", "arbitrarySkillPerform", "buildingSkillPerformOnDeath", "sangvisSkillPerform",
+    "vehicleSkillPerform", "sangvisActiveSpecialSkill", "myforceActiveSpecialSkill"))
+
+
+def _died(m):
+    """{"enemy": [team, ...], "ally": [...]}: see DIED_REPLIES. A map started before this was kept has its kills."""
+    return m.setdefault("died_section", {"enemy": list(m.get("died_enemy") or {}), "ally": []})
+
+
+def send_died(state, function, reply):
+    """Every map reply carries the teams beaten so far (see DIED_REPLIES)."""
+    m = state.get("_mission")
+    if not m or not isinstance(reply, dict):
+        return
+    died, new = _died(m), reply.get("died_this_section") or {}
+    for side in ("enemy", "ally"):
+        died[side] += [x for x in dict.fromkeys(str(x) for x in new.get(side) or []) if x not in died[side]]
+    if function in DIED_REPLIES:
+        reply["died_this_section"] = {side: list(died[side]) for side in ("enemy", "ally")}
+
+
 KILL_COUNTER = {"us": "enemy_die", "friend": "friend_kills", "npc": "npc_kills"}
 
 
@@ -1983,6 +2138,9 @@ def _enemy_killed(m, spot, state=None, by="us"):
     (enemydie_num, the result's X), a friend's echelon (enemydie_num_killbyfriend, its +Y) or an
     allied force (enemydie_num_killbymyside, never shown). Only our kills count for quests."""
     m[KILL_COUNTER[by]] = int(m.get(KILL_COUNTER[by]) or 0) + 1
+    died = _died(m)["enemy"]
+    if str(spot["enemy_team_id"]) not in died:
+        died.append(str(spot["enemy_team_id"]))
     kills = m.setdefault("died_enemy", {})
     kills[str(spot["enemy_team_id"])] = kills.get(str(spot["enemy_team_id"]), 0) + 1
     _kill_spot_trans(m, spot["enemy_team_id"])
@@ -2184,7 +2342,7 @@ def _step_ids(text):
 @lru_cache(maxsize=None)
 def win_step_start(mid):
     """The first steps of a staged map, or None (no win_step, or a chain that can't be simulated)."""
-    start = _step_ids(_missions().get(mid, {}).get("win_step"))
+    start = _step_ids(_first_steps(mid))
     if not start:
         return None
     rows, todo, seen = _step_rows(), list(start), set()
@@ -2213,6 +2371,46 @@ def _expr_holds(m, text, all_of=True):
     return any(all(_win_condition(m, int(c)) for c in g) for g in groups)
 
 
+# Forces that come in when a step ends: {(map, step): ((node, ally team), ...)}. 10608's next objectives are to lure or
+# beat Squad AK-47 (43130001, enemy side, chases within 10 nodes), which the stc puts nowhere. Her node is ASSUMED:
+# 93020, a dead end beside the first goal that can be left but not entered. Night map: the client learns of her
+# from night_ally once she is in sight.
+STEP_FORCES = {(10608, 1060801): ((93020, 43130001),)}
+# Steps that set off the ally_team rules "a unit of ours stands on this node" (condition 3), as the steps' texts tell it:
+# 10611's Vector joins us; on 10609 M870 and Springfield fall out on 93320, the node they meet on, and ART-556 joins us.
+STEP_JOINS = {(10609, 1060906): "93320-1", (10611, 1061101): "93229-1"}
+# Areas (DIVISION_AREAS) a step opens, by one of their nodes: ART-556's side of 10609
+STEP_OPENS = {(10609, 1060906): 93102}
+# ... nodes it shows alone, with the STEP_JOINS change: 10609's way on to 93114 and 93088, when Springfield turns to a
+# third side (a live recording, the user)
+STEP_SHOWS = {(10609, 1060906): (93123, 93124, 93125, 93310, 93311)}
+# ... a stand token (condition 3) it sets off at the next turn's start: 10609's Springfield, a third side by then, becomes
+# the hostage of hidden step 1060908 where she stands (her transform_number 93090-1; a live recording shows her change
+# after the squads' meeting and never reach 93090, behind its one-way link; the turn after is ASSUMED, the user's guess)
+STEP_THEN = {(10609, 1060906): "93090-1"}
+
+
+def _steps_after(m, reply):
+    """startTurn, whose reply carries all of it: what the steps done since the last one set off (STEP_FORCES of the
+    maps in STEP_JOINS, STEP_OPENS, STEP_JOINS)."""
+    for token in m.pop("tokens_next", []):
+        _merge_ally(reply, ally_changes(m, ALLY_ON_STAND, token, reply))
+    for done in m.pop("steps_after", []):
+        key = (int(m["mission_id"]), int(done))
+        for node, team in STEP_FORCES.get(key, ()):
+            free = [n for n in [node] + sorted(_neighbours(key[0]).get(node, ())) if n not in _taken(m) and not _hidden(_spot_of(m, n))]
+            if free:
+                _new_ally(m, team, _spot_of(m, free[0]))
+        if key in STEP_OPENS:
+            _queue_reveal(m, _open_area(m, STEP_OPENS[key]))
+        if key in STEP_JOINS:
+            _merge_ally(reply, ally_changes(m, ALLY_ON_STAND, STEP_JOINS[key], reply))
+        if key in STEP_SHOWS:
+            _queue_reveal(m, _open_division(m, STEP_SHOWS[key]))
+        if key in STEP_THEN:
+            m.setdefault("tokens_next", []).append(STEP_THEN[key])
+
+
 def _advance_steps(m):
     """Finish every running step whose conditions hold (a finished step can start one that already
     holds). Returns (the winning step's conditions or None, the lose_step condition that holds or
@@ -2229,6 +2427,12 @@ def _advance_steps(m):
             break
         row = rows[done]
         _trigger(m, "step", done)
+        key = (int(m["mission_id"]), int(done))
+        if key in STEP_OPENS or key in STEP_JOINS:
+            m.setdefault("steps_after", []).append(key[1])
+        else:
+            for node, team in STEP_FORCES.get(key, ()):
+                _new_ally(m, team, _spot_of(m, node))
         ended = set(_step_ids(row["lock_id"])) | {done}
         at = min(i for i, x in enumerate(steps) if x in ended)
         steps[:] = [x for x in steps if x not in ended]
@@ -2602,11 +2806,11 @@ def _hidden(spot):
     return spot is not None and str(spot.get("belong")) in HIDDEN_BELONGS
 
 
-# Maps whose hidden nodes are walled off until revealed: an enemy on one doesn't move and none step
-# onto one (Scorpion Vortex: "H2, H3 and H6 prespawns are on Alert, but they cannot move out of
+# Maps whose hidden nodes are walled off until revealed: an enemy on one doesn't move (none steps onto
+# a hidden node on any map) (Scorpion Vortex: "H2, H3 and H6 prespawns are on Alert, but they cannot move out of
 # those nodes until you reveal the Heliports"; the R patrols likewise, the MS guide; Mirror Stage+'s
 # hidden areas, whose heliports get their prespawns at the start, data/spawn_tables.json).
-HIDDEN_WALLED = {10674, 10521, 11549, 10675}
+HIDDEN_WALLED = {10674, 10521, 11549, 10675, 10608, 10609, 10610, 10611}
 # Maps where stepping next to a hidden node reveals it (Scorpion Vortex 10674, the MS guide and the
 # user): a hidden heliport alone, as the enemy's (it spawns from then on: "stepping on R4 unlocks
 # the hidden Red Heliport H4"), any other hidden node with every hidden non-heliport node joined to
@@ -2652,6 +2856,156 @@ REVEAL_AREAS = {10520: (
 # "92518 is still visible when it should not"; the DR guide: "X1, X31 ... are hidden nodes"). A hidden
 # node doesn't stop a surround capture next to it (_visible_nbrs; only these, player report).
 NEVER_REVEAL = {10520: frozenset({92518, 92519})}
+
+
+# The Division's maps whose hidden nodes (belong 100, a few 99) open by area: an area is a connected group of
+# hidden nodes of one stc package, a lone hidden node (one of two versions of a place) going with
+# the area it touches; stepping onto a node next to an area opens all of it. Hudson Refugee Camp EX 10608
+# (player report, 2026-12-11): stepping on the junction (93014 / 93317) opens the left side (package 4). The rest is
+# ASSUMED from that, the way into each area.
+DIVISION_AREAS = {10608, 10609, 10610, 10611}
+# ... where the belong-99 nodes are doorways between areas: one opens alone, stepping onto it opens what is behind it
+DIVISION_DOORWAYS = {10610}
+# ... {map: {node: nodes that stepping on it shows alone}}: 10609's 93315, where M870 and Springfield join us
+# (ally_team.betray_number), shows them and M870's radar; their side, 93093 with Springfield's radar among it, opens
+# once 93315 is ours (the user); 10611's 93225 shows 93235 with Vector on it, the rest of that area once 93229 (her enemy
+# self's node) is ours (the user). An area holding a key's nodes opens by that key alone, not by stepping next to it.
+DIVISION_KEYS = {10609: {93315: (93080, 93081, 93312)}, 10611: {93225: (93235,)}}
+# ... {map: {key: the node whose holding opens its areas}}, when not the key itself
+DIVISION_KEY_HOLDS = {10611: {93225: 93229}}
+# ... never opened with their area: 10609's 93320 and 93090 lie in one place, where nothing shows until both squads have
+# been led (DIVISION_SWAPS; the user). 93320 names the squads' meeting (STEP_JOINS). 93090 is where the stc turns
+# Springfield into the hidden objective's hostage (transform_number 93090-1), which can't happen while it's hidden.
+# 93123-93125, 93310 and 93311 open by STEP_SHOWS alone.
+DIVISION_UNSEEN = {10609: frozenset({93320, 93090, 93123, 93124, 93125, 93310, 93311})}
+# Their enemies and forces on patrol (ai 101), which the stc puts on no node: on their route (enemy_team.ai_content),
+# teams that share one spread along it. They come in when their node opens, so none moves before that. Those without a
+# route stay out unless the user placed them from the live game (43140010-12, 43150009-10): nothing else says where.
+DIVISION_PATROLS = {
+    10608: {93026: 43130004, 93030: 43130005, 93017: 43130006, 93029: 43130007, 93057: 43130008, 93058: 43130016,
+            93037: 43130017, 93048: 43130018},
+    10609: {93077: 43140004, 93085: 43140005, 93091: 43140007, 93093: 43140008, 93305: 43140013, 93106: 43140014,
+            93109: 43140015, 93107: 43140016,
+            # guards that stay put on the boxes' dead ends (the user)
+            93117: 43140012, 93121: 43140011, 93122: 43140010},
+    10610: {93136: 43150001, 93143: 43150002, 93137: 43150003, 93149: 43150004, 93146: 43150006, 93200: 43150008,
+            93153: 43150011, 93156: 43150012, 93162: 43150014, 93168: 43150015, 93171: 43150017, 93186: 43150019,
+            # (the user, from the live game) Fang (HK416Boss 900245) leads 43150010; 93302's deathstack of about 204,598 CE
+            # is one of the two 4-Traitor teams (203,408 by our formula): 43150009, the one with enemy_type_display 1
+            93206: 43150010, 93302: 43150009}}
+# ... {map: {node: the other nodes of its side}}: 10609's 93084 and 93088, where M870 and Springfield are led (step
+# 1060906): a unit stepping on one takes the rest of its side out of play, enemies with it (the user)
+DIVISION_SIDES = {10609: {93084: (93077, 93078, 93080, 93081, 93082, 93083, 93085, 93086),
+                          93088: (93087, 93089, 93091, 93093, 93303, 93304, 93312)}}
+# ... once both have been stepped on, (old, new): 93320 takes the place of 93090, the same place twice in the stc;
+# no route leads into 93320, so it can't be entered from either side (the user)
+DIVISION_SWAPS = {10609: (93090, 93320)}
+# the Rikers in Hudson Refugee Camp are a third side (ally_team), at war with Squad AK-47 too
+DIVISION_FORCES = {10608: {93070: 43130009, 93068: 43130010, 93074: 43130011},
+                   # Dark Zone EX's Vector (43160002), who joins us once her enemy self's node 93229 is ours (the user)
+                   10611: {93235: 43160002}}
+
+
+@lru_cache(maxsize=None)
+def _division_areas(mid):
+    """DIVISION_AREAS: {hidden node: its area}."""
+    rows = {int(r["id"]): r for r in _spots_by_mission().get(mid, [])}
+    hidden = {i for i, r in rows.items() if str(r.get("belong")) in HIDDEN_BELONGS} - DIVISION_UNSEEN.get(mid, frozenset())
+    doors = mid in DIVISION_DOORWAYS
+    nbrs = _neighbours(mid)
+
+    def pack(i):
+        return i if doors and str(rows[i].get("belong")) == "99" else int(rows[i].get("package") or 0)
+    groups, seen = [], set()
+    for h in sorted(hidden):
+        if h in seen:
+            continue
+        group, todo = {h}, [h]
+        while todo:
+            for x in nbrs.get(todo.pop(), ()):
+                if x in hidden and x not in group and pack(x) == pack(h):
+                    group.add(x)
+                    todo.append(x)
+        seen |= group
+        groups.append(group)
+    area = {h: g for g in groups for h in g}
+    for g in [g for g in groups if len(g) == 1 and not doors]:
+        (h,) = g
+        big = sorted((area[x] for x in nbrs.get(h, ()) if x in hidden and len(area[x]) > 1), key=min)
+        if big:
+            big[0].add(h)
+            area[h] = big[0]
+    return {h: frozenset(g) for h, g in area.items()}
+
+
+def _division_walk(m, sid):
+    """DIVISION_SIDES / DIVISION_SWAPS: a unit of ours stepped onto sid. {node: belong} of what that changed."""
+    mid = int(m["mission_id"])
+    sides = DIVISION_SIDES.get(mid, {})
+    if sid is None or int(sid) not in sides:
+        return {}
+    walked = m.setdefault("walked_sides", [])
+    if int(sid) not in walked:
+        walked.append(int(sid))
+    closed, ours, changes = m.setdefault("closed_nodes", []), _echelon_spots(m), {}
+
+    def close(x):
+        spot = _spot_of(m, x)
+        if spot is None or x in closed or x in ours:
+            return
+        closed.append(x)
+        if int(spot["enemy_team_id"] or 0):
+            spot.update(_NO_ENEMY)
+            m["resync"] = True          # endTurn's spot_act_info drops the enemy the client still has there
+        spot["belong"] = HIDDEN_BELONGS[1]
+        changes[str(x)] = int(HIDDEN_BELONGS[1])
+    for x in sides[int(sid)]:
+        close(x)
+    if all(k in walked for k in sides) and mid in DIVISION_SWAPS:
+        old, new = DIVISION_SWAPS[mid]
+        close(old)
+        spot = _spot_of(m, new)
+        if spot is not None and _hidden(spot):
+            spot["belong"] = BELONG_NEUTRAL
+            changes[str(new)] = int(BELONG_NEUTRAL)
+    return changes
+
+
+def _key_locked(m, node):
+    """DIVISION_KEYS: node's area holds a key's nodes and that key isn't ours yet."""
+    mid = int(m["mission_id"])
+    area = _division_areas(mid).get(int(node), frozenset())
+    return any(set(nodes) & area and not _key_taken(m, key) for key, nodes in DIVISION_KEYS.get(mid, {}).items())
+
+
+def _key_taken(m, key):
+    """A DIVISION_KEYS node's areas open once its DIVISION_KEY_HOLDS node (else itself) is ours."""
+    return _held(m, DIVISION_KEY_HOLDS.get(int(m["mission_id"]), {}).get(int(key), key))
+
+
+def _open_area(m, node):
+    """DIVISION_AREAS: the area of this node opens, and its patrols come in. {node: belong}."""
+    return _open_division(m, _division_areas(int(m["mission_id"])).get(int(node), ()))
+
+
+def _open_division(m, nodes):
+    """These hidden nodes of a DIVISION_AREAS map come into play with their patrols and forces. {node: belong}."""
+    mid, changes = int(m["mission_id"]), {}
+    types, waiting = _spot_types(mid), DIVISION_PATROLS.get(mid, {})
+    closed = set(m.get("closed_nodes") or ())
+    for x in sorted(nodes):
+        spot = _spot_of(m, x)
+        if not _hidden(spot) or x in closed:
+            continue
+        spot["belong"] = BELONG_ENEMY if types.get(x) in (SPOT_HQ, SPOT_HELIPORT, SPOT_HEAVY) else BELONG_NEUTRAL
+        changes[str(x)] = int(spot["belong"])
+        if x in _taken(m):
+            continue
+        if x in waiting:
+            _put_enemy(m, spot, waiting[x], int(m["turn"]))
+        elif x in DIVISION_FORCES.get(mid, {}):
+            _new_ally(m, DIVISION_FORCES[mid][x], spot)
+    return changes
 
 
 def _area_reveal(mid, sid):
@@ -2839,7 +3193,7 @@ def _queue_reveal(m, changes):
         m.setdefault("reveal_queue", {}).update({str(k): int(v) for k, v in changes.items()})
 
 
-def _flush_belong(m, reply):
+def _flush_belong(m, reply, state=None):
     queued = m.pop("belong_queue", None)
     shown = m.pop("reveal_queue", None)
     if queued and isinstance(reply, dict):
@@ -2870,8 +3224,27 @@ def _flush_belong(m, reply):
         # on 92500 was in spot_act_info alone and didn't show)
         found = {str((_spot_of(m, int(sid)) or {}).get("enemy_instance_id") or "0") for sid in shown} - {"0"}
         if found and "spot_act_info" not in reply:
-            reply["spot_act_info"] = _with_friends(m, m["spots"])
+            # On a night map, the enemies on the nodes shown now (the Dinergate above), those in sight and those still
+            # where the client drew them: it keeps an enemy where it was drawn, so one sent after it walked off unseen
+            # stayed as a copy that could be fought and aimed at (10609's guards on 93121 / 93122, the user). Sight as
+            # worked out now with the account, else as last worked out.
+            seen = visible_spots(state, m) if state is not None and state.get("_mission") is m else m.get("seen")
+            if is_night(m["mission_id"]) and seen is not None:
+                reply["spot_act_info"] = _drawn_view(m, set(seen) | {int(x) for x in shown})
+            else:
+                reply["spot_act_info"] = _with_friends(m, m["spots"])
             _enemy_instances(m, reply, {x["enemy_instance_id"] for x in _enemy_spots(m)})
+        if is_night(m["mission_id"]):
+            # forces on the nodes shown now likewise, out of sight too (10611's Vector on 93235, the user)
+            listed = {str(e["ally_instance_id"]) for e in reply.get("night_ally") or []}
+            known = m.setdefault("known_allies", {})
+            for iid, a in (m.get("allies") or {}).items():
+                if str(a["spot"]) in shown and str(iid) not in listed and not a.get("myside"):
+                    known[str(iid)] = int(a["spot"])
+                    reply.setdefault("night_ally", []).append({"from_spot_id": int(a["spot"]), "to_spot_id": int(a["spot"]),
+                                                               "ally_instance_id": int(iid), "ally_team_id": int(a["ally_team_id"])})
+            if reply.get("night_ally"):
+                _force_info(m, reply)
         if built:
             have = reply.get("spot_trans_buiding")
             have = json.loads(have) if isinstance(have, str) and have else {}
@@ -2892,6 +3265,14 @@ def _uncover_near(m, sid):
             if spot is not None and (str(spot.get("belong")) == "99" or (n in opened and str(spot.get("belong")) == "100")):
                 spot["belong"] = BELONG_ENEMY if types.get(n) == SPOT_HELIPORT else BELONG_NEUTRAL
                 changes[str(n)] = int(spot["belong"])
+        return changes
+    if mid in DIVISION_AREAS and sid is not None:
+        changes = {}
+        for n in sorted({int(sid)} | set(_neighbours(mid).get(int(sid), ()))):
+            if not _key_locked(m, n):
+                changes.update(_open_area(m, n))
+        changes.update(_open_division(m, DIVISION_KEYS.get(mid, {}).get(int(sid), ())))
+        changes.update(_division_walk(m, sid))
         return changes
     if mid not in REVEAL_ADJACENT or sid is None:
         return {}
@@ -2944,10 +3325,15 @@ def _myside_move(state, m, body):
         src["ally_instance_ids"] = [i for i in src.get("ally_instance_ids") or [] if str(i) != iid]
     dst["ally_instance_ids"] = list(dst.get("ally_instance_ids") or []) + [int(iid)]
     a["spot"] = dst["spot_id"]
+    if not _hostile_here(m, dst):
+        _ally_hops(m, iid, a, (src or {}).get("spot_id"))
+        dst = _spot_of(m, a["spot"])
     _ally_entered(state, m, iid, a)
     for cond in (ALLY_ON_SPOT, ALLY_ON_ENTER):
         _merge_ally(reply, ally_changes(m, cond, dst["spot_id"], reply))
-    return _reveal(state, m, _check_win(state, m, _effect_keys(m, reply)))
+    if a["belong"] == ALLY_FRIENDLY:
+        _queue_reveal(m, _division_walk(m, a["spot"]))
+    return _flush_belong(m, _reveal(state, m, _check_win(state, m, _effect_keys(m, reply))), state)
 
 
 def _myside_units(m):
@@ -2966,7 +3352,29 @@ def team_move(state, body):
     _queue_reveal(m, _area_step(m, (body or {}).get("to_spot_id")))
     for hop in reply.get("spot_teleport_result") or []:
         _queue_reveal(m, _uncover_near(m, hop.get("to_spot_id")))      # where a hole lands (REVEAL_STEP)
-    return _flush_belong(m, reply)
+        if int(m["mission_id"]) in PORTAL_TAKES:
+            _spot_of(m, hop["from_spot_id"])["belong"] = BELONG_OURS
+            _queue_belong(m, {hop["from_spot_id"]: BELONG_OURS_INT})
+    if int(m["mission_id"]) in DIVISION_AREAS and state.get("_mission") is m and is_night(m["mission_id"]):
+        _show_new(state, m, reply)
+    return _flush_belong(m, reply, state)
+
+
+# Maps where a unit that a portal carries off takes the portal's node: Grand Central Terminal EX's steps want 93128 and
+# 93211 held, and "when a friendly echelon reaches the indicated node, it will be automatically transported". ASSUMED.
+PORTAL_TAKES = {10610}
+
+
+def _show_new(state, m, reply):
+    """Night maps: the patrols of an area this move opened, in the same reply when they are in sight."""
+    seen, listed = visible_spots(state, m), {str(e["enemy_instance_id"]) for e in reply.get("night_enemy") or []}
+    found = [s for s in _enemy_spots(m) if int(s["spot_id"]) in seen and s["enemy_instance_id"] not in listed
+             and str(s["spot_id"]) in (m.get("reveal_queue") or {})]
+    if found:
+        reply.setdefault("night_enemy", []).extend(_night_entry(s, s["spot_id"], s["spot_id"]) for s in found)
+        m.setdefault("known", {}).update({s["enemy_instance_id"]: int(s["spot_id"]) for s in found})
+        _enemy_instances(m, reply, listed | {s["enemy_instance_id"] for s in found})
+    _night_allies(state, m, reply, seen)
 
 
 def _team_move(state, body):
@@ -3007,15 +3415,16 @@ def _team_move(state, body):
         # rules on the spot fire on the move, before the fight (105: onto 9278, recorded)
         for cond in (ALLY_ON_SPOT, ALLY_ON_ENTER):
             _merge_ally(reply, ally_changes(m, cond, dst["spot_id"], reply))
-        return _reveal(state, m, _with_steps(m, reply))
+        return _reveal(state, m, _effect_keys(m, reply))
     reply = _hazard_reply(state, m, dst["spot_id"], ("team", team), reply)
     reply = _random_event(state, m, dst, team, reply)
     if m.get("pending_battle"):
-        return _reveal(state, m, _with_steps(m, reply))         # an ambush: the client fights it now
-    out = _portal_exit(m, dst, came_from=(src or {}).get("spot_id"))
-    if out is not None:
-        reply["spot_teleport_result"] = [{"from_spot_id": int(dst["spot_id"]), "to_spot_id": str(out["spot_id"]),
-                                          "target_type": TELEPORT_ECHELON, "target_id": team}]
+        return _reveal(state, m, _effect_keys(m, reply))         # an ambush: the client fights it now
+    hops = _portal_hops(m, dst, (src or {}).get("spot_id"))
+    if hops:
+        reply["spot_teleport_result"] = [dict(h, from_spot_id=int(h["from_spot_id"]))
+                                         for h in _hop_entries(hops, TELEPORT_ECHELON, team)]
+        out = hops[-1][1]
         dst["team_id"], out["team_id"] = "0", team
         m["team_pos"][team] = out["spot_id"]
         dst = out
@@ -3106,10 +3515,10 @@ def _swap(m, src, dst, kind, uid):
         return False
     here = [("team", dst["team_id"]), ("sangvis", dst["sangvis_team_id"])]
     other = next(((k, u) for k, u in here if str(u) != "0" and (k, str(u)) != (kind, str(uid))), None)
-    if other is None:
-        return False
     field = {"team": "team_id", "sangvis": "sangvis_team_id"}
     pos = {"team": m["team_pos"], "sangvis": m.setdefault("sangvis_pos", {})}
+    if other is None:
+        return False
     okind, ouid = other
     if str(src[field[okind]]) not in ("0", str(uid)) and okind != kind:
         return False                                # its own spot is taken by one of its kind
@@ -3130,7 +3539,8 @@ def _units_on(m, spot):
     out = [("team", str(spot["team_id"])), ("sangvis", str(spot.get("sangvis_team_id") or "0"))]
     out = [(k, u) for k, u in out if u != "0"]
     out += [("ally", str(i)) for i in spot.get("ally_instance_ids") or []
-            if ((m.get("allies") or {}).get(str(i)) or {}).get("myside")]
+            if (((m.get("allies") or {}).get(str(i)) or {}).get("myside")
+                or ((m.get("allies") or {}).get(str(i)) or {}).get("ours"))]
     out += [("squad", str(i)) for i in spot.get("squad_instance_ids") or []]
     return out
 
@@ -3204,7 +3614,7 @@ def battle_exp(mid):
 # and before the level cap cut it (the Weather System at level 10; recorded on every won battle of
 # the 11-04..07 logs: 05, 3668 / 2 + 1470 + 980 + 1225 + 490 = 5999 -> 1199; 06, dolls at their cap
 # counted in full: 1530 * 4 + 2386 -> 1701).
-LEADER_EXP, MVP_EXP, OATH_MOD_EXP, FAIRY_EXP_SHARE = 1.2, 1.3, 2, 0.2
+LEADER_EXP, MVP_EXP, OATH_MOD_EXP, FAIRY_EXP_SHARE, BOSS_EXP = 1.2, 1.3, 2, 0.2, 2
 
 
 def _expect_level(mid):
@@ -3216,7 +3626,7 @@ def _level_penalty(level, expect):
     over = int(level) - int(expect or 0)
     if not expect or over <= 0:
         return 1.0
-    return max(0.0, 1 - 0.2 * (over // 10))
+    return max(0.0, 1 - (over // 10) * 2 / 10)     # 0.4 exactly at 30 over (recorded 770 on 10062, not 765)
 
 
 @lru_cache(maxsize=1)
@@ -3261,7 +3671,22 @@ def _fairy_battle_exp(state, team, earned):
     return gained
 
 
-def doll_battle_exp(state, mid, gun, mvp=None):
+def _exp_times(m, foe):
+    """What beating the enemy on a node multiplies battle exp by, everyone's and the commander's:
+    BOSS_EXP for a team with a boss in it (EnemyType.boss; a boss_hp alone isn't enough) and for the
+    last enemy of a map won by destroying them all (goal 3). Recorded: 46 of 46 boss battles, and every
+    other doubled battle whose enemies could be followed was such a last one."""
+    team = int((foe or {}).get("enemy_team_id") or 0)
+    if not team:
+        return 1
+    types = _enemy_types()
+    if any(int(types.get(c, {}).get("type") or 0) == ENEMY_BOSS for c in _team_members().get(team, [])):
+        return BOSS_EXP
+    destroy_all = any(3 in group for group in win_groups(m["mission_id"]))
+    return BOSS_EXP if destroy_all and all(s is foe for s in _enemy_spots(m)) else 1
+
+
+def doll_battle_exp(state, mid, gun, mvp=None, times=1):
     exp = battle_exp(mid) * (1 + 0.5 * (max(1, int(gun.get("number") or 1)) - 1))
     if str(gun.get("location")) == "1":
         exp *= LEADER_EXP
@@ -3270,6 +3695,7 @@ def doll_battle_exp(state, mid, gun, mvp=None):
     exp = int(exp)      # truncated here (0-2: int(1470 * 1.2 * 1.3) * 2 * 0.8 = 3668, not 3669)
     if _oath_mod(gun):
         exp *= OATH_MOD_EXP
+    exp *= times        # before the penalty's truncation (90009: 1200 * 2 * 0.2 = 479, not 2 * 239)
     penalty = _level_penalty(gun.get("gun_level") or 1, _expect_level(mid))
     exp *= 1 + outfit_bonus(state, "battle_gun_exp_up") / 100
     return int(exp * penalty) if penalty > 0 else 10
@@ -3285,31 +3711,34 @@ def _sangvis_levels():
     return out
 
 
-def _sangvis_exp(state, mid, team, mvp, won):
+def _sangvis_exp(state, mid, team, mvp, won, times=1):
     """sangvis_battle_exp [{sangvis_with_user_id, exp}] for the Coalition echelon's units: as a doll's
     (sangvis_unit_exp) but without the dummy-link multiplier (player report). Recorded: "0" for units at
     level 100, the base for one below the expected level (126 580, 105 510, 100 500), the base * the
-    level penalty past it (10637: 320 * 0.6 = 192)."""
+    level penalty past it (10637: 320 * 0.6 = 192). What the cap leaves goes to free exp, as for dolls
+    (recorded: 2750 for five capped units at a base of 500, 5 * 10 past the penalty).
+    Returns (entries, exp past the cap)."""
     rec = next((t for t in state.get("sangvis_team_with_user_info") or [] if str(t.get("team_id")) == str(team)), {})
     info = rec.get("info") or {}
     levels = _sangvis_levels()
     top = max(levels) if levels else 100
-    out = []
+    out, over = [], 0
     for slot in (info.values() if isinstance(info, dict) else info):
         unit = workshop._find(state.get("sangvis_with_user_info"), slot.get("sangvis_with_user_id") or 0)
         if unit is None:
             continue
         gained = 0
         if won:
-            exp = int(sangvis_unit_exp(state, mid, unit, mvp, leader=str(slot_key(info, slot)) == "1")
+            exp = int(sangvis_unit_exp(state, mid, unit, mvp, leader=str(slot_key(info, slot)) == "1", times=times)
                       * _exp_rate(state.get("_mission") or {}, "sangvis", team))
             have = int(unit.get("sangvis_exp") or 0)
             cap = levels.get(top, have)
             gained = max(0, min(exp, cap - have))
+            over += exp - gained
             unit["sangvis_exp"] = str(have + gained)
             unit["sangvis_level"] = str(max([lv for lv, need in levels.items() if have + gained >= need] or [1]))
         out.append({"sangvis_with_user_id": str(unit["id"]), "exp": str(gained)})
-    return out
+    return out, over
 
 
 def slot_key(info, slot):
@@ -3317,20 +3746,20 @@ def slot_key(info, slot):
 
 
 CREW_DOLL, CREW_SANGVIS, CREW_SQUAD = "1", "2", "3"     # vehicle crew "slot:type-id"
-# INFERRED from the recorded regular vehicle battle on 128 (2026-11-09): the vehicle and both HOCs of
-# its crew at their caps, free_exp 960 = the vehicle's 600 (the map's battle exp) + 2 x 180, so a HOC
-# crew member takes 30 % of it. A Coalition unit at its cap adds nothing (as in Coalition battles).
+# INFERRED from the recorded regular vehicle battle on 128 (2026-11-09): the Coalition unit and both HOCs
+# of its crew at their caps, free_exp 960 = the Coalition unit's 600 (the map's battle exp) + 2 x 180, so
+# a HOC crew member takes 30 % of it. The vehicle's own exp past its cap goes nowhere (see _vehicle_exp).
 HOC_CREW_SHARE = 0.3
 
 
-def _crew_exp(state, m, vid, won, mvp=None):
+def _crew_exp(state, m, vid, won, mvp=None, times=1):
     """crew_exp [{crew_type, xx_with_user_id, after_exp}] for a vehicle's crew (record "crew"
     "1001:1-<gun>,1002:3-<squad>,..."): its dolls and Coalition units gain exp as in a regular
     battle, never as leader, also for a long-range shot (player report; recorded 2026-11-09 on 128: SV98,
     level 115 of 5 links, +1800 for the battle = 600 x 3 x the level penalty, with the vehicle's
     exp_buff). HOCs gain HOC_CREW_SHARE of the map's battle exp * the level penalty, up to squad_exp's
-    cap (15000000), the rest going to free exp like a doll's. Returns (entries, exp past the dolls' and
-    HOCs' caps)."""
+    cap (15000000), the rest going to free exp like a doll's or Coalition unit's. Returns (entries, exp past
+    their caps)."""
     veh = workshop._find(state.get("vehicle_with_user_info"), vid)
     rate, mid, out, over = _exp_rate(m, "vehicle", vid), m["mission_id"], [], 0
     levels = _sangvis_levels()
@@ -3342,7 +3771,7 @@ def _crew_exp(state, m, vid, won, mvp=None):
             g = workshop._find(state.get("gun_with_user_info"), uid)
             if g is None:
                 continue
-            exp = int(doll_battle_exp(state, mid, dict(g, location="0"), mvp) * rate) if won else 0
+            exp = int(doll_battle_exp(state, mid, dict(g, location="0"), mvp, times) * rate) if won else 0
             over += add_gun_exp(g, exp) if exp else 0
             out.append({"crew_type": kind, "xx_with_user_id": str(g["id"]), "after_exp": int(g["gun_exp"])})
         elif kind == CREW_SANGVIS:
@@ -3352,7 +3781,10 @@ def _crew_exp(state, m, vid, won, mvp=None):
             have = int(u.get("sangvis_exp") or 0)
             if won:
                 cap = levels.get(max(levels), have) if levels else have
-                have += max(0, min(int(sangvis_unit_exp(state, mid, u, mvp) * rate), cap - have))
+                gain = int(sangvis_unit_exp(state, mid, u, mvp, times=times) * rate)
+                took = max(0, min(gain, cap - have))
+                over += gain - took
+                have += took
                 u["sangvis_exp"] = str(have)
                 u["sangvis_level"] = str(max([lv for lv, need in levels.items() if have >= need] or [1]))
             out.append({"crew_type": kind, "xx_with_user_id": str(u["id"]), "after_exp": str(have)})
@@ -3361,7 +3793,7 @@ def _crew_exp(state, m, vid, won, mvp=None):
             if q is None:
                 continue
             if won:
-                gain = int(battle_exp(mid) * HOC_CREW_SHARE * rate
+                gain = int(battle_exp(mid) * times * HOC_CREW_SHARE * rate
                            * _level_penalty(q.get("squad_level") or 1, _expect_level(mid)))
                 cap = max(e for _, e in squads._exp_table())
                 have = int(q.get("squad_exp") or 0)
@@ -3380,36 +3812,36 @@ def _game_pct(key, default=100):
         return default / 100
 
 
-def _vehicle_exp(state, m, vid, won):
+def _vehicle_exp(state, m, vid, won, times=1):
     """The vehicle's own exp for a battle or long-range shot: the map's battle exp (player report; game_config
-    vehicle_battle_exp_M1 100 %) * its exp_buff, up to vehicle_max_exp (or what it already has, if more:
-    the 11-09 log's vehicle stood at 210100 over the listed 209500). What the cap leaves goes to free
-    exp, as for dolls (player report; with HOC_CREW_SHARE this gives the recorded 960 on 128).
-    Returns (vehicle_battle_exp, overflow)."""
+    vehicle_battle_exp_M1 100 %) * its exp_buff, up to vehicle_max_exp. after_exp isn't cut at the cap, and
+    the exp past it doesn't go to free exp (recorded on every vehicle battle of the map logs: 209500 + 530
+    on 107, free_exp 1590 = its one capped doll's). Returns vehicle_battle_exp."""
     veh = workshop._find(state.get("vehicle_with_user_info"), vid)
     if veh is None:
-        return {"vehicle_with_user_id": str(vid), "after_exp": 0}, 0
+        return {"vehicle_with_user_id": str(vid), "after_exp": 0}
     have = int(veh.get("exp") or 0)
-    gain = int(battle_exp(m["mission_id"]) * _game_pct("vehicle_battle_exp_M1") * _exp_rate(m, "vehicle", vid)) if won else 0
+    gain = int(battle_exp(m["mission_id"]) * times * _game_pct("vehicle_battle_exp_M1") * _exp_rate(m, "vehicle", vid)) if won else 0
     cap = max(have, int(squads._config().get("vehicle_max_exp") or have + gain))
     veh["exp"] = str(min(cap, have + gain))
-    return {"vehicle_with_user_id": str(veh["id"]), "after_exp": int(veh["exp"])}, have + gain - int(veh["exp"])
+    return {"vehicle_with_user_id": str(veh["id"]), "after_exp": have + gain}
 
 
-def sangvis_unit_exp(state, mid, unit, mvp=None, leader=False):
-    """A Coalition unit's exp for a won battle: base * LEADER_EXP for the echelon's first slot
-    (INFERRED: the leader, info "1") * MVP_EXP for the MVP, truncated, * the outfit bonus, * the
-    level penalty; 10 once the penalty takes it all (as for dolls)."""
-    exp = battle_exp(mid) * (LEADER_EXP if leader else 1)
+def sangvis_unit_exp(state, mid, unit, mvp=None, leader=False, times=1):
+    """A Coalition unit's exp for a won battle: base * LEADER_EXP for the echelon's first slot (the
+    leader, info "1") * MVP_EXP for the MVP * times (_exp_times) * the outfit bonus * the level penalty,
+    truncated once; 10 once the penalty takes it all (as for dolls). Fits the free exp of all 492 recorded
+    battles of capped echelons but one."""
+    exp = battle_exp(mid) * (LEADER_EXP if leader else 1) * times
     if mvp is not None and str(mvp) == str(unit.get("id")):
         exp *= MVP_EXP
-    exp = int(exp) * (1 + outfit_bonus(state, "battle_gun_exp_up") / 100)
+    exp *= 1 + outfit_bonus(state, "battle_gun_exp_up") / 100
     penalty = _level_penalty(unit.get("sangvis_level") or 1, _expect_level(mid))
     return int(exp * penalty) if penalty > 0 else 10
 
 
-def commander_exp(state, mid, clear=False):
-    base = int(_missions().get(mid, {}).get("exp_parameter") or 0) * (2 if clear else 1)
+def commander_exp(state, mid, clear=False, times=1):
+    base = int(_missions().get(mid, {}).get("exp_parameter") or 0) * (2 if clear else 1) * times
     return int(base * (1 + outfit_bonus(state, "battle_commander_exp_up") / 100))
 
 
@@ -3494,7 +3926,19 @@ def battle_finish(state, body, rng=random):
     """A battle the client fought: our attack (after teamMove) or an enemy's attack on an
     echelon (from startEnemyTurn's enemy_move)."""
     m = _mission(state)
-    body = body or {}
+    reply = _battle_finish(state, body or {}, rng)
+    if m is None or not isinstance(reply, dict) or state.get("_mission") is not m:
+        return reply
+    # recorded: every fight result carries the buffs, the used-up ones gone; the client keeps it
+    # (MissionAction.battleMissionSkillJson) and loads them when the map is back (DeploymentController$$InitField).
+    # Phantom Stance stayed on the Architect after the fight it walked into (player report)
+    _spent_buffs(m)
+    _gone_buffs(m)
+    return _reveal(state, m, _effect_keys(m, reply))
+
+
+def _battle_finish(state, body, rng):
+    m = _mission(state)
     if m is None:
         return None
     spot = _spot_of(m, body.get("spot_id"))
@@ -3510,8 +3954,8 @@ def battle_finish(state, body, rng=random):
     friend = pending.get("friend") or (_friend_on(m, body.get("spot_id")) if attack is not None else None)
     if friend:
         return _friend_battle_end(state, m, body, spot, pending, attack, friend, won, rng)
-    if kind == "gun" and team == "0":
-        # no echelon of ours there: an allied force's battle (its own dolls in "guns")
+    if kind == "gun" and team == "0" or (attack or {}).get("force"):
+        # no echelon of ours there: an allied force's battle (its own units in the body)
         return _ally_battle_end(state, m, body, spot, attack, won, rng)
     guns = [g for g in body.get({"gun": "guns", "sangvis": "sangvises"}.get(kind, "vehicles")) or [] if isinstance(g, dict)]
     rank = _battle_rank(state, body, kind, won) if kind != "vehicle" else (RANK_S if won else RANK_LOST)
@@ -3532,10 +3976,11 @@ def battle_finish(state, body, rng=random):
     m["gun_die"] = m.get("gun_die", 0) + dead
     wiped = bool(guns) and dead == len(guns)
     gun_exp, favor, over, for_fairy = [], {}, 0, 0
+    times = _exp_times(m, _spot_of(m, attack["from"]) if attack is not None else spot)
     for g in state.get("gun_with_user_info", []) if kind == "gun" else []:
         if str(g.get("team_id")) != team:
             continue
-        exp = int(doll_battle_exp(state, m["mission_id"], g, body.get("mvp")) * _exp_rate(m, "team", team)) if won else 0
+        exp = int(doll_battle_exp(state, m["mission_id"], g, body.get("mvp"), times) * _exp_rate(m, "team", team)) if won else 0
         for_fairy += exp // OATH_MOD_EXP if _oath_mod(g) else exp
         past_cap = add_gun_exp(g, exp) if exp else 0
         over += past_cap
@@ -3546,7 +3991,7 @@ def battle_finish(state, body, rng=random):
         after = max(before, min(cap, before + (FAVOR_PER_WIN if won else 0)))
         g["favor"] = str(after)
         favor[str(g["id"])] = after - before
-    user_exp = commander_exp(state, m["mission_id"]) if won else 0
+    user_exp = commander_exp(state, m["mission_id"], times=times) if won else 0
     _add(state["user_info"], "experience", user_exp)
     if won:
         quests.record(state, "win_normal")
@@ -3574,14 +4019,12 @@ def battle_finish(state, body, rng=random):
     if support is not None:
         reply["squad_resource"] = support
     if kind == "sangvis" and _own_sangvis(fighter):
-        reply["sangvis_battle_exp"] = _sangvis_exp(state, m["mission_id"], fighter, body.get("mvp"), won)
+        reply["sangvis_battle_exp"], past = _sangvis_exp(state, m["mission_id"], fighter, body.get("mvp"), won, times)
+        reply["free_exp"] += add_free_exp(state, past)
     if kind == "vehicle" and fighter != "0":
-        # recorded on 128 (vehicleBattleFinish): vehicle_battle_exp and the crew's exp. The vehicle's
-        # own exp isn't worked out (it stayed at 210100 with free_exp 960; left unchanged here)
-        crew, crew_over = _crew_exp(state, m, fighter, won, body.get("mvp"))
-        reply["vehicle_battle_exp"], veh_over = _vehicle_exp(state, m, fighter, won)
-        reply["crew_exp"] = crew
-        reply["free_exp"] += add_free_exp(state, crew_over + veh_over)
+        reply["crew_exp"], past = _crew_exp(state, m, fighter, won, body.get("mvp"), times)
+        reply["vehicle_battle_exp"] = _vehicle_exp(state, m, fighter, won, times)
+        reply["free_exp"] += add_free_exp(state, past)
     if spot is None:
         return reply
     foe = _spot_of(m, attack["from"]) if attack is not None else spot
@@ -3598,9 +4041,15 @@ def battle_finish(state, body, rng=random):
             if m["sangvis_pos"].pop(spot["sangvis_team_id"], None) is not None:
                 _echelon_out(m, spot, lost=True)
             spot["sangvis_team_id"] = "0"
+        elif kind == "vehicle":
+            if m["vehicle_pos"].pop(str(spot["vehicle_with_user_id"]), None) is not None:
+                _echelon_out(m, spot, lost=True, vehicle=True)
+            spot["vehicle_with_user_id"] = 0
         elif wiped or kind == "gun":
             _remove_team(m, team)           # dolls still alive retreated: the client takes the echelon off the map
             _echelon_out(m, spot, lost=True)
+        if not won:
+            _attacker_takes(state, m, enemy_spot, spot)
         reply = _check_loss(state, m, reply)
         return reply if "mission_lose_result" in reply else _check_win(state, m, reply)
     if kind == "sangvis":
@@ -3618,6 +4067,15 @@ def battle_finish(state, body, rng=random):
     _remove_team(m, team)
     _echelon_out(m, spot, lost=True)
     return _check_loss(state, m, reply)
+
+
+def _attacker_takes(state, m, src, dst):
+    """An enemy whose attack won stands on the node it attacked (recorded live, 18 of 18: 107, 127, 10121, 10357 ...).
+    Left on its old node, the client had a second one there (Last Rain in the World EX's 13050, player report)."""
+    if src is None or dst is None or src is dst or str(src["enemy_instance_id"]) == "0" or str(dst["enemy_instance_id"]) != "0":
+        return
+    _hocs_lost(state, m, dst)
+    _move_enemy(src, dst)
 
 
 def _battle_rank(state, body, kind, won):
@@ -3684,7 +4142,7 @@ def _ally_battle_end(state, m, body, spot, attack, won, rng):
                 _ally_left(reply, a["ally_team_id"])        # recorded (11341: ["580901"])
             _remove_ally(m, str(iid))
         if (attack or {}).get("force") and enemy_spot is not spot and int(enemy_spot.get("enemy_team_id") or 0)                 and not int(spot.get("enemy_team_id") or 0):
-            # the enemy that beat a force the player moves stands on its spot (1001-EX, recorded:
+            # the enemy that beat a friendly force stands on its spot (1001-EX, recorded:
             # endEnemyTurn showed 483904 on 74547 and took it)
             _move_enemy(enemy_spot, spot)
     reply = _check_loss(state, m, _effect_keys(m, reply))
@@ -3720,7 +4178,7 @@ def _sangvis_battle_end(state, m, reply, spot, pending, won, wiped):
 def _unit_battle_end(state, m, reply, spot, pending, won, wiped, pos_key, field):
     """A Coalition echelon's or vehicle's attack is over: it holds the spot, or leaves the map
     (a Coalition echelon that retreated, like a doll echelon) or falls back (a vehicle still running)."""
-    team = str(pending.get("team"))
+    team = str(pending.get("team") or spot[field])      # no pending attack: a force stepped onto it
     if won:
         _defeat_on_spot(state, m, spot, reply)
         return _check_win(state, m, reply)
@@ -3766,6 +4224,14 @@ def _buildings_hold(m, kind, args):
     return False
 
 
+def _working_mark(m, spot, building_id):
+    """The building's working_special_spot is on its node, or it needs none. Its mission_skill is cast only then
+    (recorded at startMission and startTurn: 85 of 85 with it, 0 of 3 without)."""
+    want = set(_ids(str(_buildings().get(int(building_id), {}).get("working_special_spot") or "").replace("|", ","))) - {0}
+    return not want or any(int(sp["spot"]) == int(spot) and int(sp["config"]) in want
+                           for sp in _effects(m)["specials"].values())
+
+
 def _working_buildings(m):
     """(spot, building_id) of each active building: defender above 0 and its working_special_spot
     on its spot (or none set)."""
@@ -3788,11 +4254,26 @@ def end_turn(state, body, rng=random):
     if (m.get("pending_battle") or {}).get("friend"):
         m.pop("pending_battle")         # a friend's attack the client never fought: it stays put
     reply = {"change_belong1": _capture_turn_end(m, BELONG_OURS, surround=False)}
+    before = {s["enemy_instance_id"] for s in _enemy_spots(m)}
+    forces = set(m.get("allies") or {})
+    for key, nodes in DIVISION_KEYS.get(int(m["mission_id"]), {}).items():
+        if _key_taken(m, key):
+            for n in nodes:
+                _queue_reveal(m, _open_area(m, n))
+    if is_night(m["mission_id"]):
+        # on a night map the client draws no enemy from endTurn (RequestEndAllFriendTurnHandle reads night_spots, not
+        # night_enemy): those an area brought in wait out the enemy turn, whose reply shows them where they stand
+        # (10609: 93093's patrol came on Springfield unseen, the user)
+        m["just_placed"] = sorted({s["enemy_instance_id"] for s in _enemy_spots(m)} - before)
+    if int(m["mission_id"]) in DIVISION_AREAS and is_night(m["mission_id"]) and state.get("_mission") is m:
+        _show_new(state, m, reply)
+    _flush_belong(m, reply, state)
     corridors = _corridor_wave(m, rng)
     if corridors:
         reply["fairy_skill_return"] = {"mission_hurt": [], "allyteam_summoner": corridors}
     _supply_line_score(m)
-    ally_stand_rules(m, ALLY_FRIENDLY, reply)
+    _count_line_turn(m)
+    ally_stand_rules(m, ALLY_FRIENDLY, reply, fresh=set(m.get("allies") or {}) - forces)
     quests.record(state, "map_capture", len(reply["change_belong1"]))
     m["worked"] = sorted(_working_buildings(m))      # active buildings, for 1207 / 1209
     if m.pop("resync", False):
@@ -3800,7 +4281,7 @@ def end_turn(state, body, rng=random):
         # if present (endTurn: DeploymentController$$RequestEndAllFriendTurnHandle ->
         # MissionAction$$CheckEnemyDataTemp), so it goes out only after a change no reply reported.
         reply["spot_act_info"] = _hidden_view(state, m)
-    return _check_win(state, m, _effect_keys(m, reply))
+    return _reveal(state, m, _check_win(state, m, _effect_keys(m, reply)))
 
 
 def _myside_spots(m):
@@ -3808,10 +4289,68 @@ def _myside_spots(m):
     return {int(m["allies"][k]["spot"]) for k in _myside_units(m)}
 
 
+def _no_battle_damage(a):
+    """A force with ally_team.no_battle_damage 0-100 never fights (AllyTeam$$get_isCuiPi: anything but -1): a hostile unit
+    meeting it loses that much % of its max HP and the force is destroyed (Scarecrow's clone 3000601, 15). None: it
+    fights, or is the Commander (1000 and up, _commander_hit)."""
+    n = int(_ally_teams().get(int(a["ally_team_id"]), {}).get("no_battle_damage", -1))
+    return n if 0 <= n <= 100 else None
+
+
+def _force_targets(m):
+    """Spots of the friendly forces, which enemies go for as they do for echelons (player report). Recorded: 28 enemies
+    (Alert, Expand and others) stepped onto a force with ai 103 / 101, at night too (10071, 10077), and the client
+    fought it with the force's dolls (battleFinish); three onto Scarecrow's clone, without a battle."""
+    out = _myside_spots(m)
+    for a in (m.get("allies") or {}).values():
+        row = _ally_teams().get(int(a["ally_team_id"]), {})
+        units = a.get("guns") or str(row.get("guns") or "").strip("0, ") or str(row.get("sangvis") or "").strip("0, ")
+        if int(a.get("belong") or 0) == ALLY_FRIENDLY and (units or _no_battle_damage(a) is not None):
+            out.add(int(a["spot"]))
+    return out
+
+
+def _no_battle_force(m, spot_id):
+    """The friendly force on this spot that never fights, or None."""
+    for iid in (_spot_of(m, spot_id) or {}).get("ally_instance_ids") or []:
+        a = (m.get("allies") or {}).get(str(iid))
+        if a is not None and a["belong"] == ALLY_FRIENDLY and _no_battle_damage(a) is not None:
+            return str(iid)
+    return None
+
+
+def _force_destroyed(m, iid, spot_id, side, hp, boss_hp):
+    """A force that never fights is gone; what its meeting did goes out with _ally_battle_reply (recorded on 10078,
+    startEnemyTurn: {"6074": {"myside": {"903": 0}, "enemy": {"enemy_hp_percent": 0.85, "boss_hp": 39100}}}, the
+    force in died_this_section)."""
+    a = m["allies"][iid]
+    guns = a.get("guns") or _ids(str(_ally_teams().get(int(a["ally_team_id"]), {}).get("guns") or ""))
+    m.setdefault("no_battle", {})[str(spot_id)] = {"myside": {str(g): 0 for g in guns if int(g)},
+                                                   side: {"enemy_hp_percent": hp, "boss_hp": boss_hp}}
+    dead = m.setdefault("ally_fight_dead", [])
+    if a["ally_team_id"] not in dead:
+        dead.append(a["ally_team_id"])
+    _remove_ally(m, iid)
+
+
+def _enemy_meets_force(state, m, spot, iid):
+    """An enemy stepped onto a force that never fights: no battle, it stays on the node, hurt or dead."""
+    m.setdefault("met", {})[str(spot["enemy_instance_id"])] = _night_entry(spot, spot["spot_id"], spot["spot_id"])
+    was, cut = float(spot["enemy_hp_percent"] or 1), _no_battle_damage(m["allies"][iid]) / 100
+    left = round(max(0.0, was - cut), 4)
+    boss = round(int(spot["boss_hp"] or 0) * left / was) if was else 0
+    _force_destroyed(m, iid, spot["spot_id"], "enemy", left, boss)
+    if left > 0:
+        spot.update(enemy_hp_percent=str(left), boss_hp=str(boss))
+        return
+    m.setdefault("ally_fight_dead_enemy", []).append(str(spot["enemy_team_id"]))
+    _enemy_killed(m, spot, state, by="npc")
+
+
 def _enemy_targets(m):
-    """What enemies go for: our echelons and the forces the player moves (1001-EX, recorded: they
-    went for Helian's and the Griffin squads' spots in the server rooms, and fought them there)."""
-    return _echelon_spots(m) | _myside_spots(m) | _squad_spots(m)
+    """What enemies go for: our echelons and friendly forces (1001-EX, recorded: they went for
+    Helian's and the Griffin squads' spots in the server rooms, and fought them there)."""
+    return _echelon_spots(m) | _force_targets(m) | _squad_spots(m)
 
 
 def _squad_spots(m):
@@ -3843,7 +4382,24 @@ def _hocs_lost(state, m, spot):
     return lost
 
 
-def _enemy_step(m, inst, here, behaviour, para, blocked, rng):
+def _approach(mid, here, goals, blocked, walls):
+    """One step along the shortest way to the nearest goal, whoever stands further along it; None when no node closer
+    to it is free. blocked: the nodes it can't step onto now, walls: those never passable. Recorded: with other enemies
+    across every way, Attack enemies still stepped closer 190 times (Alert 39, Expand 60) and waited when the next node
+    was held (94); Attack ones never took a longer way round. 10100's one lane stood still (player report)."""
+    dist = _distances(mid, here, walls)
+    goals = {g for g in goals if g != here and g not in blocked and g in dist}
+    if not goals:
+        return None
+    best = min(dist[g] for g in goals)
+    near = {g for g in goals if dist[g] == best}
+    nxt = _step_toward(mid, here, near, walls | (blocked & set(_links(mid).get(here, ()))))
+    if nxt is None or nxt not in near and min(_distances(mid, nxt, walls).get(g, best) for g in near) >= best:
+        return None
+    return nxt
+
+
+def _enemy_step(m, inst, here, behaviour, para, blocked, rng, walls=frozenset()):
     """The spot an enemy steps to this turn (an echelon's spot means an attack), or None."""
     mid, ours = m["mission_id"], _enemy_targets(m)
     links = [n for n in _links(mid).get(here, []) if n not in blocked]
@@ -3852,21 +4408,22 @@ def _enemy_step(m, inst, here, behaviour, para, blocked, rng):
         return rng.choice(links) if links else None
     if behaviour == ATTACK:
         hqs = {int(s["spot_id"]) for s in _hq_spots(m) if s["belong"] == BELONG_OURS}
-        return _step_toward(mid, here, hqs or ours, blocked)
+        return _approach(mid, here, hqs or ours, blocked, walls)
     if behaviour == ALERT:
         # the closest echelon in detection range; a tie between echelons is broken at random
         reach = (_ids(para.split("|")[0]) or [1])[0]
-        dist = _distances(mid, here, blocked)
-        seen = sorted(s for s in ours if dist.get(s, reach + 1) <= reach)
+        dist = _distances(mid, here, walls)
+        seen = sorted(s for s in ours - blocked if dist.get(s, reach + 1) <= reach)
         if not seen:
             return None
         nearest = [s for s in seen if dist[s] == min(dist[x] for x in seen)]
-        return _step_toward(mid, here, {rng.choice(nearest)}, blocked)
+        goal = {rng.choice(nearest)}
+        return _approach(mid, here, goal, blocked, walls) or _step_toward(mid, here, goal, blocked)
     if behaviour == EXPAND:
         if _spot_of(m, here)["belong"] != BELONG_ENEMY:
             return None         # hold until this spot turns ours at the end of the turn
         griffin = {int(s["spot_id"]) for s in m["spots"] if s["belong"] == BELONG_OURS}
-        nxt = _step_toward(mid, here, griffin, blocked)
+        nxt = _approach(mid, here, griffin, blocked, walls) or _step_toward(mid, here, griffin, blocked)
         if nxt is None:
             # no way to a node of ours: the nearest neutral one (player report: Mistbuster's heliport
             # prespawns and Narciss stood still, hemmed in by the enemies ahead of them)
@@ -3999,26 +4556,28 @@ def _enemy_steps_one(state, m, rng, spot, inst, skip, only, steps, moves, attack
         return None
     here = int(spot["spot_id"])
     behaviour, para = enemy_behaviour(m["mission_id"], spot["enemy_team_id"])
-    walled = {int(s["spot_id"]) for s in m["spots"] if _hidden(s)} if int(m["mission_id"]) in HIDDEN_WALLED else set()
-    if here in walled:
+    hidden = {int(s["spot_id"]) for s in m["spots"] if _hidden(s)}
+    if here in hidden and int(m["mission_id"]) in HIDDEN_WALLED:
         return None         # kept in until its node is revealed (HIDDEN_WALLED)
+    walls = _no_entry_spots(m) | hidden     # no enemy steps onto a hidden node, on any map (the user)
     blocked = (({int(s["spot_id"]) for s in _enemy_spots(m)} - {here}) | attacked
-               | (_ally_spots(m) - _myside_spots(m)) | _no_entry_spots(m) | walled)
+               | (_ally_spots(m) - _force_targets(m)) | walls)
     if inst not in tried:
         tried.add(inst)
         if only is not None and m.get("held", {}).get(inst):
             return None         # caught in a trap on its first step: it waits out the next turn
         if m.get("held", {}).pop(inst, None):
             return None         # caught in a trap last turn
-    nxt = _enemy_step(m, inst, here, behaviour, para, blocked, rng)
+    nxt = _enemy_step(m, inst, here, behaviour, para, blocked, rng, walls)
     if nxt is None or nxt in blocked:
         return False
     move = {"enemy_instance_id": int(inst), "squad_instance_id": 0, "from_spot_id": here,
             "to_spot_id": nxt, "hp_percent": float(spot["enemy_hp_percent"] or 1),
             "hostage_hp": 0, "hostage_id": 0}
     moves.append(move)
-    if nxt in _myside_spots(m) and nxt not in _echelon_spots(m):
-        # onto a force the player moves: the client fights it (battleFinish with the force's
+    prey = _no_battle_force(m, nxt) if nxt not in _echelon_spots(m) else None
+    if prey is None and nxt in _force_targets(m) and nxt not in _echelon_spots(m):
+        # onto a friendly force: the client fights it (battleFinish with the force's
         # dolls); the step counts on the spot's special spots at once (1001-EX: 482000's
         # move_count went to 1 and its 482010 came in startEnemyTurn, before the battle)
         attacked.add(nxt)
@@ -4033,11 +4592,6 @@ def _enemy_steps_one(state, m, rng, spot, inst, skip, only, steps, moves, attack
         m["enemy_attacks"][str(nxt)] = {"enemy_instance_id": inst, "from": spot["spot_id"]}
     else:
         _hocs_lost(state, m, _spot_of(m, nxt))
-        hp, held = _spring_traps(state, m, nxt, inst, spot["enemy_team_id"], move["hp_percent"])
-        move["hp_percent"] = hp
-        spot["enemy_hp_percent"] = str(hp)
-        if held:
-            m.setdefault("held", {})[inst] = True
         target = _spot_of(m, nxt)
         if str(target.get("hostage_id") or "0") != "0":
             # a hostage left alone dies when an enemy reaches it (recorded on map 126: the
@@ -4045,6 +4599,22 @@ def _enemy_steps_one(state, m, rng, spot, inst, skip, only, steps, moves, attack
             target.update(hostage_id="0", hostage_hp="0", hostage_max_hp="0")
             m["hostages_lost"] = int(m.get("hostages_lost") or 0) + 1
         _move_enemy(spot, target)       # enemies never knock buildings down by moving onto them (player report)
+        # traps go off with the enemy on their node; one used up by the step ends at endEnemyTurn (_end_deferred)
+        hp, held = _spring_traps(state, m, nxt, inst, target["enemy_team_id"], float(target["enemy_hp_percent"] or 1))
+        move["hp_percent"] = hp
+        if target["enemy_instance_id"] == inst:
+            target["enemy_hp_percent"] = str(hp)
+        if held:
+            m.setdefault("held", {})[inst] = True
+        if prey is not None:
+            _enemy_meets_force(state, m, target, prey)
+            if target["enemy_instance_id"] != inst:
+                steps[str(inst)] = STEP_DONE
+                return True
+        hops = _portal_hops(m, target, here, BELONG_ENEMY_INT, rng)
+        if hops:
+            _move_enemy(target, hops[-1][1])
+            m.setdefault("teleports", []).extend(_hop_entries(hops, TELEPORT_ENEMY, inst))
     steps[str(inst)] = steps.get(str(inst), 0) + 1
     if nxt in attacked:
         steps[str(inst)] = STEP_DONE        # fights where it stands: no further step this turn
@@ -4056,37 +4626,46 @@ def start_enemy_turn(state, body, rng=random):
     the live server used is unknown; the client only re-sorts moves for animation, by map
     position, in DeploymentController$$QueueDataSort). Stepping onto an echelon is an attack:
     the client fights it and reports it with battleFinish; the enemy stays where it was
-    until then."""
+    until then, and takes the node if it wins (_attacker_takes)."""
     m = _mission(state)
     if m is None:
         return None
     surrounded = _enemy_surround(m)
+    used = _building_user_skills(state, m)
     # reinforcements first, so the moves go round them (the AI here only approximates the live one;
     # recorded on 11374: 9584211 appeared on 95551 / 95553 in enemy turn 1 and first moved in turn 2)
     grow = _spawn(m, rng)
     # new enemies move in the turn they appear (player report: true on every map); the client reads
     # grow_enemy before enemy_move (RequestStartEnemyTurnHandle), so they can move in the same reply
     m["enemy_steps"] = {}
-    moves = _step_enemies(state, m, rng, set())
+    placed = set(m.pop("just_placed", None) or ())
+    moves = _step_enemies(state, m, rng, set(placed))
     for mv in moves:
         _count_move(m, "enemy", mv["enemy_instance_id"])
         _note_moved(m, MOVED_ENEMY, mv["enemy_instance_id"])
     if is_night(m["mission_id"]):
         # the client takes night moves from night_enemy, and only the ones in sight
         night, grow = _night_moves(state, m, moves, grow)
+        seen = visible_spots(state, m)
+        for s in _enemy_spots(m):
+            if s["enemy_instance_id"] in placed and int(s["spot_id"]) in seen:
+                night.append(_night_entry(s, s["spot_id"], s["spot_id"]))     # just placed (end_turn): "it is here"
+                m.setdefault("known", {})[s["enemy_instance_id"]] = int(s["spot_id"])
         reply = {"type5_score": 0, "enemy_move": [], "night_enemy": night}
         _enemy_instances(m, reply, {e["enemy_instance_id"] for e in night + grow})
     else:
         reply = {"type5_score": 0, "enemy_move": moves}
     if grow:
         reply["grow_enemy"] = grow
+    forces = _force_teams(m)
     ally_moves = _move_allies(m, ALLY_ENEMY_SIDE, rng, state)
     m["ally_steps"] = {str(mv["ally_instance_id"]): 1 for mv in ally_moves}
     if ally_moves:
         reply["ally_move"] = ally_moves
+        _night_force_moves(state, m, reply, forces)
     _ally_battle_reply(m, reply)
     old = set(m.get("allies") or {})
-    casts = _building_turn_skills(state, m, BELONG_ENEMY_INT)
+    casts = used + _building_turn_skills(state, m, BELONG_ENEMY_INT)
     for iid in set(m.get("allies") or {}) - old:
         m["ally_steps"][iid] = STEP_DONE        # summoned this turn: no step yet
     _spent_buffs(m)
@@ -4162,8 +4741,8 @@ def _live_spawn_rules(mid):
 # place), so every enemy-held heliport, and every spawn-point special spot, may grow an enemy at
 # the start of each enemy turn, every turn it is empty (FALLBACK_SPAWN_CHANCE 100, the rule reported by players;
 # no live rate is recorded). The
-# team: one recorded spawning there, else one of the map's starting enemy teams (not a boss), in
-# proportion. A map with recorded spawns uses them up to the last enemy turn a recorded run
+# team: one recorded spawning there, else one of the map's pool (_map_enemy_pool: GFLMaps' suspected
+# spawns, else its starting teams; never garrison, boss or dangerous-marked teams). A map with recorded spawns uses them up to the last enemy turn a recorded run
 # reached, and these after; a mod's own spawn list (even an empty one) replaces both.
 FALLBACK_SPAWN_CHANCE = 100
 
@@ -4177,13 +4756,66 @@ def _live_spawn_seen(mid):
     return seen
 
 
+DANGER_MARK = 1     # enemy_team.enemy_type_display, a "," list: 1 the "dangerous" mark (EnemyTeamInfo.showHardDefeat)
+
+
+def _special_team(team):
+    """A boss team (its leader is a boss type) or one the map marks as dangerous."""
+    row = _enemy_teams().get(int(team)) or {}
+    if DANGER_MARK in _ids(str(row.get("enemy_type_display") or "")):
+        return True
+    return int((_enemy_types().get(int(row.get("enemy_leader") or 0)) or {}).get("type") or 0) == ENEMY_BOSS
+
+
+def _garrison_team(team):
+    row = _enemy_teams().get(int(team)) or {}
+    return int(row.get("ai") or 0) == 0 and str(row.get("if_stay") or "0") == "1"
+
+
+@lru_cache(maxsize=1)
+def _suspected_spawns():
+    """{mission: [enemy team ids]} as GFLMaps lists a map's "suspected spawns" (tools/gflmaps/main.js
+    calculateSuspectedSpawns): teams on no node (an allied force's node counts its enemy_team_id),
+    listed in enemy_team after a team the map places first, skipping its id ranges 700000-769999,
+    770100-819999, 1000110-1000149 and from 1051100 below 1200000. Not its per-map hand-made lists."""
+    first = {}
+    for r in stc.table("spot"):
+        team = int(r.get("enemy_team_id") or 0)
+        if int(r.get("ally_team_id") or 0):
+            team = int((_ally_teams().get(int(r["ally_team_id"])) or {}).get("enemy_team_id") or 0)
+        if team and team not in first:
+            first[team] = int(r["mission_id"])
+    out, last = {}, None
+    for r in stc.table("enemy_team"):
+        tid = int(r["id"])
+        if 700000 <= tid < 770000 or 770099 < tid < 820000 or 1000110 <= tid < 1000150:
+            continue
+        if tid in first:
+            last = first[tid]
+        elif last and (tid < 1051100 or tid >= 1200000):
+            out.setdefault(last, []).append(tid)
+    return out
+
+
 @lru_cache(maxsize=None)
 def _map_enemy_pool(mid):
+    # As GFLMaps' suspected spawns, else the teams the map starts with; never a garrison team, the
+    # map's boss, its dangerous-marked teams or an allied force's betrayal form: only a recording or
+    # a spawn table spawns those (player reports, 2026-12-11: Pioneer EX grew Garrison teams on its
+    # heliports)
     bosses = _boss_teams(mid)
-    pool = {}
+    betrayed = {t for r in _spots_by_mission().get(mid, []) if int(r.get("ally_team_id") or 0)
+                for t in _ids(str((_ally_teams().get(int(r["ally_team_id"])) or {}).get("betray_result_enemy") or ""))}
+
+    def fits(team):
+        return (team in _enemy_teams() and team not in bosses and team not in betrayed
+                and not _special_team(team) and not _garrison_team(team))
+    pool = {t: 1 for t in _suspected_spawns().get(int(mid), []) if fits(t)}
+    if pool:
+        return pool
     for r in _spots_by_mission().get(mid, []):
         team = int(r.get("enemy_team_id") or 0)
-        if team and team in _enemy_teams() and team not in bosses:
+        if team and fits(team):
             pool[team] = pool.get(team, 0) + 1
     return pool
 
@@ -4193,8 +4825,7 @@ def _spawn_pool(mid, spot):
     for s_, _turn, team, n in _live_spawn_seen(mid).get("grow", []):
         if int(s_) == int(spot):
             seen[int(team)] = seen.get(int(team), 0) + n
-    # none seen there: every non-boss team that starts on the map, equally likely (player report; as
-    # GFLMaps lists a map's suspected spawns)
+    # none seen there: the map's pool (_map_enemy_pool: GFLMaps' suspected spawns, else its starting teams)
     pool = seen or {t: 1 for t in _map_enemy_pool(mid)}
     return [{"team": t, "weight": n} for t, n in sorted(pool.items())]
 
@@ -4422,6 +5053,8 @@ def _spawn(m, rng, at_start=False, avoid=(), our_turn=False):
         if not at_start:
             if heliport_closed(spot["spot_id"], turn):
                 continue
+            if _is_hq(m["mission_id"], spot["spot_id"]):
+                continue            # never on a Command Post, either side's (the player, 2026-12-10)
             first, last = int(rule.get("from_turn") or 1), int(rule.get("to_turn") or 0)
             every = max(1, int(rule.get("every") or 1))
             if turn < first or (last and turn > last) or (turn - first) % every:
@@ -4538,6 +5171,7 @@ def enemy_turn_move(state, body, rng=random):
     else:
         reply = {"type5_score": 0, "enemy_move": moves}
     if adue:
+        forces = _force_teams(m)
         ally_moves = _move_allies(m, ALLY_ENEMY_SIDE, rng, state, only=adue)
         stepped = {str(mv["ally_instance_id"]) for mv in ally_moves}
         for iid in adue:
@@ -4546,6 +5180,7 @@ def enemy_turn_move(state, body, rng=random):
                 _note_moved(m, MOVED_ALLY, iid, min(asteps[iid], 1 + aextra[iid]))
         if ally_moves:
             reply["ally_move"] = ally_moves
+            _night_force_moves(state, m, reply, forces)
         _ally_battle_reply(m, reply)
     _spent_buffs(m)
     return _effect_keys(m, reply)
@@ -4557,6 +5192,7 @@ def end_enemy_turn(state, body):
     if m is None:
         return None
     m["enemy_attacks"] = {}
+    ended = _end_deferred(state, m)
     reply = {"type5_score": 0, "change_belong": _capture_turn_end(m, BELONG_ENEMY, surround=False)}
     summoned = _turn_spot_trans(m)      # TURN_SPOT_TRANS
     if summoned:
@@ -4566,8 +5202,10 @@ def end_enemy_turn(state, body):
     ally_stand_rules(m, ALLY_ENEMY_SIDE, reply)
     if m.get("win_steps") is not None:
         reply["mission_win_step_control_ids"] = _steps_now(m)     # recorded (11355)
-    _flush_belong(m, reply)
-    return _reveal(state, m, _check_loss(state, m, reply))
+    if ended:
+        reply = _effect_keys(m, reply, force=True)
+    _flush_belong(m, reply, state)
+    return _night_belongs(m, _reveal(state, m, _check_loss(state, m, reply)))
 
 
 def start_turn(state, body, rng=random):
@@ -4577,11 +5215,15 @@ def start_turn(state, body, rng=random):
     m["turn"] = int(m["turn"]) + 1
     m["ap"] = _turn_ap(m)
     reply = {"type5_score": 0, "ap": m["ap"]}
+    # forces whose duration_end_turn is this turn go now, as the client drops them (Scarecrow's
+    # clone kept moving and capturing on maps without third-party turns, player report)
+    _expire_allies(m)
     _trigger(m, "turn", m["turn"])
     surrounded = _our_surround(m)
     if surrounded:
         reply["change_belong"] = surrounded
         quests.record(state, "map_capture", len(surrounded))
+    _steps_after(m, reply)
     _merge_ally(reply, ally_changes(m, ALLY_ON_TURN, m["turn"], reply))
     _turn_supply(state, m)
     changes = _move_rally(m, rng) + json.loads(_drop_crates(m, rng) or "[]")
@@ -4591,6 +5233,9 @@ def start_turn(state, body, rng=random):
     if summoned:
         reply["summon_ally"] = summoned
     reply.update(_turn_recovery(state, m))
+    refills = _vehicle_energy_turn(state, m)
+    if refills:
+        reply["vehicle_energy_change"] = refills
     reply.update(_kill_counts(m))
     _sandtable_turn(m)
     hurts = _expire_effects(state, m)
@@ -4611,8 +5256,10 @@ def start_turn(state, body, rng=random):
     _recorded_markers(m, "startTurn", rng)
     reply = _check_loss(state, m, _effect_keys(m, reply), turn_start=True)
     _queue_belong(m, _area_turn(m))             # AREA_MAPS: what opens this turn
-    _flush_belong(m, reply)
-    return _reveal(state, m, reply if "mission_lose_result" in reply else _check_win(state, m, reply))
+    if int(m["mission_id"]) in DIVISION_AREAS and is_night(m["mission_id"]) and state.get("_mission") is m:
+        _show_new(state, m, reply)      # patrols of an area a step opened (10609's ART-556 side: unseen, the user)
+    _flush_belong(m, reply, state)
+    return _night_belongs(m, _reveal(state, m, reply if "mission_lose_result" in reply else _check_win(state, m, reply)))
 
 
 def withdraw_team(state, body):
@@ -4627,7 +5274,8 @@ def withdraw_team(state, body):
         _repair_team(state, spot["team_id"])
         _remove_team(m, spot["team_id"])
         _echelon_out(m, spot)
-    return _check_loss(state, m, {"type5_score": 0})    # nothing new comes into sight
+        _gone_buffs(m)
+    return _reveal(state, m, _check_loss(state, m, {"type5_score": 0}))    # forgets what it alone saw
 
 
 # Supply on the map. The client keeps it itself and the server only follows (the live server sent
@@ -4754,6 +5402,26 @@ def _turn_supply(state, m):
         _spend(state, m, "squad", _squad_uid(m, inst), _cost("squad_mission_standby_cost", "0,1"))
     for vid in list(m.get("vehicle_pos") or {}):
         _spend(state, m, "vehicle", vid, _cost("vehicle_mission_standby_cost", "0,1"))
+
+
+def _vehicle_energy_turn(state, m):
+    """The start of our turn: each vehicle on the map tops its energy up to the full from its
+    reserve (energy_bak), as far as the reserve goes (player report: it didn't, 2026-12-11; ASSUMED
+    full, no config holds an amount). startTurn's vehicle_energy_change [{spot_id, energy,
+    energy_bak}] (MissionAction$$ReadVehicleResSupply, from DeploymentController$$RequestStartTurnHandle)."""
+    out = []
+    for vid, spot in (m.get("vehicle_pos") or {}).items():
+        veh = _res_record(state, "vehicle", vid)
+        if veh is None:
+            continue
+        top = vehicle_energy_caps(state, veh)[0]
+        energy, bak = int(veh.get("energy") or 0), int(veh.get("energy_bak") or 0)
+        add = max(0, min(top - energy, bak))
+        if not add:
+            continue
+        veh["energy"], veh["energy_bak"] = str(energy + add), str(bak - add)
+        out.append({"spot_id": int(spot), "energy": energy + add, "energy_bak": bak - add})
+    return out
 
 
 def _battle_supply(state, m, body, kind, unit):
@@ -4891,7 +5559,12 @@ def reinforce_team(state, body):
     if team not in m["teams"]:
         m["teams"].append(team)
     m["ap"] = max(0, int(m.get("ap") or 0) - 1)     # deploying costs 1 AP
-    return _reveal(state, m, {"ap": m["ap"], "type5_score": 0})
+    # the node's special spots act on it as on a unit moving in: 10611's radar 93217 gives its grenade buff (6430003)
+    # to an echelon deployed there (the user: one reinforced there and parachuted on had no grenades)
+    hurts = _enter_hazards(state, m, spot["spot_id"], ("team", team))
+    if hurts:
+        _effects(m).setdefault("pending_hurts", []).extend(hurts)
+    return _reveal(state, m, _effect_keys(m, {"ap": m["ap"], "type5_score": 0}))     # recorded: with the buffs
 
 
 # --- night maps -------------------------------------------------------------------------
@@ -4912,8 +5585,12 @@ def reinforce_team(state, body):
 # hp_percent (float), hostage_id, hostage_hp}; DeploymentController$$AnalysisNightEnemy).
 # In startEnemyTurn (playEnemyMove) an entry is a move from -> to, and the client creates the
 # enemy at from_spot_id if it has not seen it yet. Everywhere else only from == to entries are
-# used: "an enemy is here". The client has no message that removes an enemy it has seen, so a
-# seen enemy stays tracked (m["known"]: instance -> spot) and its moves are always reported.
+# used: "an enemy is here": it creates one on that spot unless that instance is there, and leaves any copy
+# it has elsewhere. So a seen enemy stays tracked (m["known"]: instance -> the spot the client has it on) and
+# its moves are always reported, out of sight too (Last Rain in the World EX: three Uhlans from one, two Annas).
+# Withdrawing or deploying deletes the drawn enemies on unlit nodes (DeploymentController$$ViewSummary with
+# clearEnemy, DeleteUnUseEnemys), so every reply but startEnemyTurn's lists all enemies in sight, fight results
+# too (recorded live on every night map).
 # The client looks each one up by instance id (DeploymentEnemyTeamController$$Init), and a miss
 # throws out of the whole reply handler, so every reply with new enemies also has
 # enemy_instance_info: an object, not a string (MissionAction$$ReadEnemyTeamData with readAction
@@ -4967,10 +5644,83 @@ def _friend_range(f):
     return HG_RANGE if any(types.get(int(g.get("gun_id") or 0)) == GUN_HG for g in guns) else 0
 
 
+@lru_cache(maxsize=1)
+def _night_vision_rows():
+    return ({int(r["id"]): int(r.get("night_vision") or 0) for r in stc.table("vehicle")},
+            {int(r["id"]): int(r.get("night_vision") or 0) for r in stc.table("squad")})
+
+
+def _vehicle_sight(state, vid):
+    veh = _res_record(state, "vehicle", vid) or {}
+    return _night_vision_rows()[0].get(int(veh.get("vehicle_id") or 0), 0)
+
+
+def _squad_sight(state, q):
+    rec = _res_record(state, "squad", q.get("squad")) or {}
+    return _night_vision_rows()[1].get(int(rec.get("squad_id") or 0), 0)
+
+
 def _lights(m):
     """Illumination still burning: [{"spot", "until"}] (lit while turn < until)."""
     m["lights"] = [l for l in m.get("lights", []) if int(m["turn"]) < int(l["until"])]
     return m["lights"]
+
+
+# Forces that see further than their guns give, by a night-view buff the server puts on them once on our side:
+# {ally team: (buff, the skill giving it, its source node)}. Dark Zone EX's Vector (SMG) sees 1 node around her in a live
+# recording (the user); nothing in the client's data gives it, and the client draws a night enemy only in the sight it
+# works out itself (guns, buffs' vision_buff), so it's the Division radar's 6430005 (vision 1, 99 turns), as from the
+# map's radar on 93217.
+ALLY_SIGHT_BUFFS = {43160002: (6430005, 6430030, 93217)}
+
+
+# Buffs a map's buildings give every unit we control, wherever it stands: the Division radars' grenades (6430003, from
+# 6430014 / 6430031), for echelons sent in or parachuted anywhere too (the user).
+MAP_WIDE_BUFFS = frozenset({6430003})
+
+
+def _map_wide_buffs(m, skip=()):
+    """MAP_WIDE_BUFFS from the map's buildings onto every unit we control that lacks it (not the forces in skip)."""
+    skills = _mission_skills()
+    found = {}
+    for sid, b in (m.get("buildings") or {}).items():
+        row = _buildings().get(int(b.get("building_id") or 0)) or {}
+        for sk in _ids(str(row.get("inherent_mission_skill") or "")) + _ids(str(row.get("active_mission_skill") or "")):
+            for buff in set(_counted((skills.get(sk) or {}).get("mission_buff_add"))) & MAP_WIDE_BUFFS:
+                found.setdefault(buff, (sk, int(sid)))
+    if not found:
+        return
+    units = ([("team", u) for u in m.get("team_pos") or {}] + [("sangvis", u) for u in m.get("sangvis_pos") or {}]
+             + [("vehicle", u) for u in m.get("vehicle_pos") or {}]
+             + [("ally", i) for i, a in (m.get("allies") or {}).items() if a["belong"] == ALLY_FRIENDLY and str(i) not in skip])
+    have = {(b["kind"], b["unit"], b["buff_id"]) for b in ((m.get("effects") or {}).get("buffs") or {}).values()}
+    for buff, (sk, sid) in found.items():
+        for kind, uid in units:
+            if (kind, str(uid), buff) not in have:
+                _give_buff(m, kind, uid, buff, {"skill": sk, "source_type": SOURCE_BUILDING, "source_value": sid})
+
+
+def _sight_buffs(m, skip=()):
+    """ALLY_SIGHT_BUFFS onto the forces on our side that lack theirs (not the forces in skip)."""
+    have = {(b["unit"], b["buff_id"]) for b in ((m.get("effects") or {}).get("buffs") or {}).values() if b["kind"] == "ally"}
+    for iid, a in (m.get("allies") or {}).items():
+        got = ALLY_SIGHT_BUFFS.get(int(a["ally_team_id"]))
+        if got and int(a.get("belong") or 0) == ALLY_FRIENDLY and (str(iid), got[0]) not in have and str(iid) not in skip:
+            _give_buff(m, "ally", iid, got[0], {"skill": got[1], "source_type": SOURCE_BUILDING, "source_value": got[2]})
+
+
+def _ally_sight(a):
+    """A friendly force sees as our echelons do (DeploymentAllyTeamController$$TeamSelfNightViewEffect; can_see_spots,
+    recorded 1413 times): its own spot, one further with a handgun or a Coalition team, a vehicle by its night_vision;
+    with the night view of its buffs on top (_buff_vision)."""
+    row = _ally_teams().get(a["ally_team_id"], {})
+    if a.get("sangvis") or str(row.get("sangvis") or "0").strip() not in ("", "0"):
+        return COALITION_RANGE
+    if str(row.get("vehicle") or "0") != "0":
+        return max(_night_vision_rows()[0].values(), default=0)     # every vehicle has the same
+    types, guns = _gun_types(), _ally_guns_table()
+    return HG_RANGE if any(types.get(int(guns.get(int(g), {}).get("gun_id") or 0)) == GUN_HG
+                           for g in a.get("guns") or _ids(row.get("guns"))) else 0
 
 
 def visible_spots(state, m):
@@ -4979,10 +5729,16 @@ def visible_spots(state, m):
     sources = [(int(s), _team_range(state, t)) for t, s in m["team_pos"].items()]
     sources += [(int(s), COALITION_RANGE) for s in m.get("sangvis_pos", {}).values()]
     sources += [(int(f["spot"]), _friend_range(f)) for f in (m.get("friends") or {}).values()]
+    # vehicles and HOCs see by their stc night_vision (DeploymentVehicleTeamController$$
+    # TeamSelfNightViewEffect: Vehicle.nightVision; 2 for every vehicle, 1 for every squad): a spawn two
+    # nodes from a tank stayed hidden (Pioneer EX 12906, player report 2026-12-11)
+    sources += [(int(s), _vehicle_sight(state, vid)) for vid, s in (m.get("vehicle_pos") or {}).items()]
+    sources += [(int(q["spot"]), _squad_sight(state, q)) for q in (m.get("squads") or {}).values() if q.get("spot")]
     radars = _radar_spots(mid)
     sources += [(int(s["spot_id"]), RADAR_RANGE) for s in m["spots"]
                 if int(s["spot_id"]) in radars and s["belong"] == BELONG_OURS]
     sources += [(int(l["spot"]), LIGHT_RANGE) for l in _lights(m)]
+    sources += [(int(a["spot"]), _ally_sight(a)) for a in (m.get("allies") or {}).values() if a["belong"] == ALLY_FRIENDLY]
     sources += _vision_sources(m) + _buff_vision(m)
     nbrs, seen = _neighbours(mid), set()
     for start, reach in sources:
@@ -4990,6 +5746,7 @@ def visible_spots(state, m):
         for _ in range(reach):
             ring |= {n for s in ring for n in nbrs.get(s, ())}
         seen |= ring
+    m["seen"] = sorted(seen)        # for replies built without the account (_flush_belong)
     return seen
 
 
@@ -5019,7 +5776,25 @@ def _hidden_view(state, m, with_known=False):
     except those already seen, whose moves the client keeps getting, as a resumed map needs them)."""
     if not is_night(m["mission_id"]):
         return _with_friends(m, m["spots"])
-    seen, known = visible_spots(state, m), m.setdefault("known", {})
+    return _night_view(m, visible_spots(state, m), with_known)
+
+
+def _drawn_view(m, shown):
+    """spot_act_info with the enemies on these spots, and those still where the client last drew them (known)."""
+    known, out = m.setdefault("known", {}), []
+    for s in m["spots"]:
+        inst, sid = str(s["enemy_instance_id"]), int(s["spot_id"])
+        if inst != "0":
+            if sid in shown or known.get(inst) == sid:
+                known[inst] = sid
+            else:
+                s = dict(s, **_NO_ENEMY)
+        out.append(s)
+    return _with_friends(m, out)
+
+
+def _night_view(m, seen, with_known=False):
+    known = m.setdefault("known", {})
     out = []
     for s in m["spots"]:
         if str(s["enemy_instance_id"]) != "0":
@@ -5033,8 +5808,22 @@ def _hidden_view(state, m, with_known=False):
     return _with_friends(m, out)
 
 
+def _night_belongs(m, reply):
+    """On night maps startTurn, endEnemyTurn and the third-party turn replies colour nodes only from night_spots
+    [{spot_id, belong}]: the handlers jump past change_belong (DeploymentController$$RequestEndEnemyTurnHandle,
+    RequestStartTurnHandle, AnalysisNightSpots). belong is read as a string (JsonData's explicit string; a number throws
+    and the handler stops: Fear of Public Speaking EX hung after turn 1). spot_trace.txt showed Pioneer EX's 12890 and
+    Fear of Public Speaking EX's surrounded 12971, sent only in change_belong, never applied (player reports)."""
+    if m is None or not isinstance(reply, dict) or not is_night(m["mission_id"]) or not isinstance(reply.get("change_belong"), dict):
+        return reply
+    listed = {str(x["spot_id"]) for x in reply.get("night_spots") or []}
+    reply.setdefault("night_spots", []).extend({"spot_id": str(k), "belong": str(int(v))}
+                                               for k, v in reply["change_belong"].items() if str(k) not in listed)
+    return reply
+
+
 def _reveal(state, m, reply):
-    """Add night_enemy entries for enemies that just came into sight (night maps only), and the
+    """Add night_enemy entries for the enemies in sight (night maps only), and the
     map item totals (trigger_para) to any reply that lacks them."""
     if m is not None and isinstance(reply, dict) and "trigger_para" not in reply and m.get("items"):
         reply["trigger_para"] = _trigger_para(m)
@@ -5044,15 +5833,91 @@ def _reveal(state, m, reply):
     alive = {s["enemy_instance_id"] for s in _enemy_spots(m)}
     for inst in [i for i in known if i not in alive]:
         del known[inst]
-    found = []
+    # every enemy in sight, in every reply, as recorded live: the client may have deleted one it was sent (Fear of
+    # Public Speaking EX: the echelon on 12970 withdrawn, a vehicle deployed there, the enemy on 12995 not drawn but
+    # fought), and one it still has is left alone. One whose attack isn't fought yet is listed on the attacked node
+    # (recorded on 10071).
+    target = {str(a["enemy_instance_id"]): int(to) for to, a in (m.get("enemy_attacks") or {}).items()}
+    found, listed = [], {(str(e["enemy_instance_id"]), int(e["to_spot_id"])) for e in reply.get("night_enemy") or []}
     for s in _enemy_spots(m):
-        sid = int(s["spot_id"])
-        if sid in seen and known.get(s["enemy_instance_id"]) != sid:
+        inst = s["enemy_instance_id"]
+        sid = target.get(str(inst), int(s["spot_id"]))
+        if sid in seen and (str(inst), sid) not in listed:     # _show_new may have listed it already
             found.append(_night_entry(s, sid, sid))
-            known[s["enemy_instance_id"]] = sid
+            known[inst] = sid
     if found:
         reply.setdefault("night_enemy", []).extend(found)
         _enemy_instances(m, reply, {e["enemy_instance_id"] for e in found})
+    _night_allies(state, m, reply, seen)
+    return reply
+
+
+def _night_allies(state, m, reply, seen=None):
+    """night_ally entries ({from_spot_id, to_spot_id, ally_instance_id, ally_team_id}, from == to: "this force is
+    here"; DeploymentController$$AnalysisNightEnemy), in every reply as recorded live: our side's forces always,
+    others in sight. Without one the client drew no hostile force at night (Adolescence EX's 321003 on 12875, player
+    report 2026-12-11); one it already has there is left alone. A force seen once stays in known_allies, so its moves
+    out of sight are sent too (_night_force_moves) and no copy stays behind, as for enemies."""
+    seen = visible_spots(state, m) if seen is None else seen
+    known = m.setdefault("known_allies", {})
+    listed = {str(e["ally_instance_id"]) for e in reply.get("night_ally") or []}      # those that moved
+    found = []
+    for iid, a in (m.get("allies") or {}).items():
+        sid, ours = int(a["spot"]), int(a.get("belong") or 0) == ALLY_FRIENDLY
+        if a.get("myside") or not ours and sid not in seen:
+            continue
+        known[str(iid)] = sid
+        if str(iid) not in listed:
+            found.append({"from_spot_id": sid, "to_spot_id": sid, "ally_instance_id": int(iid),
+                          "ally_team_id": int(a["ally_team_id"])})
+    for iid in [i for i in known if i not in (m.get("allies") or {})]:
+        del known[iid]
+    if found:
+        reply.setdefault("night_ally", []).extend(found)
+    _force_info(m, reply)
+
+
+def _force_info(m, reply):
+    """ally_instance_info for every force in night_ally, as in all 1,061 recorded replies that list one. The client
+    reads night_ally before anything else of the reply, fairy_skill_return's allyteam_summoner included, and fails on a
+    force it doesn't have (DeploymentController$$AnalysisNightEnemy): Scarecrow's clone was never drawn at night."""
+    info = reply.get("ally_instance_info")
+    info = reply["ally_instance_info"] = dict(info) if isinstance(info, dict) else {}
+    for e in reply.get("night_ally") or []:
+        iid = str(e["ally_instance_id"])
+        if iid in (m.get("allies") or {}):
+            info.setdefault(iid, _ally_json(m, m["allies"][iid]))
+    if not info:
+        del reply["ally_instance_info"]
+
+
+def _force_teams(m):
+    """{instance: (ally team, side)}, taken before forces move: one that dies on the way is still reported."""
+    return {str(i): (int(a["ally_team_id"]), int(a["belong"])) for i, a in (m.get("allies") or {}).items()}
+
+
+def _night_force_moves(state, m, reply, forces):
+    """On a night map the client skips ally_move and plays the forces' moves from night_ally, from != to
+    (DeploymentController$$RequestFriendAllyTeamTurnHandle; recorded: all 38 friendly and 37 other moves). Friendly
+    ones all go out, others when they start or end in sight or the client has the force. forces: _force_teams."""
+    moves = reply.get("ally_move")
+    if moves is None or not is_night(m["mission_id"]):
+        return reply
+    del reply["ally_move"]
+    seen, known = visible_spots(state, m), m.setdefault("known_allies", {})
+    shown = []
+    for mv in moves if isinstance(moves, list) else [moves]:
+        iid = str(mv["ally_instance_id"])
+        team, side = forces[iid]
+        if side != ALLY_FRIENDLY:
+            frm, to = int(mv["from_spot_id"]), int(mv["to_spot_id"])
+            if frm not in seen and to not in seen and iid not in known:
+                continue
+            known[iid] = to
+        shown.append(dict(mv, ally_team_id=team))
+    if shown:
+        reply["night_ally"] = shown + list(reply.get("night_ally") or [])
+        _force_info(m, reply)
     return reply
 
 
@@ -5061,15 +5926,17 @@ def _night_moves(state, m, moves, grow):
     or one stepping into sight or onto an echelon) as night_enemy entries, and the spawns in
     sight. Called after the moves were applied."""
     seen, known = visible_spots(state, m), m.setdefault("known", {})
-    ours = _echelon_spots(m)
+    attacks = m.get("enemy_attacks") or {}
     shown = []
     for mv in moves:
         inst, frm, to = str(mv["enemy_instance_id"]), mv["from_spot_id"], mv["to_spot_id"]
-        attack = to in ours
-        if inst not in known and to not in seen and not attack:
+        attack = str((attacks.get(str(to)) or {}).get("enemy_instance_id")) == inst
+        met = (m.get("met") or {}).get(inst)        # its HP before a meeting without a battle, as recorded
+        if inst not in known and to not in seen and not attack and not met:
             continue
-        shown.append(_night_entry(_spot_of(m, frm if attack else to), frm, to))
-        known[inst] = frm if attack else to     # an attacker stays put until battleFinish
+        shown.append(dict(met, from_spot_id=int(frm), to_spot_id=int(to)) if met
+                     else _night_entry(_spot_of(m, frm if attack else to), frm, to))
+        known[inst] = to
     grow = [g for g in grow if g["spot_id"] in seen]
     for g in grow:
         known[str(g["enemy_instance_id"])] = g["spot_id"]
@@ -5100,6 +5967,17 @@ def fairy_skill_perform(state, body):
             if hurts:
                 _effects(m).setdefault("pending_hurts", []).extend(hurts)
     reply = _cast_skill(state, m, cfg, SOURCE_FAIRY, team, targets, ("team", str(team)))
+    if int(cfg.get("is_airborne") or 0) and targets and str(m["team_pos"].get(str(team))) == str(targets[0]):
+        # as recorded on every live drop (singu ch2, ct ch3): the landing as a fairy_effect, and on a night map every
+        # node's belong, from which the client works out its sight again. Without them an enemy next to the landing
+        # was drawn only in part until the echelon moved (Dark Zone EX, the user).
+        buff = int(cfg.get("airborne_mission_buff_config_id") or 0)
+        ret = reply.setdefault("fairy_skill_return", {"mission_hurt": [], "allyteam_summoner": []})
+        ret.setdefault("fairy_effect", {}).update(_effect_entries(m, [{
+            "origin_key": 0, "origin_spot": int(body.get("fairy_spot") or 0), "origin_type": EFFECT_FROM_FAIRY,
+            "origin_stc_id": str(cfg["id"]), "aim_spot": int(targets[0]), "aim_type": EFFECT_ON_UNIT, "aim_stc_id": str(buff)}]))
+        if is_night(m["mission_id"]):
+            reply["night_spots"] = [{"spot_id": s["spot_id"], "belong": s["belong"]} for s in m["spots"]]
     return _reveal(state, m, reply)
 
 
@@ -5133,8 +6011,8 @@ def sangvis_move(state, body):
         return None
     team = str(body.get("person_id") or 0)
     src = _spot_of(m, body.get("from_spot_id"))
-    if _swap(m, src, dst, "sangvis", team):
-        return _reveal(state, m, {"ap": int(m.get("ap") or 0), "type5_score": 0})
+    if _swap(m, src, dst, "sangvis", team) or _swap_mixed(state, m, src, dst, "sangvis", team, body):
+        return _reveal(state, m, _effect_keys(m, {"ap": int(m.get("ap") or 0), "type5_score": 0}))
     cost = _move_cost(m, "sangvis", team)
     _count_move(m, "sangvis", team, at=dst["spot_id"])
     if src is not None and src["sangvis_team_id"] == team:
@@ -5147,10 +6025,8 @@ def sangvis_move(state, body):
             src.update(hostage_id="0", hostage_hp="0", hostage_max_hp="0")
     dst["sangvis_team_id"] = team
     m.setdefault("sangvis_pos", {})[team] = dst["spot_id"]
-    if not _hostile_here(m, dst):
-        # recorded on map 126: a Coalition echelon's move onto an enemy (its attack) costs no AP;
-        # any other move costs 1
-        m["ap"] = max(0, int(m.get("ap") or 0) - cost)
+    # an attack costs the same as any move (recorded: 1 AP in all 188 without ExtraAp; 126's free one had it)
+    m["ap"] = max(0, int(m.get("ap") or 0) - cost)
     if _hostile_here(m, dst):
         # the client fights here and reports it with Mission/sangvisBattleFinish
         m["pending_battle"] = {"team": team, "spot": dst["spot_id"], "from": src["spot_id"] if src else "",
@@ -5158,7 +6034,7 @@ def sangvis_move(state, body):
         reply = {"ap": m["ap"], "type5_score": 0}
         for cond in (ALLY_ON_SPOT, ALLY_ON_ENTER):      # 105: onto 9278, before the fight (recorded)
             _merge_ally(reply, ally_changes(m, cond, dst["spot_id"], reply))
-        return _reveal(state, m, _with_steps(m, reply))
+        return _reveal(state, m, _effect_keys(m, reply))
     reply = _hazard_reply(state, m, dst["spot_id"], ("sangvis", team), {"ap": m["ap"], "type5_score": 0})
     for cond in (ALLY_ON_SPOT, ALLY_ON_ENTER):          # 10199: onto 10817 (recorded)
         _merge_ally(reply, ally_changes(m, cond, dst["spot_id"], reply))
@@ -5178,8 +6054,9 @@ def withdraw_sangvis(state, body):
     if m["sangvis_pos"].pop(spot["sangvis_team_id"], None) is not None:
         _repair_sangvis(state, spot["sangvis_team_id"])
         _echelon_out(m, spot)
+        _gone_buffs(m)
     spot["sangvis_team_id"] = "0"
-    return _check_loss(state, m, {"type5_score": 0})
+    return _reveal(state, m, _check_loss(state, m, {"type5_score": 0}))
 
 
 def reinforce_sangvis(state, body):
@@ -5198,8 +6075,8 @@ def reinforce_sangvis(state, body):
     reply = {"ap": m["ap"]}
     chips = _chip_skills(state, m, teams=[team])
     if chips:
-        reply = _effect_keys(m, _merge_replies(chips + [reply]))
-    return _reveal(state, m, reply)
+        reply = _merge_replies(chips + [reply])
+    return _reveal(state, m, _effect_keys(m, reply))
 
 
 def _fill_spot(state, m, spot):
@@ -5419,8 +6296,19 @@ def _door_wave(turn):
 # Vortex of Secrets 10520 (player report): the Battered Doll 9411217 (betray_number 92420) on X27 = 92421,
 # and the Fairy of the Lake 9411218 (betray_number 92589; leaves after an axe choice 9411239 /
 # 9411240 / 9411244) on 92598, the dead end past 92589, as 11497's Goddess of the Spring.
+# The Division's Urban Skirmishes 10613 (not recorded live; layout ASSUMED): the console 6430208 on 62468 offers
+# "Play as 416" 6430019 / "Play as Vector" 6430020, the betray_number of the agents' forces 6430001 (HK416Agent)
+# / 6430002 (VectorAgent): the pick brings that agent to our side with ai 20100 (moved by the player). The map is
+# won by beating 6431101 (VectorBoss) or 6431201 (HK416Boss), in the battle 2020DivisionSpecialLevel plays as the
+# agent. The stc leaves the four nodes past the console empty (62465-62466 and 62464-62467, belong 100): each
+# agent on the console's row (y 2400), the other agent's boss above her (y 1850; player report: 416's is Vector's
+# boss, above her). The pick shows only that pair (SKILL_HELIPORTS).
 EXTRA_ALLIES = {11497: [(600122, 6630002), (600299, 6630003)],
+                10613: [(62466, 6430001), (62467, 6430002)],
                 10520: [(92421, 9411217), (92598, 9411218)],
+                # The Division's 10609: Squad M870, Squad Springfield (the dead end only this version has) and
+                # ART-556 (M870 and Springfield next to their radars, as a live recording shows them; ART-556 on hers)
+                10609: [(93081, 43140001), (93312, 43140004), (93102, 43140003)],
                 10675: [(93707, 44440005), (93700, 44440006), (93701, 44440007), (93703, 44440008),
                         (93704, 44440009), (93692, 44440010), (93711, 44440011),
                         (93688, 44440012), (93689, 44440013)]}
@@ -5473,6 +6361,11 @@ def _taken(m):
     return _echelon_spots(m) | _ally_spots(m) | _squad_spots(m) | {int(x["spot_id"]) for x in _enemy_spots(m)}
 
 
+def _held_by_others(m, sid):
+    """An enemy or an allied force stands on the node."""
+    return int(sid) in _ally_spots(m) or int(sid) in {int(x["spot_id"]) for x in _enemy_spots(m)}
+
+
 def _corridor_markers(m):
     for marker, (spots, _, _) in SANDTABLE_CORRIDORS.items():
         for spot in spots:
@@ -5486,7 +6379,7 @@ def _corridor_wave(m, rng=random):
     out = []
     for marker, (spots, marked, after) in sorted(SANDTABLE_CORRIDORS.items()):
         skill = marked if int(m["turn"]) <= CORRIDOR_MARKED else after
-        teams = _ids(_mission_skills().get(skill, {}).get("allyteam_summoner"))
+        teams = _summon_teams(_mission_skills().get(skill, {}).get("allyteam_summoner"))
         for spot in spots:
             if not teams or spot in _taken(m):
                 continue
@@ -5610,15 +6503,20 @@ def _turn_recovery(state, m):
 # (2026-11-08): an echelon's teamMove onto 88845 with a portal on it answered spot_teleport_result
 # [{"from_spot_id": 88845, "to_spot_id": "88890", "target_type": 1, "target_id": "<team>"}] and its
 # next move started from 88890. Of two ways, one at random; an occupied one is skipped (player report).
-# Only echelons are sent through here (the only kind recorded).
+# The part before ":" is the sides it sends, by belong (1 ours, 2 the enemy, 0 neutral forces):
+# 10838's conveyors "74525||2:74527" carried enemies (startEnemyTurn, target_type 4, the enemy
+# instance) and no echelon; a hop leads on through the next portal in the same reply (recorded:
+# 74529 -> 74528 -> 74527 -> 74526 -> 74525 for one enemy). An allied force goes as target_type 3
+# with its ally_team id (MissionAction.TransTeamData$$CheckTeamBelong looks the id up in ally_team).
+# INFERRED for forces: VA-11's first map (10277) has the player's force reach the HQ only this way.
 # With no special spot ("92460||0,1,2:0", Vortex of Secrets' holes and lifts and some 30 other maps)
-# the way is always open. INFERRED from the stc's shapes: the part before ":" is the sides it sends
-# (1 ours; "2" alone, the enemy's ways, isn't used here), the list after it the spots a unit must
+# the way is always open. INFERRED from the stc's shapes: the list after ":" the spots a unit must
 # come from (0: any; No More Omens' 73498 "73497||1:73491,73505"), for always-open ways only; the far end's "0:<from>" is only
 # the way back's note. A spot holding special spot PORTAL_LOCK (1000001, Vortex of Secrets' lift
 # Y41 until the substation powers it: 9411209 takes it off) sends nobody, and a lift (building type
 # 22) only once ("this elevator can only be used once", the DR guide).
-TELEPORT_ECHELON = 1
+TELEPORT_ECHELON, TELEPORT_ALLY, TELEPORT_ENEMY = 1, 3, 4
+PORTAL_HOPS = 12
 PORTAL_LOCK = 1000001
 BUILDING_LIFT = 22
 
@@ -5639,14 +6537,14 @@ def _portals(mid):
     return out
 
 
-def _portal_exit(m, spot, rng=random, came_from=None):
-    """Where a unit reaching this spot is sent (an open portal), or None."""
+def _portal_exit(m, spot, rng=random, came_from=None, side=1):
+    """Where a unit of this side (belong) reaching this spot is sent (an open portal), or None."""
     rule = _portals(m["mission_id"]).get(int(spot["spot_id"]))
     if rule is None:
         return None
     to, needs, sides, froms = rule
     here = [sp["config"] for sp in (m.get("effects") or {}).get("specials", {}).values() if int(sp["spot"]) == int(spot["spot_id"])]
-    if needs and needs not in here or PORTAL_LOCK in here or 1 not in sides:
+    if needs and needs not in here or PORTAL_LOCK in here or int(side) not in sides:
         return None
     if froms and not needs and (came_from is None or int(came_from) not in froms):
         return None                 # the from-list only on always-open ways: 11946's "88890|770110|1:88890" sent
@@ -5656,12 +6554,60 @@ def _portal_exit(m, spot, rng=random, came_from=None):
     if lift and str(spot["spot_id"]) in m.get("lifts_used", []):
         return None
     taken = (_echelon_spots(m) | _ally_spots(m) | _squad_spots(m) | {int(x["spot_id"]) for x in _enemy_spots(m)})
+    if int(side) == ALLY_FRIENDLY:
+        taken = taken - _foe_spots(m)   # ours may land on a foe and fight it there (VA-11 10277: the force onto the Architect at the HQ)
     free = [t for t in to if t not in taken]
     if not free:
         return None
     if lift:
         m.setdefault("lifts_used", []).append(str(spot["spot_id"]))
     return _spot_of(m, rng.choice(free))
+
+
+def _foe_spots(m):
+    """Spots holding units hostile to ours: enemies, and forces of another side."""
+    return ({int(x["spot_id"]) for x in _enemy_spots(m)}
+            | {int(a["spot"]) for a in (m.get("allies") or {}).values() if int(a["belong"]) != ALLY_FRIENDLY})         - _echelon_spots(m) - _squad_spots(m) - {int(a["spot"]) for a in (m.get("allies") or {}).values() if int(a["belong"]) == ALLY_FRIENDLY}
+
+
+def _portal_hops(m, spot, came_from=None, side=1, rng=random):
+    """The (from, to) spots a unit reaching this spot is carried through, portal after portal; it stops on a foe."""
+    hops, seen = [], {int(spot["spot_id"])}
+    while len(hops) < PORTAL_HOPS:
+        out = _portal_exit(m, spot, rng, came_from, side)
+        if out is None or int(out["spot_id"]) in seen:
+            break
+        hops.append((spot, out))
+        if int(side) == ALLY_FRIENDLY and int(out["spot_id"]) in _foe_spots(m):
+            break
+        seen.add(int(out["spot_id"]))
+        came_from, spot = spot["spot_id"], out
+    return hops
+
+
+def _hop_entries(hops, target_type, target_id):
+    return [{"from_spot_id": int(a["spot_id"]), "to_spot_id": str(b["spot_id"]),
+             "target_type": target_type, "target_id": str(target_id)} for a, b in hops]
+
+
+def _ally_hops(m, iid, a, came_from):
+    """A force onto a portal goes on through it; the hops wait in m["teleports"] for the reply."""
+    dst = _spot_of(m, a["spot"])
+    hops = _portal_hops(m, dst, came_from, int(a.get("belong") or 0)) if dst is not None else []
+    if not hops:
+        return
+    end = hops[-1][1]
+    dst["ally_instance_ids"] = [i for i in dst.get("ally_instance_ids") or [] if str(i) != str(iid)]
+    end["ally_instance_ids"] = list(end.get("ally_instance_ids") or []) + [int(iid)]
+    a["spot"] = end["spot_id"]
+    m.setdefault("teleports", []).extend(_hop_entries(hops, TELEPORT_ALLY, a["ally_team_id"]))
+
+
+def _take_teleports(m, reply):
+    hops = m.pop("teleports", None)
+    if hops and isinstance(reply, dict):
+        reply.setdefault("spot_teleport_result", []).extend(hops)
+    return reply
 
 
 def _use_crate(m, spot):
@@ -5774,7 +6720,7 @@ def withdraw_squad(state, body):
         _unplace_squad(m, inst)
         if rule is not None:        # 11630: -4000 from a Command Post or heliport, else -5000
             _add_score(m, -(rule["hoc_withdraw_deploy"] if on_deploy else rule["hoc_out"]))
-    return {"type5_score": 0}
+    return _reveal(state, m, {"type5_score": 0})
 
 
 def sangvis_skill_switch(state, body):
@@ -5846,6 +6792,69 @@ def weak_reset(state, body):
     return {"user_all_mission_key": []}
 
 
+# ZLS (campaign -57) panel, luapatch 3010/OPSPanelController (client_patch/collab_events.lua runs it):
+#   Mission/avg {mission_id, avg: "code,code"}   the stories read at a map; Mission/eventDraw sends them back
+#                                                as mission_avg {mission_id: {"avg": "code,code"}}
+#   Mission/weakResetCampaign {campaign}         the panel's restart: reply user_all_mission_key {key: n} (every
+#                                                key the save keeps; the panel replaces its own with them) and
+#                                                user_all_item {"<id>": {item_id, number}}. The campaign's map keys
+#                                                go but the prologue's (the days start over) and the five stats,
+#                                                items 9021-9025, go back to 0 (the panel zeroes 9021 too); 9020,
+#                                                the event's points, stays
+#   Index/rank {type: 1001}                      its support ranking (account._zls_rank)
+def mission_avg(state, body):
+    mid = str(int(body.get("mission_id") or 0))
+    state.setdefault("mission_avg", {})[mid] = str(body.get("avg") or "")
+    return {}
+
+
+def mission_avgs(state):
+    return {k: {"avg": v} for k, v in sorted((state.get("mission_avg") or {}).items()) if v}
+
+
+# VA-11 café talks (client_patch/va11_cafe.lua): the end of talk n (1-8) sends Index/tips {"tips": "item_change:<n>"}
+# (the game's collaboration/Va11/DormController did the same); each gives 100 of item 8002 once. Reply "1".
+VA11_TALKS, VA11_REWARD = range(1, 9), ("8002", 100)
+
+
+def tips(state, body):
+    text = str((body or {}).get("tips") or "") if isinstance(body, dict) else ""
+    kind, _, n = text.strip().partition(":")
+    if kind == "item_change" and n.strip().isdigit() and int(n) in VA11_TALKS:
+        done = state.setdefault("va11_cafe", [])
+        if int(n) not in done:
+            done.append(int(n))
+            item = _item_row(state, VA11_REWARD[0])
+            item["number"] = str(int(item["number"] or 0) + VA11_REWARD[1])
+    return "1"
+
+
+ZLS_CAMPAIGN, ZLS_STATS = -57, ("9021", "9022", "9023", "9024", "9025")
+
+
+def weak_reset_campaign(state, body):
+    """Takes away the keys the campaign's maps give, but the first map's (its prologue), and the ZLS stats."""
+    camp = int(body.get("campaign") or 0)
+    rows = sorted((r for r in _missions().values() if int(r.get("campaign") or 0) == camp and camp), key=lambda r: int(r["id"]))
+    keep = {k for k, _ in _drops(rows[0].get("drop_mission_key"))} if rows else set()
+    keys = set()
+    for r in rows:
+        keys |= {k for k, _ in _drops(r.get("drop_mission_key"))} - keep
+    items = ZLS_STATS if camp == ZLS_CAMPAIGN else ()
+    held = state.get("mission_key_with_user_info")
+    if isinstance(held, dict):
+        for k in keys:
+            held.pop(k, None)
+    changed = {}
+    for iid in items:
+        row = _item_row(state, iid)
+        row["number"] = "0"
+        changed[str(iid)] = {"item_id": int(iid), "number": 0}
+    # the panel walks user_all_item's keys (RequestReastHandle: itemNumData.Keys), so an object by item id
+    return {"user_all_mission_key": {k: int(v or 0) for k, v in (state.get("mission_key_with_user_info") or {}).items()},
+            "user_all_item": changed}
+
+
 # --- vehicles (Armor units) on the map ---------------------------------------------------
 #
 # A vehicle moves with Mission/teamMove, person_type 4 (RequestTeamMove only switches the URL
@@ -5889,7 +6898,7 @@ def vehicle_move(state, body):
     if _hostile_here(m, dst):
         m["pending_battle"] = {"team": vid, "spot": dst["spot_id"], "from": src["spot_id"] if src else "",
                                "vehicle": True}
-        return _reveal(state, m, _with_steps(m, base))
+        return _reveal(state, m, _effect_keys(m, base))
     return _reveal(state, m, _hazard_reply(state, m, dst["spot_id"], ("vehicle", vid), base))
 
 
@@ -5903,7 +6912,7 @@ def reinforce_vehicle(state, body):
     spot["vehicle_with_user_id"] = int(vid)
     m.setdefault("vehicle_pos", {})[vid] = spot["spot_id"]
     m["ap"] = max(0, int(m.get("ap") or 0) - 1)
-    return _reveal(state, m, {"ap": m["ap"]})
+    return _reveal(state, m, _effect_keys(m, {"ap": m["ap"]}))
 
 
 def withdraw_vehicle(state, body):
@@ -5916,8 +6925,9 @@ def withdraw_vehicle(state, body):
         # recorded (124): its fired turns go, so once deployed again it may fire again this turn
         (m.get("range_turns") or {}).pop(str(spot["vehicle_with_user_id"]), None)
         _echelon_out(m, spot, vehicle=True)
+        _gone_buffs(m)
     spot["vehicle_with_user_id"] = 0
-    return _check_loss(state, m, {"type5_score": 0})
+    return _reveal(state, m, _check_loss(state, m, {"type5_score": 0}))
 
 
 def _range_rec(m):
@@ -5974,11 +6984,13 @@ def vehicle_range_finish(state, body, rng=random):
             rec["if_finish"] = 1
     # recorded (124, 128): the commander's battle exp whether or not the shot kills (66 both
     # times); the vehicle and its crew gain as in a won battle (player report)
-    user_exp = commander_exp(state, m["mission_id"])
+    killed = bool(body.get("if_enemy_die")) or (
+        spot is not None and _number(against.get("enemy_hp_percent", spot["enemy_hp_percent"])) <= 0)
+    times = _exp_times(m, spot) if killed else 1        # ASSUMED: only the shot that kills a boss counts twice
+    user_exp = commander_exp(state, m["mission_id"], times=times)
     _add(state["user_info"], "experience", user_exp)
-    crew, over = _crew_exp(state, m, vid, True)
-    veh_exp, veh_over = _vehicle_exp(state, m, vid, True)      # as a regular battle (player report)
-    over += veh_over
+    crew, over = _crew_exp(state, m, vid, True, times=times)
+    veh_exp = _vehicle_exp(state, m, vid, True, times)      # as a regular battle (player report)
     reply = {"seed": rng.randint(1, 9999), "battle_rank": RANK_S, "user_exp": str(user_exp),
              "died_this_section": {"enemy": [], "ally": []}, "fight_environment_group": "",
              "range_atk_rec": _range_rec(m), "range_atk_turn": _range_turns(m), "type5_score": "0",
@@ -6067,6 +7079,15 @@ EXTRA_BUILDINGS = {
     # (6580065-69 on turns 0-1, then 6580070-74 …), and 6580075 gives every enemy-side force
     # ExtraMove 20401 (a second step each enemy turn).
     11403: {60177: 6580019},
+    # The Division. 10608: the Defense Gate, 93028 in the win steps' text; the stc opens it when 43130006 or 43130007 is
+    # beaten. 10609: the supply boxes 43140001-3 and the workbench 43140004 its steps ask for, on no node in the stc:
+    # ASSUMED on the three dead ends of the side we hold and on the one of ART-556's.
+    10608: {93028: 43130002},
+    10609: {93117: 43140001, 93121: 43140002, 93122: 43140003, 93112: 43140004,
+            # the radars next to M870 (93081) and Springfield (93312), as a live recording shows 93080's, and ART-556's
+            # on her own 93102 (a live video, GFLMaps): 43140007, the one that hands out grenades (6430014) and vision
+            # (6430031); which of 43140006-08 is ASSUMED
+            93080: 43140007, 93093: 43140007, 93102: 43140007},
     10674: {93739: 44430001},
     # Mistbuster's Area 3 Iaso's Boxes, C5 and Y7 (the MS guide: "There's an Iaso's Box on C5",
     # "another Iaso's Box on Y7"); the stc has only Area 1's two (LATE_BUILDINGS)
@@ -6456,20 +7477,26 @@ def _pick_difficulty(m, skill):
 # heavy heliports, layer 0's 92601-92608 and layer 1's 92590-92597, as ours: more AP each turn
 # after (player report, 2026-11-14). The stc's skill only marks the choice (special spots 1020101 /
 # 1000010); which heliports and that they come in ours: player report. Once only.
-SKILL_HELIPORTS = {9411241: (tuple(range(92601, 92609)) + tuple(range(92590, 92598)), BELONG_OURS)}
+# The Division's 10613: the console pick shows that agent's two nodes, hers ours and her boss's the
+# enemy's (player report: the pick revealed nothing, so the boss couldn't be reached; the other pair
+# stays hidden). See EXTRA_ALLIES for the layout.
+SKILL_HELIPORTS = {9411241: [(tuple(range(92601, 92609)) + tuple(range(92590, 92598)), BELONG_OURS)],
+                   6430019: [((62466,), BELONG_OURS), ((62465,), BELONG_ENEMY)],
+                   6430020: [((62467,), BELONG_OURS), ((62464,), BELONG_ENEMY)]}
 
 
 def _skill_heliports(m, skill):
-    spots, side = SKILL_HELIPORTS.get(skill, ((), None))
-    if not spots or _spot_of(m, spots[0]) is None or skill in (m.get("skill_reveals") or []):
+    groups = SKILL_HELIPORTS.get(skill) or []
+    if not groups or _spot_of(m, groups[0][0][0]) is None or skill in (m.get("skill_reveals") or []):
         return
     m.setdefault("skill_reveals", []).append(skill)
     changes = {}
-    for sid in spots:
-        sp = _spot_of(m, sid)
-        if _hidden(sp):
-            sp["belong"] = side
-            changes[str(sid)] = int(side)
+    for spots, side in groups:
+        for sid in spots:
+            sp = _spot_of(m, sid)
+            if _hidden(sp):
+                sp["belong"] = side
+                changes[str(sid)] = int(side)
     _queue_reveal(m, changes)
 
 
@@ -6501,6 +7528,18 @@ def building_skill(state, body):
         source_type, source_value = SOURCE_BUILDING, int(body.get("building_spot_id") or 0)
     else:
         source_type, source_value = int(body.get("source_type") or SOURCE_BUILDING), int(body.get("source_value") or spot or 0)
+        if not body.get("source_value") and caster is not None and source_type in (SOURCE_GUN, SOURCE_SANGVIS, SOURCE_VEHICLE) \
+                and caster[0] == {SOURCE_GUN: "team", SOURCE_SANGVIS: "sangvis", SOURCE_VEHICLE: "vehicle"}[source_type]:
+            # the client finds a sangvis / vehicle cooldown by its team id (MissionAction$$LoadFairySkillPerform:
+            # dictTeam[source_value]); a node there stopped it reading the rest (10611: sangvis 5's grenade from 93218).
+            # An echelon's special spots name it by team id too: their source is the node whose friendlyTeamId it is
+            # (SpecialSpotAction ctor), and one whose source isn't found is dropped as it is set (the Division turret)
+            source_value = int(caster[1])
+        elif not body.get("source_value") and caster is not None and caster[0] == "ally" and source_type in ALLY_SOURCES:
+            # a force's special spots name it by instance id: the client finds their source as the node whose
+            # allyTeamInstanceIds holds source_value (SpecialSpotAction ctor, MissionSkill$$isAllySource) and drops one
+            # it can't find at once; with the node there the Division turret a squad placed blew up as it was set
+            source_value = int(caster[1])
     replies = []
     for sid, targets in skills.items():
         cfg = _mission_skills().get(int(sid)) if str(sid).isdigit() else None
@@ -6531,7 +7570,7 @@ def building_skill(state, body):
             ret = replies[-1].setdefault("fairy_skill_return", {"mission_hurt": [], "allyteam_summoner": []})
             ret["allyteam_b_t"] = dict(changed, building_defender_change=[])
     # what a choice opened (_pick_difficulty, _skill_heliports) shows in this reply, not the next move's
-    return _flush_belong(m, _check_loss(state, m, _reveal(state, m, _merge_replies(replies)))) if replies else {}
+    return _flush_belong(m, _check_loss(state, m, _reveal(state, m, _merge_replies(replies))), state) if replies else {}
 
 
 def _building_start_skills(state, m, rng=random):
@@ -6545,9 +7584,16 @@ def _building_start_skills(state, m, rng=random):
     # last: its summons need the portal markers the map's own buildings put down (recorded order)
     off = lambda sp: _spot_of(m, int(sp)) is None or str(_spot_of(m, int(sp)).get("belong")) == "99"
     late = LATE_BUILDINGS.get(int(m["mission_id"]), {})
+    idle = []
     for spot in sorted((m.get("buildings") or {}), key=lambda sp: (off(sp), int(sp))):
         if int(spot) not in late:
+            on = _working_mark(m, spot, m["buildings"][spot]["building_id"])
             replies += _building_own_casts(state, m, spot)
+            if not on:
+                idle.append(spot)
+    for spot in idle:       # one whose mark another building laid after its turn
+        if _working_mark(m, spot, m["buildings"][spot]["building_id"]):
+            replies += _building_own_casts(state, m, spot, inherent=False)
     recorded = bool(_marker_runs(m["mission_id"]))      # recorded markers replace these guesses
     markers = [] if recorded else list(START_MARKERS.get(int(m["mission_id"]), ()))
     plan = None if recorded else TIMED_MARKERS.get(int(m["mission_id"]))
@@ -6563,15 +7609,18 @@ def _building_start_skills(state, m, rng=random):
     return _merge_replies(replies) if replies else {}
 
 
-def _building_own_casts(state, m, spot):
-    """A building's own skills as it comes into play: its inherent_mission_skill ids, then
-    mission_skill's slot for its belong."""
+def _building_own_casts(state, m, spot, inherent=True):
+    """A building's own skills as it comes into play: its inherent_mission_skill ids, then, while it
+    works (_working_mark), mission_skill's slot for its belong."""
     b = m["buildings"][str(spot)]
     row = _buildings().get(b["building_id"], {})
     slots = str(row.get("mission_skill") or "").split(";")
     belong = int(b.get("belong") or 0)
     out = []
-    for sid in _ids(row.get("inherent_mission_skill")) + (_ids(slots[belong]) if belong < len(slots) else []):
+    own = [_airspace_twin(slots, sid) for sid in (_ids(slots[belong]) if belong < len(slots) else [])]
+    if not _working_mark(m, spot, b["building_id"]):
+        own = []
+    for sid in (_ids(row.get("inherent_mission_skill")) if inherent else []) + own:
         cfg = _mission_skills().get(sid)
         if cfg is None or _does_nothing(cfg) or not _triggered(state, m, cfg, int(spot)):
             continue
@@ -6582,6 +7631,28 @@ def _building_own_casts(state, m, spot):
         targets = list(targets) if targets is not None else _skill_targets(state, m, cfg, int(spot))
         out.append(_cast_skill(state, m, cfg, SOURCE_BUILDING, int(spot), targets, _unit_on(m, int(spot))))
     return out
+
+
+def _airspace_twin(slots, sid):
+    """sid, or for a skill that only describes an airspace denial, the building's skill that lays
+    it: one in another slot with the same targets whose special spot forbids paradrops. Sonic Boom
+    EX's indestructible tower 321217 "900002;9321227;900002;9321227" is neutral, and 9321227 only
+    says "affected friendly helipads can no longer deploy troops" (player report: 12913 / 12914
+    must be denied)."""
+    cfg = _mission_skills().get(sid)
+    if cfg is None or not _does_nothing(cfg):
+        return sid
+    key = lambda c: tuple(str(c.get(k) or "") for k in ("spot_type", "start_range", "trigger_id", "target_id"))
+    for other in slots:
+        for tid in _ids(other):
+            twin = _mission_skills().get(tid)
+            if twin is None or tid == sid or _does_nothing(twin) or key(twin) != key(cfg):
+                continue
+            for mark in _counted(twin.get("special_spot_add")):
+                buff = _spot_buffs().get(int((_special_spots().get(int(mark)) or {}).get("spot_buff_config_id") or 0))
+                if buff and int(buff.get("no_airborne") or 0):
+                    return tid
+    return sid
 
 
 # Skills that mark the nodes next to their building, hidden ones included (_skill_targets keeps only
@@ -6704,6 +7775,39 @@ def _commander_skills(building_id):
     return ()
 
 
+def _building_users(m):
+    """(spot, skill ids) for each enemy or enemy-side force standing on a building it can use (enemy_team
+    use_building "a|b", its use_building_skill "x,y|z" in the same order)."""
+    at = [(int(s["spot_id"]), int(s["enemy_team_id"])) for s in _enemy_spots(m)]
+    at += [(int(a["spot"]), int(a.get("enemy") or _ally_teams().get(a["ally_team_id"], {}).get("enemy_team_id") or 0))
+           for a in (m.get("allies") or {}).values() if a["belong"] == ALLY_ENEMY_SIDE]
+    out = {}
+    for spot, team in at:
+        b = (m.get("buildings") or {}).get(str(spot))
+        if b is None or str(spot) in m.get("buildings_down", []):
+            continue
+        row = _enemy_teams().get(team) or {}
+        skills = str(row.get("use_building_skill") or "").split("|")
+        for bid, part in zip(str(row.get("use_building") or "").split("|"), skills):
+            if bid.strip() == str(b["building_id"]):
+                out.setdefault(spot, []).extend(i for i in _ids(part) if i and i not in out.get(spot, []))
+    return sorted(out.items())
+
+
+def _building_user_skills(state, m):
+    """The skills of the enemies on their buildings as the enemy turn begins, before any move. Recorded on 125,
+    10348 and 10349: cast every time a team began the turn there, never on the turn it arrived."""
+    replies = []
+    for spot, ids in _building_users(m):
+        for sid in ids:
+            cfg = _mission_skills().get(sid)
+            if (cfg is None or _does_nothing(cfg) or not _ready(m, SOURCE_BUILDING, spot, sid)
+                    or not _triggered(state, m, cfg, spot)):
+                continue
+            replies.append(_cast_skill(state, m, cfg, SOURCE_BUILDING, spot, _skill_targets(state, m, cfg, spot), None))
+    return replies
+
+
 def _building_turn_skills(state, m, belong):
     """Each turn a working building casts its mission_skill slot for its side again (not the
     inherent ones, which are cast once at startMission): ours at startTurn, the enemy's at
@@ -6716,7 +7820,7 @@ def _building_turn_skills(state, m, belong):
         if int(b.get("belong") or 0) != belong or spot in m.get("buildings_down", []):
             continue
         slots = str(_buildings().get(b["building_id"], {}).get("mission_skill") or "").split(";")
-        ids = _ids(slots[belong]) if belong < len(slots) else []
+        ids = _ids(slots[belong]) if belong < len(slots) and _working_mark(m, spot, b["building_id"]) else []
         off = _spot_of(m, int(spot)) is None or str(_spot_of(m, int(spot)).get("belong")) == "99"
         if off and belong == BELONG_ENEMY_INT:
             # a commander's building on a node out of play casts its team's use_building_skill every
@@ -6798,6 +7902,9 @@ def _building_skill_on_death(state, m, on_death):
         entries = [e.split(",") for e in str(_buildings().get(b["building_id"], {}).get("missionskill_on_death") or "").split(";") if e]
         for i in (picks if isinstance(picks, list) else [picks]):
             entry = entries[int(i)] if str(i).lstrip("-").isdigit() and 0 <= int(i) < len(entries) else []
+            side = {"1": "enemy", "2": "ally"}.get(entry[0]) if len(entry) > 1 else None
+            if side and entry[1] in _died(m)[side]:
+                _died(m)[side].remove(entry[1])
             cfg = _mission_skills().get(int(entry[2])) if len(entry) > 2 and entry[2].isdigit() else None
             if cfg is not None:
                 replies.append(_cast_skill(state, m, cfg, SOURCE_BUILDING, int(spot), [int(spot)], _unit_on(m, spot)))
@@ -6941,6 +8048,14 @@ def _chip_holder(state, team, special):
 # Traps reach effect_range nodes around their spot. Entering hazards aimed at our units
 # (effect_target_type 1 / 8 / 10) hurt the echelon that moves in (teamMove, sangvisMove, vehicle
 # moves reply with fairy_skill_return.mission_hurt).
+def _summon_teams(text):
+    """allyteam_summoner's forces: ";"-separated ally_team ids, each may carry a "-n" (Scarecrow's
+    3000601 "3000601-1", and 18 more, all "-1"), which _ids would reject whole: that summoned
+    nothing (player report, 2026-12-11)."""
+    return [int(p.split("-")[0]) for p in str(text or "").replace(",", ";").split(";")
+            if p.split("-")[0].strip().isdigit() and int(p.split("-")[0])]
+
+
 # Summons: allyteam_summoner places those stc ally_team forces on the target spots, sent as
 # fairy_skill_return {"allyteam_summoner": [{ally_instance_id, spot_id, ally_instance_info}]}.
 # Buildings, buffs and map events cast through building_skill (active_mission_skills).
@@ -6952,6 +8067,8 @@ def _chip_holder(state, team, special):
 # A follow-up skill with a trigger_id only fires when its node search finds something (_triggered).
 
 SOURCE_GUN, SOURCE_SANGVIS, SOURCE_VEHICLE = 99901, 99903, 99905
+# SourceType gunAlly, sangvisAlly, vehicleAlly, fairy_ally, enemysideAlly, othersideAlly (MissionSkill$$isAllySource)
+ALLY_SOURCES = frozenset({99902, 99904, 99906, 99922, 99802, 99803})
 # Unit codes (special spots' detect/effect_target_type, skills' spot_echelon, lose type 1409): the
 # client's SpotAction$$get_teamEchelon gives what stands on a node: 1 our doll echelon, 8 our
 # Coalition echelon, 10 our vehicle echelon, 2 a team with a negative id (friend echelons), 4 an
@@ -7109,6 +8226,12 @@ def _skill_distances(mid, start):
 SKILL_NIGHT_ONLY = 2
 
 
+# Skills whose buffs reach the units this many nodes around their targets, hidden nodes too, while their special spots
+# stay on the targets: The Division's radar 6430031 (43140007) arms the squads next to it from the start (the user:
+# M870 beside 93080 and Springfield beside 93093 had no grenades; ART-556 on hers did, as in a live video)
+SKILL_BUFF_REACH = {6430031: 1}
+
+
 def _cast_skill(state, m, cfg, source_type, source_value, targets, caster, depth=0):
     """Place a skill's special spots and buffs; returns a reply with its cooldown, the effect
     keys and what the spots' birth hurts did. caster: the unit using it, as _unit_on gives."""
@@ -7150,7 +8273,11 @@ def _cast_skill(state, m, cfg, source_type, source_value, targets, caster, depth
     effects = []                            # fairy_skill_return.fairy_effect: the buffs given, shown on the unit
     units = [caster] if caster else []      # a building with nobody on it buffs only its targets
     if int(cfg.get("start_range") or 0) and targets or not caster:
-        units = [u for t in targets for u in _skill_recipients(m, cfg, source_type, t)] or units
+        near = targets
+        if int(cfg["id"]) in SKILL_BUFF_REACH:
+            near = sorted({n for x in targets for n, d in _skill_distances(m["mission_id"], int(x)).items()
+                           if d <= SKILL_BUFF_REACH[int(cfg["id"])]})
+        units = [u for x in near for u in _skill_recipients(m, cfg, source_type, x)] or units
     for buff_id in _counted(cfg.get("mission_buff_add")):
         if buff_id not in _mission_buffs():
             continue
@@ -7171,10 +8298,14 @@ def _cast_skill(state, m, cfg, source_type, source_value, targets, caster, depth
     summoned = []
     # "a;b": one of them on each node, drawn per node (recorded on Slow Shock 11403: 6589046
     # "6589221;6589222" put one force on each marked portal node, 6589240 / 6589239 alternating)
-    choices = _ids(cfg.get("allyteam_summoner"))
+    choices = _summon_teams(cfg.get("allyteam_summoner"))
     for sid in (targets or [_caster_spot(m, caster)]) if choices else []:
+        if source_type == SOURCE_BUILDING and sid is not None and _held_by_others(m, sid):
+            continue        # none of 61 recorded summons came onto a held node; it waits for the node to clear (10500)
         for team_id in [random.choice(choices)]:
             iid = _new_ally(m, team_id, _spot_of(m, sid)) if sid is not None else None
+            if iid is not None and source_type in (SOURCE_GUN, SOURCE_SANGVIS, SOURCE_VEHICLE):
+                m["allies"][iid]["ours"] = True     # our unit's summon: swaps places with our units
             if iid is not None:
                 summoned.append({"ally_instance_id": int(iid), "spot_id": int(sid),
                                  "ally_instance_info": _ally_json(m, m["allies"][iid])})
@@ -7411,6 +8542,7 @@ def _spot_kinds(cfg):
 # Explosives; aim_type 1 is a special spot. The count runs over the map. Without it the Goliath's
 # Portable Explosives didn't show on the echelon (player report, 2026-11-13).
 EFFECT_FROM_BUILDING, EFFECT_ON_SPOT, EFFECT_ON_UNIT = 4, 1, 2
+EFFECT_FROM_FAIRY = 4      # the same on every recorded Parachute drop (origin_type 4)
 
 
 def _effect_entries(m, effects):
@@ -7559,10 +8691,9 @@ def _special_effects(state, m, sp, when):
             _give_buff(m, kind, uid, buff_id, sp, replace=False)
     hurt = _hurts().get(hurt_id)
     if hurt is not None:
+        # enemies too get a mission_hurt entry (their new enemy_hp_percent): without it the client
+        # never showed the hit (The Division's Frag Grenade 6430015, a player, 2026-12-11)
         for unit in units:
-            if unit[0] == "enemy":
-                _hurt_enemy(m, unit[1], hurt, sp["skill"])
-                continue
             entry = _hurt_unit(state, m, hurt, sp["skill"], sp["spot"], unit)
             if entry is not None:
                 out.append(entry)
@@ -7640,10 +8771,17 @@ def _used(sp):
     sp["uses"] = int(sp.get("uses") or 0) + 1
 
 
+_ANY_UNIT = frozenset(range(1, 11)) | {201} | frozenset(range(301, 306))
+
+
 def _detect_codes(row):
+    """Who sets a special spot off. -1 in both fields is any unit: recorded on 121, 130, 10351, 10404, 10414 and
+    10416, where each step of an echelon, Coalition unit, vehicle or enemy added to its move_count (69 of 69)."""
     text = str(row.get("detect_target_type") or "").strip()
     if text in ("", "-1"):
-        text = str(row.get("effect_target_type") or "")
+        text = str(row.get("effect_target_type") or "").strip()
+    if text == "-1":
+        return set(_ANY_UNIT)
     return {c for c in _ids(text) if c > 0}
 
 
@@ -7653,9 +8791,11 @@ def _effect_codes(row):
 
 def _detects(m, sp, row, spot_id):
     """A unit on spot_id is within reach of the special spot's detection."""
-    reach = int(row.get("detect_range") or 0) or int(row.get("effect_range") or 0)
     if int(sp["spot"]) == int(spot_id):
         return True
+    reach = int(row.get("detect_range") or 0)
+    if not reach and str(row.get("effect_target_type") or "").strip() != "-1":
+        reach = int(row.get("effect_range") or 0)       # with no effect targets it is the follow-up's (_spread_child)
     return reach > 0 and _skill_distances(m["mission_id"], int(sp["spot"])).get(int(spot_id), reach + 1) <= reach
 
 
@@ -7762,15 +8902,29 @@ def _fire_bh(state, m, sp, row, units):
     return out
 
 
-def _spawn_child(state, m, sp, config):
-    """Another special spot appears on sp's spot (with its own birth effects)."""
+def _spread_child(state, m, sp, row):
+    """A trigger's follow-up special spot: on sp's own spot, and with an effect_range and no effect targets on every
+    node it reaches (INFERRED: 10501's 381901, range 7, has to put 381904 over both heavy heliports' 381902, the
+    no-landing mark of the same conflict_type)."""
+    config = int(row.get("special_spot_config_id") or 0)
+    if int(row.get("effect_range") or 0) <= 0 or str(row.get("effect_target_type") or "").strip() != "-1":
+        return _spawn_child(state, m, sp, config)
+    out = []
+    for sid in _effect_spots(m, sp, row):
+        out += _spawn_child(state, m, sp, config, sid)
+    return out
+
+
+def _spawn_child(state, m, sp, config, spot=None):
+    """Another special spot appears on sp's spot, or the one given (with its own birth effects)."""
     if config not in _special_spots() or config == sp["config"] or _BIRTH_DEPTH[0] >= SUB_DEPTH:
         return []
-    child = _add_special(m, int(sp["spot"]), config, sp["skill"], sp["source_type"], sp["source_value"])
+    spot = int(sp["spot"] if spot is None else spot)
+    child = _add_special(m, spot, config, sp["skill"], sp["source_type"], sp["source_value"])
     if child is None:
         return []
     if config in BLAST_SPECIALS:
-        _blast(state, m, int(sp["spot"]))
+        _blast(state, m, spot)
     _BIRTH_DEPTH[0] += 1
     try:
         return _special_effects(state, m, child, BIRTH)
@@ -7810,6 +8964,10 @@ def _birth_triggers(state, m, sp, row):
         det = _detect_codes(row)
         eff = _effect_codes(row) or det
         here = [u for u in _units_at(m, sp["spot"], det) if _fits_echelon(m, u, det & eff)]
+        if m.get("starting") and det == _ANY_UNIT:
+            # one laid at startMission misses the enemies already there (recorded on 121 and 10351, 4 of 4), not
+            # our echelon (129); laid later it takes both (130, 10404, 10416)
+            here = [u for u in here if u[0] != "enemy"]
         if here:
             _used(sp)
         out += _fire_bh(state, m, sp, row, here)
@@ -7821,17 +8979,18 @@ def _end_special(state, m, inst):
     return _special_effects(state, m, sp, DEATH) if sp is not None else []
 
 
-def _entered(state, m, spot_id, kind, uid, codes=None):
+def _entered(state, m, spot_id, kind, uid, codes=None, defer=False):
     """A unit (kind as in _UNIT_CODES) moves onto spot_id: every special spot that detects it counts
     the move, its move triggers act (its buff/hurt on the unit, when effect_target_type covers it;
     its follow-up special spot), and a move-limited one ends. Returns (our mission_hurt entries,
-    the special spots whose buff/hurt acted on the unit)."""
+    the special spots whose buff/hurt acted on the unit). defer: a move-limited one that runs out waits for
+    endEnemyTurn (_end_deferred), so the client plays its end after the enemy's move, not before it."""
     fx = m.get("effects")
     if not fx:
         return [], []
     codes, out, acted = codes or _UNIT_CODES.get(kind, set()), [], []
     for inst, sp in list(fx["specials"].items()):
-        if inst not in fx["specials"]:
+        if inst not in fx["specials"] or sp.get("ending"):
             continue
         row = _special_spots().get(sp["config"], {})
         if not codes & _detect_codes(row) or not _detects(m, sp, row, spot_id):
@@ -7839,7 +8998,12 @@ def _entered(state, m, spot_id, kind, uid, codes=None):
         count = int(sp.get("triggers") or 0)
         sp["triggers"] = count + 1
         bh, nxt = _ss_triggers(sp["config"])
-        # an allied force only counts the move (no buff/hurt model for it)
+        # an allied force on our side takes the buff only (no hurt model for forces): The Division's
+        # radars give our squads their grenades (the user: M870 and Springfield couldn't throw)
+        if (COND_MOVE in bh and kind == "ally" and (m.get("allies") or {}).get(str(uid), {}).get("belong") == ALLY_FRIENDLY
+                and codes & (_effect_codes(row) or codes) and _due_for(sp, row, count, *bh[COND_MOVE])):
+            _used(sp)
+            _give_buff(m, kind, uid, int(row.get("mission_buff_config_id") or 0), sp)
         if COND_MOVE in bh and kind != "ally" and _due_for(sp, row, count, *bh[COND_MOVE]):
             mover = bool(codes & (_effect_codes(row) or codes))
             others = _area_units(m, sp, row, (kind, uid), mover)
@@ -7859,11 +9023,28 @@ def _entered(state, m, spot_id, kind, uid, codes=None):
                     out += hurts
         if COND_MOVE in nxt and _due_for(sp, row, count, *nxt[COND_MOVE]):
             _used(sp)
-            out += _spawn_child(state, m, sp, int(row.get("special_spot_config_id") or 0))
+            out += _spread_child(state, m, sp, row)
         limit = _durations(row).get(DUR_MOVES)
         if limit and sp["triggers"] >= limit:
-            out += _end_special(state, m, inst)
+            if defer:
+                sp["ending"] = True
+                m.setdefault("ending_specials", []).append(inst)
+            else:
+                out += _end_special(state, m, inst)
     return out, acted
+
+
+def _end_deferred(state, m):
+    """endEnemyTurn: the special spots enemies used up this enemy turn end (their death skills act on the enemy now
+    standing there: the Division turret's 6430018 explodes for hurt 6430008). Their hurts go out as pending ones.
+    Returns whether any ended."""
+    ending = m.pop("ending_specials", None) or []
+    hurts = []
+    for inst in ending:
+        hurts += _end_special(state, m, inst)
+    if hurts:
+        _effects(m).setdefault("pending_hurts", []).extend(hurts)
+    return bool(ending)
 
 
 def _area_units(m, sp, row, unit, hit_unit):
@@ -7885,7 +9066,7 @@ def _turn_triggers(state, m):
         return []
     turn, out = int(m["turn"]), []
     for inst, sp in list(fx["specials"].items()):
-        if inst not in fx["specials"]:
+        if inst not in fx["specials"] or sp.get("ending"):
             continue
         elapsed = turn - int(sp["start_turn"])
         if elapsed <= 0:
@@ -7901,14 +9082,14 @@ def _turn_triggers(state, m):
             # one with effect targets only marks while one is in its range (1001-EX's lab 483701,
             # enemies within 2: its 481811, "lab not cleared" for 1406 481811:0, never appeared
             # live with the lab empty)
-            out += _spawn_child(state, m, sp, int(row.get("special_spot_config_id") or 0))
+            out += _spread_child(state, m, sp, row)
     return out
 
 
 def _battle_triggers(state, m, spot_id, unit):
     """One of our units fought on spot_id: special spots there that detect it count the battle,
-    their battle triggers act, and battle-limited ones end. The battle reply can't carry hurts, so
-    they wait for the next reply that runs the skill loaders."""
+    their battle triggers act, and battle-limited ones end. Their hurts go in the battle's reply
+    (battle_finish)."""
     fx = m.get("effects")
     if not fx or unit is None or spot_id is None:
         return
@@ -7930,7 +9111,7 @@ def _battle_triggers(state, m, spot_id, unit):
             out += _fire_bh(state, m, sp, row, ([unit] if fighter else []) + others)
         if COND_BATTLE in nxt and _due_for(sp, row, count, *nxt[COND_BATTLE]):
             _used(sp)
-            out += _spawn_child(state, m, sp, int(row.get("special_spot_config_id") or 0))
+            out += _spread_child(state, m, sp, row)
         limit = _durations(row).get(DUR_BATTLES)
         if limit and sp["battles"] >= limit:
             out += _end_special(state, m, inst)
@@ -7977,8 +9158,9 @@ def _vision_sources(m):
 
 def _buff_vision(m):
     """(spot, range) of units whose mission buff has vision_buff n (the Coalition chip NightView's
-    50003, 1): the unit sees n around it on a night map."""
-    where = {"team": m.get("team_pos") or {}, "sangvis": m.get("sangvis_pos") or {}, "vehicle": m.get("vehicle_pos") or {}}
+    50003, 1; The Division radar's 6430005): the unit, or a force on our side, sees n around it on a night map."""
+    where = {"team": m.get("team_pos") or {}, "sangvis": m.get("sangvis_pos") or {}, "vehicle": m.get("vehicle_pos") or {},
+             "ally": {iid: a["spot"] for iid, a in (m.get("allies") or {}).items() if a["belong"] == ALLY_FRIENDLY}}
     out = []
     for b in (m.get("effects") or {}).get("buffs", {}).values():
         n = int(_number(str(_mission_buffs().get(b["buff_id"], {}).get("vision_buff") or "0")))
@@ -8046,6 +9228,11 @@ def _hurt_spot(state, m, hurt, spot_id, codes=None):
     return out
 
 
+# Hurts that also take a share of the enemy's full HP, from their skill texts (The Division's grenades: 6430015 "8% of
+# their current HP + 2% of their maximum HP", 6430005 "20% ... + 3% ..."). These can kill; others leave 1%.
+HURT_MAX_SHARE = {6430005: 2, 6430001: 3}
+
+
 def _hurt_unit(state, m, hurt, skill, spot_id, unit):
     """Apply a mission_hurt_config to one unit; returns its mission_hurt entry (absolute results,
     HurtAction$$LoadHurtData) or None. Negative values heal. value is a percent of the unit's
@@ -8062,8 +9249,15 @@ def _hurt_unit(state, m, hurt, skill, spot_id, unit):
             return None
         hp = _number(spot["enemy_hp_percent"] or 1)
         hp = hp * (1 - v) if int(hurt["life_type"]) == 1 else hp - v
-        spot["enemy_hp_percent"] = str(max(0.01, round(hp, 4)))
+        hp -= (HURT_MAX_SHARE.get(int(hurt["id"])) or 0) / 100
+        # a hurt on full HP (life_type 2: The Division's Rampage Mode 6430009, 500%), one with a full-HP share
+        # (HURT_MAX_SHARE) or one of all current HP (1000004, recorded) can kill; a part of current HP leaves some
+        lethal = int(hurt["life_type"]) != 1 or int(hurt["id"]) in HURT_MAX_SHARE or v >= 1
+        spot["enemy_hp_percent"] = str(max(0.0 if lethal else 0.01, round(hp, 4)))
         entry.update(enemy_instance_id=int(uid), enemy_hp_percent=float(spot["enemy_hp_percent"]))
+        if float(spot["enemy_hp_percent"]) <= 0:
+            # recorded: a hurt that leaves 0 kills, the team in died_this_section (pl ch3/ch4, hurt 1000004)
+            _enemy_killed(m, spot, state)
         return entry
     if kind == "squad":
         # a HOC hit by gas, a closing gate and the like (player report): keeps at least 1 HP like
@@ -8166,6 +9360,16 @@ def _spent_buffs(m):
         limits = _durations(_mission_buffs().get(b["buff_id"], {}))
         return any(n > 0 and b.get(_BUFF_COUNTS[t], 0) >= n for t, n in limits.items() if t in _BUFF_COUNTS)
     fx["buffs"] = {i: b for i, b in fx["buffs"].items() if not spent(b)}
+
+
+def _gone_buffs(m):
+    """Drop the buffs of our units no longer on the map (recorded: all 23 withdrawn units had none left in the next
+    reply that lists buffs)."""
+    fx = m.get("effects")
+    if not fx or not fx.get("buffs"):
+        return
+    here = {"team": m.get("team_pos") or {}, "sangvis": m.get("sangvis_pos") or {}, "vehicle": m.get("vehicle_pos") or {}}
+    fx["buffs"] = {i: b for i, b in fx["buffs"].items() if b["kind"] not in here or str(b["unit"]) in here[b["kind"]]}
 
 
 # Map items (Grenade 528, Flashbang 530, ...): a skill's drop_item "item:n,..." gives (or, negative,
@@ -8385,7 +9589,11 @@ def _effect_keys(m, reply, force=False):
     empty, to clear the client's copy after the last one went). Objects: every in-game caller of
     MissionAction$$LoadSkillData reads them with readObject false (a string there throws inside the
     loader's try/catch and the effects never show); an empty {} clears the client's copy, [] would not."""
+    _take_teleports(m, reply)
     _spot_auras(m)
+    turning = {str(k) for k in (reply.get("ally_instance_betray") or {})}   # buffs for them wait for the next reply
+    _sight_buffs(m, turning)
+    _map_wide_buffs(m, turning)
     fx = m.get("effects")
     if m.get("moved_step"):
         reply["target_moved_step"] = m["moved_step"]
@@ -8416,17 +9624,22 @@ def _effect_keys(m, reply, force=False):
         # map's buff table that its own (empty) list lacks, so {} there wiped the echelon's buff the
         # same reply gave it (player report: the Goliath's Portable Explosives never showed)
         reply[key] = on_unit[kind] or []
-    # ... but [] never clears anything, so once the last buff on a unit is gone, one {} (here the
-    # team section's) has the client drop every buff it still holds (player report: Portable Explosives
-    # stayed after the throw). Likewise the special spots.
-    if not any(on_unit.values()) and fx.get("units_sent"):
-        reply["fairy_skill_on_team"] = {}
+    # ... but [] never clears anything, so once the last buff of a kind is gone, one {} in its section has the
+    # client drop those it still holds (player reports: Portable Explosives stayed after the throw, Phantom Stance
+    # after the move). The client keeps a buff table per kind, the friends' echelons sharing the team's
+    # (LoadFairySkillOnTeam / OnFriend / OnFriendSangvis, all MissionAction + 0x150). Likewise the special spots.
+    sent = fx.get("units_sent") or []
+    sent = set(_EFFECT_KEYS) if sent is True else set(sent)     # True: a map saved by an older version
+    tables = {"team" if kind.startswith("friend") else kind for kind in sent}
+    live = {"team" if kind.startswith("friend") else kind for kind, units in on_unit.items() if units}
+    for kind in tables - live:
+        reply[_EFFECT_KEYS[kind]] = {}
     if not on_spot and fx.get("spots_sent"):
         reply["fairy_skill_on_spot"] = {}
     for k in keep:
         if reply.get(k) == []:
             reply[k] = {}
-    fx["units_sent"], fx["spots_sent"] = any(on_unit.values()), bool(on_spot)
+    fx["units_sent"], fx["spots_sent"] = sorted(kind for kind, units in on_unit.items() if units), bool(on_spot)
     fx["sent"] = bool(fx["specials"] or fx["buffs"])
     return reply
 
@@ -8498,8 +9711,8 @@ def _after_battle_spots(state, m, unit):
 def _after_battle(state, m, unit, won=True):
     """One of our units finished a battle: its buffs that act after battles (conditions_type 4)
     and share their id with a mission_hurt_config apply it (Heart-Healing Hymn: heal, for the
-    first HYMN_BATTLES battles of the turn). The battle reply doesn't run the skill loaders, so
-    the result waits for the next reply that does (fairy_skill_return.mission_hurt)."""
+    first HYMN_BATTLES battles of the turn). The result goes in the battle's reply
+    (fairy_skill_return.mission_hurt, battle_finish)."""
     fx = m.get("effects")
     if not fx or unit is None:
         return
@@ -8531,7 +9744,14 @@ def _spring_traps(state, m, spot_id, inst, team_id, hp):
     (new hp_percent, held)."""
     boss = int(team_id or 0) in _boss_teams(m["mission_id"])
     held = False
-    _, acted = _entered(state, m, spot_id, "enemy", str(inst))
+    hurts, acted = _entered(state, m, spot_id, "enemy", str(inst), defer=True)
+    if hurts:
+        # those of special spots that ended on the step (their death hurts, on the enemy now on the node): the
+        # enemy turn's reply can't carry them, the move's hp_percent shows the hit
+        _effects(m).setdefault("pending_hurts", []).extend(hurts)
+        here = _spot_of(m, spot_id)
+        if here is not None and here["enemy_instance_id"] == str(inst):
+            hp = _number(here["enemy_hp_percent"] or 1)
     for sp in acted:
         row = _special_spots().get(sp["config"], {})
         hurt = _hurts().get(int(row.get("mission_hurt_config_id") or 0))
@@ -8555,8 +9775,8 @@ def _spring_traps(state, m, spot_id, inst, team_id, hp):
 # Coalition-style force; 0 lets it decide from the row. The client catches bad entries ("Ally数据有误").
 # duration_end_turn: the client removes the force once the turn equals it (0 = never).
 #
-# Their turns: Mission/allyMySideMove (friendly AI, RequestFriendAllyTeamTurn) -> {"ally_move": [...],
-# "all_ally_team_moved", "type5_score"}; Mission/friendTeamMove (friends' support echelons) ->
+# Their turns: Mission/allyMySideMove (friendly AI, RequestFriendAllyTeamTurn), one force a call (see
+# ally_my_side_move); Mission/friendTeamMove (friends' support echelons) ->
 # {"all_friend_team_moved", "type5_score"}; third parties: Mission/startOtherSideTurn ->
 # othersideTurnMove -> endOtherSideTurn, parsed like startEnemyTurn (enemy_move/ally_move/
 # change_belong all optional; endOtherSideTurn reads type5_score).
@@ -8570,9 +9790,9 @@ def _spring_traps(state, m, spot_id, inst, team_id, hp):
 # ai_content's first part; the codes are stc team_ai's, force 3/4): 101 Patrol (the ai_content route,
 # back and forth), 102 Alert (toward the nearest hostile unit within 2 nodes), 103 Expand (toward
 # the nearest node its side doesn't hold), 1 Eliminate (toward the nearest hostile unit), 2 Capture
-# (toward the other side's Command Post); others hold. Friendly forces move in allyMySideMove,
-# enemy-side forces in startEnemyTurn, third parties in startOtherSideTurn, each reported as ally_move
-# [{squad_instance_id, ally_instance_id, from_spot_id, to_spot_id, hp_percent, hostage_hp,
+# (toward the other side's Command Post); others hold. Friendly forces move in allyMySideMove (and fight
+# what they step onto in the client's battle), enemy-side forces in startEnemyTurn, third parties in
+# startOtherSideTurn, the last two reported as ally_move [{squad_instance_id, ally_instance_id, from_spot_id, to_spot_id, hp_percent, hostage_hp,
 # hostage_id}] (DeploymentController$$AnalysicsEnemyAllyMove). Hostile: friendly forces hunt enemies
 # and enemy-side/third-party forces; enemy-side forces hunt our units and friendly forces; third
 # parties hunt everyone.
@@ -8833,7 +10053,7 @@ def _ally_units(gun_ids):
             eq = _ally_equips_table().get(str(row.get(slot) or 0))
             if eq is not None:
                 equips[str(eq["id"])] = dict({k: str(v) for k, v in eq.items()}, edit_type=2)
-    return guns, equips
+    return guns, equips or []       # an empty list, never {} (live)
 
 
 def _ally_left(reply, team):
@@ -8887,8 +10107,11 @@ def _side_on(m, spot_id, side):
     return side in forces
 
 
-def ally_stand_rules(m, side, reply):
-    """Condition 3 at the end of a side's turn, for the tokens of that side."""
+def ally_stand_rules(m, side, reply, fresh=()):
+    """Condition 3 at the end of a side's turn, for the tokens of that side. A force in fresh came in during this action:
+    the client meets it in this reply's night_ally, read after the betrays, and failed on a betray of a force it didn't
+    have yet (MissionAction$$ReturnAllyResources; 10611's Vector, brought in with her area by holding 93229, which also
+    turns her: the user's crash). Its rule waits for the next reply (tokens_next, read at startTurn)."""
     for iid, a in list((m.get("allies") or {}).items()):
         row = _ally_teams().get(a["ally_team_id"], {})
         tokens = set()
@@ -8905,7 +10128,10 @@ def ally_stand_rules(m, side, reply):
             if str(iid) not in (m.get("allies") or {}):
                 break
             here = int(a["spot"]) == int(spot) if int(a["belong"]) == side else _side_on(m, spot, side)
-            if here:
+            if here and str(iid) in {str(x) for x in fresh}:
+                if tok not in m.setdefault("tokens_next", []):
+                    m["tokens_next"].append(tok)
+            elif here:
                 _merge_ally(reply, ally_changes(m, ALLY_ON_STAND, tok, reply, only=iid))
     return reply
 
@@ -8948,7 +10174,10 @@ def ally_changes(m, cond, value, reply=None, only=None):
             continue
         row = _ally_teams().get(a["ally_team_id"], {})
         spot = _spot_of(m, a["spot"])
-        hit = _ally_rule(row.get("transform_condition"), _spot_nums(m, cond, row.get("transform_number")), cond, value)
+        # a turn rule counts from the turn the force joined another side, when it did (player, 2026-12-11: Last Rain
+        # in the World EX's forces, "on turn 3 / 5 / 6 leave", count turns since they joined)
+        own = int(value) - int(a["joined_turn"]) if cond == ALLY_ON_TURN and a.get("joined_turn") is not None else value
+        hit = _ally_rule(row.get("transform_condition"), _spot_nums(m, cond, row.get("transform_number")), cond, own)
         if hit is not None:
             result = _pick(row.get("transform_result"), *hit) or "0"
             kind, _, hostage = result.partition(":")
@@ -8963,6 +10192,7 @@ def ally_changes(m, cond, value, reply=None, only=None):
             gun, _, hp = hostage.partition("-")
             if spot is not None and gun.isdigit():
                 spot.update(hostage_id=gun, hostage_hp=hp or "1", hostage_max_hp=hp or "1")
+                m["hostages_made"] = int(m.get("hostages_made") or 0) + 1
             out["ally_instance_transform"][iid] = entry
             left.append(a["ally_team_id"])
             continue
@@ -8974,6 +10204,7 @@ def ally_changes(m, cond, value, reply=None, only=None):
             continue
         old = a["belong"]
         a["belong"] = int(side)
+        a["joined_turn"] = int(m["turn"])
         a.setdefault("betrayed", []).append(list(hit))
         guns = [x for x in _pick(row.get("betray_result_guns"), *hit).split("|") if x.strip().isdigit()]
         if guns:
@@ -9046,8 +10277,19 @@ def _occupied(m, me):
     return taken | {int(a["spot"]) for iid, a in (m.get("allies") or {}).items() if iid != me}
 
 
+def _force_prey(m, a):
+    """Our echelons' nodes a force hostile to us may step onto; the client then fights it there and
+    reports it with battleFinish (recorded: 19 enemy-side and 52 third-party steps). Not one an enemy
+    attacks this turn or another force stands on, nor a friend's echelon."""
+    row = _ally_teams().get(a["ally_team_id"], {})
+    if a["belong"] == ALLY_FRIENDLY or int((_ids(_ally_ai(a, row)[0]) or [0])[0]) == TEAM_QUIET_PATROL:
+        return set()
+    return (_echelon_spots(m) - _friend_spots(m) - _ally_spots(m)
+            - {int(s["spot_id"]) for s in _enemy_spots(m)} - {int(s) for s in m.get("enemy_attacks") or {}})
+
+
 def _ally_step(m, iid, a, rng, past_own=False):
-    """The spot a force moves to this turn, or None. It never enters an occupied spot (past_own:
+    """The spot a force moves to this turn, or None. It enters an occupied spot only to attack (past_own:
     as if its own side's forces weren't in the way, the step it would rather wait for)."""
     mid, here = m["mission_id"], int(a["spot"])
     row = _ally_teams().get(a["ally_team_id"], {})
@@ -9055,7 +10297,12 @@ def _ally_step(m, iid, a, rng, past_own=False):
     ai = int((_ids(ai_text) or [0])[0])
     if any(j != iid and int(b["spot"]) == here and b["belong"] != a["belong"] for j, b in m["allies"].items()):
         return None         # it met a force of another side here: both stay (105: 2211 after 2214 came, recorded)
-    blocked = _occupied(m, iid)
+    targets = _force_prey(m, a)
+    blocked = _occupied(m, iid) - targets
+    if mid in DIVISION_AREAS:
+        blocked |= {int(s["spot_id"]) for s in m["spots"] if _hidden(s)}
+        if here in blocked:
+            return None         # its area isn't open yet
     if past_own:
         blocked = blocked - _own_side_spots(m, iid, a)
     hostile = _hostile_spots(m, a["belong"], iid)
@@ -9099,14 +10346,11 @@ def _ally_step(m, iid, a, rng, past_own=False):
         goal = {int(sp["spot_id"]) for sp in m["spots"] if sp["belong"] == theirs and types.get(int(sp["spot_id"])) == SPOT_HQ} or None
     if not goal:
         return None
-    # a force never steps onto a heliport or HQ that isn't its side's (129: its patrols to 91324,
-    # a heliport we held, and 91326, a neutral one, stood still; the one to 91329 went, recorded)
-    mine = (BELONG_OURS if a["belong"] == ALLY_FRIENDLY else BELONG_ENEMY if a["belong"] == ALLY_ENEMY_SIDE
-            else "0" if a["belong"] == ALLY_THIRD else None)
-    types = _spot_types(mid)
-    blocked = blocked | {int(sp["spot_id"]) for sp in m["spots"] if types.get(int(sp["spot_id"])) in (SPOT_HQ, SPOT_HELIPORT)
-                         and sp["belong"] != mine}
+    # forces patrol across heliports and HQs of any side (the patrol route is what they follow)
     nxt = _ally_toward(mid, here, goal, blocked - goal)
+    if a["belong"] != ALLY_FRIENDLY and (nxt is None or nxt in blocked):
+        # others hold every way: it steps closer behind them, as enemies do
+        nxt = _approach(mid, here, set(goal), blocked, set()) or nxt
     meets = nxt is not None and nxt in goal and nxt in _ally_spots(m) and nxt not in _echelon_spots(m) \
         and nxt not in {int(sp["spot_id"]) for sp in _enemy_spots(m)}
     if meets and ai in (TEAM_ALERT, AI_ELIMINATE):
@@ -9161,9 +10405,14 @@ def _ally_entered(state, m, iid, a):
 
 
 def _ally_battle_reply(m, reply):
+    _take_teleports(m, reply)
     battles = m.pop("ally_battles", None)
     if battles:
         reply["ally_battle"] = battles
+    met = m.pop("no_battle", None)
+    m.pop("met", None)
+    if met:
+        reply["nobattle_ally_life_change"] = met
     for team in m.pop("ally_fight_dead", None) or []:
         _ally_left(reply, team)
     beaten = m.pop("ally_fight_dead_enemy", None)
@@ -9211,7 +10460,7 @@ def _move_allies_pass(m, todo, moves, rng, state, wait=False):
                      and any(j == k for k, _ in todo)}
             if want is not None and want in ahead:
                 continue        # the one ahead moves first
-            if want is not None and want not in _occupied(m, iid):
+            if want is not None and want not in _occupied(m, iid) - _force_prey(m, a):
                 nxt = want      # its own way, even with its side further along it (they move too)
         if nxt is None:
             nxt = _ally_step(m, iid, a, rng)
@@ -9234,10 +10483,15 @@ def _move_allies_pass(m, todo, moves, rng, state, wait=False):
             dst.update(hostage_id="0", hostage_hp="0", hostage_max_hp="0")
             moves[-1]["hostage_id"] = 0
             m["hostages_lost"] = int(m.get("hostages_lost") or 0) + 1
-        if there:
+        if there and not (a["belong"] == ALLY_FRIENDLY and all(b["belong"] != ALLY_FRIENDLY for _, b in there)):
+            # a friendly force's fight on our turn is the client's, like one onto an enemy
+            # (map 96, recorded); others are settled here
             _ally_fight(m, iid, a, there, int(nxt))
             if iid not in (m.get("allies") or {}):
                 continue
+        if not there and not int(dst.get("enemy_team_id") or 0) and int(nxt) not in _echelon_spots(m):
+            _ally_hops(m, iid, a, src["spot_id"] if src is not None else None)
+            dst = _spot_of(m, a["spot"])
         if int(dst.get("enemy_team_id") or 0) and a["belong"] == ALLY_THIRD:
             # a third party fights it out here; a friendly force's fight is the client's
             # (battleFinish with the force's dolls, recorded on 11116 after allyMySideMove)
@@ -9332,7 +10586,18 @@ def _ally_fight(m, iid, a, there, spot_id):
     """Forces of two sides on one spot fight it out (ally_battle). Recorded (105, twice): two forces of
     one enemy team (2224) met and both were gone, win_ally_instance_id 0 and survive_force -1.
     APPROXIMATION: unequal forces (by combat effectiveness, _force_strength): the stronger
-    survives, weakened by the loser's share (ally_enemy_hp_percent); no such fight is recorded."""
+    survives, weakened by the loser's share (ally_enemy_hp_percent); no such fight is recorded.
+    A friendly force that never fights is destroyed for its damage instead (recorded at 7423, startOtherSideTurn:
+    "otherside" left at 0.85)."""
+    prey = next((j for j, b in there if b["belong"] == ALLY_FRIENDLY and _no_battle_damage(b) is not None), None)
+    if prey is not None and a["belong"] != ALLY_FRIENDLY:
+        a["hp"] = round(max(0.0, float(a.get("hp") or 1) - _no_battle_damage(m["allies"][prey]) / 100), 4)
+        _force_destroyed(m, prey, spot_id, "otherside" if a["belong"] == ALLY_THIRD else "enemyside",
+                         a["hp"], _ally_boss_hp(a) if a["hp"] > 0 else 0)
+        if a["hp"] <= 0:
+            _remove_ally(m, iid)
+            m["ally_fight_dead"].append(a["ally_team_id"])
+        return
     before = [_ally_json(m, b) for _, b in there] + [_ally_json(m, a)]
     sides = [(j, b) for j, b in there] + [(iid, a)]
     power = {j: _force_strength(m, b) for j, b in sides}
@@ -9401,11 +10666,35 @@ def _once_per_turn(m, key):
 
 
 def ally_my_side_move(state, body, rng=random):
+    """Mission/allyMySideMove: one friendly force a call, as recorded (map 96): act_type 2 with its
+    step as one object in ally_move (DeploymentController$$RequestFriendAllyTeamTurnHandle reads
+    ally_move["ally_instance_id"]; a list makes it fail and no force moves), all_ally_team_moved 0;
+    a force that stays gets a step onto its own spot (night maps: _night_force_moves). Once all have had theirs: act_type 0,
+    all_ally_team_moved 1. The client calls again after each, first fighting the force's battle
+    when it stepped onto a hostile unit (battleFinish on that spot, the force's dolls in "guns")."""
     m = _mission(state)
     if m is None:
         return None
-    moves = _move_allies(m, ALLY_FRIENDLY, rng, state) if _once_per_turn(m, "allies_moved") else []
-    return _ally_battle_reply(m, {"ally_move": moves, "all_ally_team_moved": True, "type5_score": 0})
+    if m.get("allies_turn") != int(m["turn"]):
+        m["allies_turn"], m["allies_done"] = int(m["turn"]), []
+    done = m["allies_done"]
+    todo = [iid for iid, a in sorted((m.get("allies") or {}).items(), key=lambda kv: int(kv[0]))
+            if a["belong"] == ALLY_FRIENDLY and not a.get("myside") and iid not in done]
+    if not todo:
+        return _ally_battle_reply(m, {"act_type": ACT_ALLIES_DONE, "all_ally_team_moved": 1, "type5_score": 0})
+    iid = todo[0]
+    done.append(iid)
+    here, forces = int(m["allies"][iid]["spot"]), _force_teams(m)
+    moves = _move_allies(m, ALLY_FRIENDLY, rng, state, only={iid})
+    mv = moves[0] if moves else {"squad_instance_id": 0, "ally_instance_id": int(iid), "from_spot_id": here,
+                                 "to_spot_id": here, "hp_percent": 1.0, "hostage_hp": 0, "hostage_id": 0}
+    mv.update(to_hostage_id=str(mv["hostage_id"]), to_hostage_hp=str(mv["hostage_hp"]))
+    reply = {"act_type": ACT_ALLY_STEP, "ally_move": mv, "all_ally_team_moved": 0, "type5_score": 0}
+    _night_force_moves(state, m, reply, forces)
+    return _reveal(state, m, _effect_keys(m, _ally_battle_reply(m, reply)))
+
+
+ACT_ALLIES_DONE, ACT_ALLY_STEP = 0, 2
 
 
 # --- friends' support echelons -----------------------------------------------------------
@@ -9580,6 +10869,8 @@ def _friend_battle_end(state, m, body, spot, pending, attack, key, won, rng):
             f["spot"] = spot["spot_id"]     # beside a freed hostage it stays where it was
     elif not won:
         (m.get("friends") or {}).pop(key, None)         # beaten or retreated: off the map
+        if attack is not None:
+            _attacker_takes(state, m, foe, spot)
     reply = _check_loss(state, m, _effect_keys(m, reply))
     return _reveal(state, m, reply if "mission_lose_result" in reply else _check_win(state, m, reply))
 
@@ -9632,19 +10923,22 @@ def _third_parties_hold(m):
     return taken
 
 
-def other_side_turn(state, body):
+def other_side_turn(state, body, end=False):
     """startOtherSideTurn / othersideTurnMove / endOtherSideTurn: third parties take their step once a
-    turn (in the first of these calls)."""
+    turn (in the first of these calls) and the spots they stand on at endOtherSideTurn."""
     m = _mission(state)
     if m is None:
         return None
     _expire_allies(m)
     first = _once_per_turn(m, "third_moved")
+    forces = _force_teams(m)
     moves = _move_allies(m, ALLY_THIRD, state=state) if first else []
-    reply = _ally_battle_reply(m, {"type5_score": 0, "enemy_move": [], "ally_move": moves})
-    if first:
-        # third parties take the spots they stand on (105: endOtherSideTurn change_belong
-        # {"9270": 0, ...}, recorded)
+    reply = _night_force_moves(state, m, {"type5_score": 0, "enemy_move": [], "ally_move": moves}, forces)
+    reply = _ally_battle_reply(m, reply)
+    if end and _once_per_turn(m, "third_held"):
+        # third parties take the spots they stand on once their turn ends (105: endOtherSideTurn
+        # change_belong {"9270": 0, ...}, recorded; taking them with the moves showed VA-11 Adolescence's
+        # Army capturing as it walked, player report)
         taken = _third_parties_hold(m)
         if taken:
             reply["change_belong"] = taken
@@ -9652,7 +10946,11 @@ def other_side_turn(state, body):
     if first:
         _recorded_markers(m, "startOtherSideTurn")
     # recorded (11116): the special spots, cooldowns and step list come in these replies too
-    return _reveal(state, m, _effect_keys(m, reply))
+    return _night_belongs(m, _reveal(state, m, _effect_keys(m, reply)))
+
+
+def end_other_side_turn(state, body):
+    return other_side_turn(state, body, end=True)
 
 
 def reinforce_ally(state, body):
@@ -9846,9 +11144,26 @@ def coin_battle_finish(state, body, rng=random):
 
 
 def unlock_mission(state, body):
+    """Spend the map's open_mission_items (VA-11: 100 of item 8002, from the café talks) and open it with every
+    difficulty of it: the maps of its campaign with its mapped_mission_id (recorded: one unlock opened all
+    three). The client takes the items off its own count (OPSPanelController.RequestUnClockCampaigns), so the
+    save must match."""
     mid = int((body or {}).get("mission_id") or 0)
-    if mid in _missions():
-        _mission_record(state, mid)
+    ms = _missions()
+    if mid not in ms:
+        return "1"
+    row = ms[mid]
+    same = [mid] + ([i for i, r in ms.items() if i != mid and r["campaign"] == row["campaign"]
+                     and str(r.get("mapped_mission_id") or "0") == str(row.get("mapped_mission_id"))]
+                    if str(row.get("mapped_mission_id") or "0") != "0" else [])
+    had = next((r for r in state.get("mission_with_user_info") or [] if str(r["mission_id"]) == str(mid)), None)
+    if had is None or had.get("is_open") != "1":
+        for key, n in _key_pairs(row.get("open_mission_items")):
+            item = _item_row(state, key)
+            item["number"] = str(max(0, int(item["number"] or 0) - n))
+    for i in same:
+        rec = _mission_record(state, i)
+        rec["is_open"], rec["is_close"] = "1", "0"
     return "1"
 
 
@@ -9861,6 +11176,54 @@ def unlock_mission(state, body):
 # mission_event (mods/collab_events makes the collaborations permanent) are applied here, to the
 # reply only: turning the mod off brings the saved list back.
 EVENT_PERMANENT = 2
+
+
+# Event starts besides mission_event.init_mission_id: every map of the event's campaigns that nothing opens
+# (player rule: "keyless maps open, unless the event chains them using other fields"). A map is chained when it
+# has open_mission_keys or open_mission_items, is a branch_next_mission_id, or is the chapter's next map
+# (_open_next: same campaign, if_emergency and duplicate_type, sub + 1) in a campaign that doesn't chain by keys.
+# In a campaign that does, sub order is no chain: VA-11 -32 runs Lite 1-8, EX 9-16, Habanera 17, normal 18-25 in
+# one campaign, and each difficulty starts keyless (10277, 10285, 10980).
+def _blank(value):
+    return str(value or "").strip() in ("", "0")
+
+
+@lru_cache(maxsize=1)
+def _campaign_starts():
+    ms = _missions()
+    branch = {i for r in ms.values() for i in _ids(str(r.get("branch_next_mission_id") or "").replace(";", ","))}
+    keyed = {r["campaign"] for r in ms.values() if not _blank(r.get("open_mission_keys"))}
+    place = {(r["campaign"], r["if_emergency"], r["duplicate_type"], int(r["sub"] or 0)) for r in ms.values()}
+    out = {}
+    for r in ms.values():
+        if not _blank(r.get("open_mission_keys")) or not _blank(r.get("open_mission_items")) or int(r["id"]) in branch:
+            continue
+        if r["campaign"] not in keyed and (r["campaign"], r["if_emergency"], r["duplicate_type"], int(r["sub"] or 0) - 1) in place:
+            continue
+        out.setdefault(r["campaign"], []).append(int(r["id"]))
+    return {c: sorted(v) for c, v in out.items()}
+
+
+def open_event_starts(state):
+    """Open each permanent event's starting maps (mission_event.init_mission_id, and every map of its campaigns that
+    nothing chains: _campaign_starts) that the save has no record of: the live server opened them for everyone while
+    the event ran, so a save from someone who never played it (a collab that mods/collab_events keeps) has none,
+    and the client locks the map ("Clear ... to unlock!"). Returns the maps opened."""
+    known = {str(r.get("mission_id")) for r in state.get("mission_with_user_info") or []}
+    starts = _campaign_starts()
+    opened = []
+    for row in stc.table("mission_event"):
+        if int(row.get("type") or 0) != EVENT_PERMANENT:
+            continue
+        mids = _ids(str(row.get("init_mission_id") or ""))
+        for c in (int(x) for x in str(row.get("mission_campaign") or "").split(",") if x.strip().lstrip("-").isdigit()):
+            mids += starts.get(c, [])
+        for mid in dict.fromkeys(str(x) for x in mids):
+            if int(mid) in _missions() and mid not in known:
+                _mission_record(state, mid)["is_open"] = "1"
+                known.add(mid)
+                opened.append(int(mid))
+    return opened
 
 
 def event_info(saved):

@@ -1,6 +1,7 @@
 """Server settings. Override any value with an environment variable of the same name."""
 import json
 import os
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -135,14 +136,41 @@ def pc_dir(game):
     return Path(game) / "GirlsFrontLine_Data" / "StreamingAssets" / "Res" / "Pc"
 
 
-def original_bundles(pattern):
-    """An original bundle by name or *pattern: kept by setup, in an archive, or in the source folder."""
-    folders = [PRISTINE_DIR, ARCHIVE_DIR / "cdn" / "pc"] + ([pc_dir(SOURCE_DIR)] if SOURCE_DIR else [])
+def original_bundles(pattern, outside_game=False):
+    """An original bundle by name or *pattern: kept by setup or a mod build, in an archive, or in the source folder.
+    Without a separate source the game folder is the source: a build keeps what it overwrites there in PRISTINE_DIR,
+    which is looked in first. outside_game: leave the game folder out."""
+    source = SOURCE_DIR or GAME_DIR
+    folders = [PRISTINE_DIR, ARCHIVE_DIR / "cdn" / "pc"]
+    if not (outside_game and source == GAME_DIR):
+        folders.append(pc_dir(source))
     for folder in folders:
         hits = sorted(folder.glob(pattern)) if folder.is_dir() else []
         if hits:
             return hits
     return []
+
+
+def replace_file(src, dst, wait=5.0):
+    """Move src over dst. Windows refuses while another program (a virus scan, the search indexer, a backup)
+    has either file open, usually for a moment: tried again for up to wait seconds."""
+    end = time.monotonic() + wait
+    pause = 0.02
+    while True:
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+        time.sleep(pause)
+        pause = min(pause * 2, 0.25)
+
+
+def write_new(path, data):
+    """Write a built bundle as a new file: the old one may be hard-linked into the game copy."""
+    tmp = Path(path).with_name(Path(path).name + ".tmp")
+    tmp.write_bytes(data)
+    replace_file(tmp, path)
 
 
 def base_package():

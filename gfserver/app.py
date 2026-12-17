@@ -6,6 +6,7 @@
 Game requests are x-www-form-urlencoded with: uid, outdatacode (AuthCode(body, sign)) or
 signcode (AuthCode(sign, sign)), req_id, plus any per-request extra fields.
 """
+import email
 import json
 import logging
 import logging.handlers
@@ -126,16 +127,36 @@ def _record_unhandled(req):
     log.warning("UNHANDLED %s body=%s", req.function, json.dumps(req.body, ensure_ascii=False)[:300])
 
 
+def _multipart(kind, data):
+    """The fields of a multipart/form-data body, {name: [text, ...]}."""
+    msg = email.message_from_bytes(b"Content-Type: " + kind.encode("latin-1", "replace") + b"\r\n\r\n" + data)
+    out = {}
+    for part in msg.get_payload() if msg.is_multipart() else []:
+        name = part.get_param("name", header="content-disposition")
+        if name:
+            out.setdefault(str(name), []).append((part.get_payload(decode=True) or b"").decode("utf-8", "replace"))
+    return out
+
+
 class GFHandler(BaseHTTPRequestHandler):
     server_version = "gfserver"
 
     def _form(self):
         n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
-        query = urllib.parse.urlsplit(self.path).query
-        merged = urllib.parse.parse_qs(query, keep_blank_values=True)
-        merged.update(urllib.parse.parse_qs(raw, keep_blank_values=True))
-        return {k: v[-1] for k, v in merged.items()}
+        data = self.rfile.read(n) if n else b""
+        raw = data.decode("utf-8", "replace")
+        url = urllib.parse.urlsplit(self.path)
+        merged = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+        kind = self.headers.get("Content-Type") or ""
+        if kind.lower().startswith("multipart/form-data"):
+            merged.update(_multipart(kind, data))
+        else:
+            merged.update(urllib.parse.parse_qs(raw, keep_blank_values=True))
+        form = {k: v[-1] for k, v in merged.items()}
+        if url.path.endswith("/Index/crashLog") and "outdatacode" not in form:
+            # the report the client sends as it closes: kept however it comes
+            form["_raw"] = f"{self.command} {kind} {n} bytes, {self.headers.get('Transfer-Encoding') or 'plain'}\n{raw[:50000]}"
+        return form
 
     def _serve_cdn(self):
         # The resource config is requested as <cdn root>/<encrypted name>.txt?r=<ts> (the copy's

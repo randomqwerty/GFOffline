@@ -14,6 +14,16 @@ function GF_MOD_ERROR(where, err)
 	end)
 end
 
+-- True when the named mod is in the game data now (the server's mods= line; none when mods are off)
+function GF_MOD_ON(name)
+	for m in string.gmatch(GF_OPTIONS.mods or "", "[^,]+") do
+		if m == name then
+			return true
+		end
+	end
+	return false
+end
+
 -- BattleCharacterData.name is the unit's code and id run together (MP41Mod221024991)
 function GF_STRIP_ID(name, id)
 	if name == nil then

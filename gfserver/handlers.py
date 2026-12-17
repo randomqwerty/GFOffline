@@ -6,6 +6,7 @@ to app.py, which logs the decrypted payload so the next handler can be written f
 import datetime
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -224,6 +225,9 @@ def _index_reply(req, store, acct):
     granted = mods.apply_grants(state, req.uid)
     if granted:
         log.info("mod grants added to the save: %s", granted)
+    opened = missions.open_event_starts(state)
+    if opened:
+        log.info("your save: first maps of permanent events opened: %s", opened)
     if mod_save.unworn_missing(state):
         log.info("your save: equipment slots naming equipment you no longer have emptied")
     store.save_player(req.uid, state)
@@ -265,6 +269,8 @@ def _change_state(req, store, change):
         state["_mission"]["resume_seen"] = True       # the login that sent it back was read (missions.resume_info)
     undo_step = map_undo.before(req.uid, req.function, state)
     reply = change(state)
+    if str(req.function).startswith("Mission/"):
+        missions.send_died(state, req.function, reply)
     if (isinstance(reply, dict) and "type5_score" not in reply and str(req.function).startswith("Mission/")
             and state.get("_mission") and missions.score_rule(state["_mission"]["mission_id"]) is not None):
         # every map reply on a score map carries the score, so points show the moment they're
@@ -444,7 +450,8 @@ for _name, _fn in {
     "Squad/finishSkill": upgrades.squad_finish_skill, "Squad/quickSkill": upgrades.squad_finish_skill,
     "Dorm/kalinaFavor": lambda s, b: "1", "Index/noticeRead": lambda s, b: "1", "Manual/view": lambda s, b: "1",
     "Explore/setTeam": account.explore_set_team, "Explore/setItem": account.explore_set_item,
-    "Explore/cancel": account.explore_cancel, "Index/tips": lambda s, b: "1",
+    "Explore/cancel": account.explore_cancel, "Index/tips": missions.tips,
+    "Mission/combinationInfo": missions.combination_info,
     "Outhouse/establish_upgrade": account.establish_upgrade, "Dorm/change": account.dorm_change,
     "Targettrain/addCollect": account.target_add, "Targettrain/delCollect": account.target_del,
     "Targettrain/lockCollect": account.target_lock,
@@ -546,10 +553,12 @@ for _name, _fn in {
     "Mission/saveHostage": missions.save_hostage,
     "Mission/accountMission": missions.account_mission, "Mission/missionGroupReset": missions.mission_group_reset,
     "Mission/skip": missions.skip_missions, "Mission/weakReset": missions.weak_reset,
+    "Mission/avg": missions.mission_avg, "Mission/weakResetCampaign": missions.weak_reset_campaign,
     "Index/getEventInfo": lambda s, b: [],
     # RequestDrawEvent {mission_group_id}: draw_info [{draw_event_id, draw_num, draw_endtime}], the
-    # same entries as Mission/drawEvent's list (RequestDrawEvent$$SuccessJsonHandleData)
-    "Mission/eventDraw": lambda s, b: {"draw_info": events.draw_list(s, b)},
+    # same entries as Mission/drawEvent's list (RequestDrawEvent$$SuccessJsonHandleData); the ZLS panel also reads mission_avg
+    "Mission/eventDraw": lambda s, b: dict({"draw_info": events.draw_list(s, b)}, **(
+        {"mission_avg": missions.mission_avgs(s)} if missions.mission_avgs(s) else {})),
     # buildings, allied / third-party forces, chip special skills (missions.py)
     "Mission/squadAttackBuilding": missions.squad_attack_building,
     "Mission/sangvisAttackBuilding": missions.sangvis_attack_building,
@@ -563,7 +572,7 @@ for _name, _fn in {
     "Mission/allyMySideMove": missions.ally_my_side_move, "Mission/friendTeamMove": missions.friend_team_move,
     "Mission/reinforceFriendTeam": missions.reinforce_friend,
     "Mission/startOtherSideTurn": missions.other_side_turn, "Mission/othersideTurnMove": missions.other_side_turn,
-    "Mission/endOtherSideTurn": missions.other_side_turn,
+    "Mission/endOtherSideTurn": missions.end_other_side_turn,
     "Mission/reinforceAllyTeam": missions.reinforce_ally,
     "Mission/allyTeamAi": missions.ally_ai, "Mission/friendTeamAi": missions.friend_ai,
     "Mission/allyMysideSet": lambda s, b: "1",      # allied force formation before deploying; reply not read
@@ -773,8 +782,12 @@ def crash_log(req: Request) -> Response:
                     body = {"context": text}
                 break
     context = body.get("context", "") if isinstance(body, dict) else body if isinstance(body, str) else ""
+    if not context and any(req.form.get(k) for k in ("context", "condition", "stackTrace")):
+        # ConnectionController$$ProcessExceptionReport names its parts
+        context = "\n".join(str(req.form[k]) for k in ("context", "condition", "stackTrace", "clientVersion") if req.form.get(k))
     if not context:
-        context = "(not readable) " + json.dumps({k: v for k, v in req.form.items() if k != "signcode"}, ensure_ascii=False)[:20000]
+        context = "(not readable) " + json.dumps({k: v for k, v in req.form.items() if k != "signcode"}, ensure_ascii=False)[:60000]
+        context = re.sub(r"(signcode[^A-Za-z0-9]+)[A-Za-z0-9%+/=]+", r"\1...", context)
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     with open(config.LOG_DIR / "client_crash.log", "a", encoding="utf-8") as f:
         f.write(f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} uid={req.uid}\n{context}\n")

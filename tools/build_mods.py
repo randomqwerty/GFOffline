@@ -104,7 +104,7 @@ def build_profiles_bundle(chapters, edits, src, out):
         asset.m_Script = edit_lines(raw, file_edits, name).decode("utf-8", "surrogateescape")
         asset.save()
         print(f"  config: {name} {len(file_edits)} line(s)")
-    out.write_bytes(env.file.save(packer="original"))
+    config.write_new(out, env.file.save(packer="original"))
 
 
 ALIASES_FILE = ROOT / "build" / "asset_aliases.json"
@@ -199,8 +199,8 @@ def wanted_art(found, chapters, index):
 
 def build_art(art, index, out_dir):
     """Give existing images a second path: an AssetBundle's container may list several paths for
-    one asset, so the new path is added to the bundle holding the image (pristine copy from
-    archive/cdn/pc) and declared in the resource config. Returns {bundle file: [new paths]}."""
+    one asset, so the new path is added to the bundle holding the image (from its
+    original, config.original_bundles) and declared in the resource config. Returns {bundle file: [new paths]}."""
     import UnityPy
     by_bundle = {}
     for new, old in sorted(art.items()):
@@ -224,7 +224,7 @@ def build_art(art, index, out_dir):
             cont += [(_full(new), info) for info in infos]
         tree["m_Container"] = sorted(cont, key=lambda c: c[0])
         ab.save_typetree(tree)
-        (out_dir / fname).write_bytes(env.file.save(packer="original"))
+        config.write_new(out_dir / fname, env.file.save(packer="original"))
         built[fname] = {"bundle": bundle, "paths": [n for n, _ in pairs]}
         for new, old in pairs:
             print(f"  art: {new} = {old[len(DABAO):]}")
@@ -273,7 +273,7 @@ def build_text_bundle(texts, src, out):
         asset.m_Script = new.decode("utf-8", "surrogateescape")
         asset.save()
         print(f"  text: {path.rsplit('/', 1)[1]} {len(entries)} key(s)")
-    out.write_bytes(env.file.save(packer="original"))
+    config.write_new(out, env.file.save(packer="original"))
 
 
 def story_container(env):
@@ -319,7 +319,18 @@ def build_story_bundle(found, src, out):
         asset.m_Script = raw.decode("utf-8", "surrogateescape")
         asset.save()
     print(f"  story: {len(files)} file(s)")
-    out.write_bytes(env.file.save(packer="original"))
+    config.write_new(out, env.file.save(packer="original"))
+
+
+def _put(src, dst):
+    """src in dst's place: linked, or copied on a drive that can't. Replaced, never written into: dst may be a link too."""
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
 
 
 def copy_into_game(src, name, ours=False):
@@ -327,13 +338,15 @@ def copy_into_game(src, name, ours=False):
     if "steamapps" in (p.lower() for p in GAME_PC.parts):
         raise SystemExit(f"refusing to write inside a Steam library: {GAME_PC}")
     dst = GAME_PC / name
-    if not ours and dst.exists() and not config.original_bundles(name):     # playing from the source folder: keep what's overwritten
+    if not ours and dst.exists() and not config.original_bundles(name, outside_game=True):     # the only original: keep it
         config.PRISTINE_DIR.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(dst, config.PRISTINE_DIR / name)
-    if not dst.exists() or dst.read_bytes() != src.read_bytes():
-        tmp = dst.with_name(dst.name + ".tmp")      # replaced, never written into: dst may be a hard link to the source's file
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, dst)
+    if dst.exists() and os.path.samefile(src, dst):
+        return
+    changed = not dst.exists() or dst.read_bytes() != src.read_bytes()
+    if changed or dst.stat().st_nlink == 1:         # the same bytes stored twice: link them
+        _put(src, dst)
+    if changed:
         print(f"  game copy: {name} updated")
 
 
@@ -414,6 +427,33 @@ def build_game_assets(found, art_files):
     return made, gone
 
 
+def copy_frames(found, game_dir=None):
+    """Animated home backgrounds' frames (game_assets.build_frames) into the game copy's gf_frames/, read by
+    client_patch/home_frames.lua; folders of backgrounds no longer animated are removed. Never into a Steam install."""
+    import game_assets
+    keys = game_assets.build_frames(game_assets.collect(found))
+    game = Path(game_dir or config.GAME_DIR)
+    if not game.is_dir() or "steamapps" in (p.lower() for p in game.resolve().parts):
+        return keys
+    dst = game / "gf_frames"
+    if dst.is_dir():
+        for old in dst.iterdir():
+            if old.name not in keys:
+                shutil.rmtree(old, ignore_errors=True)
+    for key in keys:
+        src = game_assets.FRAMES_DIR / key
+        (dst / key).mkdir(parents=True, exist_ok=True)
+        names = {f.name for f in src.iterdir()}
+        for old in (dst / key).iterdir():
+            if old.name not in names:
+                old.unlink()
+        for f in src.iterdir():
+            out = dst / key / f.name
+            if not out.is_file() or out.read_bytes() != f.read_bytes():
+                shutil.copyfile(f, out)
+    return keys
+
+
 def repair_game_copies(config_file=None, game_pc=None, tree=None):
     """Game files whose size isn't the one the resource config just built gives (a build that stopped part way, or a
     mod turned off whose copy wasn't put back): the client would download them at every login. Each gets back the
@@ -443,9 +483,7 @@ def repair_game_copies(config_file=None, game_pc=None, tree=None):
             dst.unlink()
             print(f"  game copy: {fname} removed (no file of the size the game expects)")
         else:
-            tmp = dst.with_name(dst.name + ".tmp")      # never written into: dst may be a hard link to the source's file
-            shutil.copyfile(src, tmp)
-            os.replace(tmp, dst)
+            _put(src, dst)
             print(f"  game copy: {fname} put back")
         fixed.append(fname)
     return fixed
@@ -512,6 +550,7 @@ def main():
         ALIASES_FILE.unlink(missing_ok=True)
     custom = build_custom_art(found)
     assets, gone = build_game_assets(found, set(art))
+    copy_frames(found)
     fallback_files = build_fallbacks(set(art) | set(assets["replaced"]), set(custom) | set(assets["new"]))
     subprocess.run([sys.executable, str(ROOT / "tools" / "build_resconfig.py")], check=True)
     copy_into_game(built if built.exists() else src, src.name)

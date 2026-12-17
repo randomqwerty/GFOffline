@@ -9,7 +9,8 @@ playing turns records what each turn brought too. From every run this keeps:
   hidden markers the special spots the live server laid itself at the start and at each turn change
                  (gfserver/recordings.py)
 Only map, node, team and marker numbers are written, nothing about the account. Results add up in
-map_recordings.json next to the server, and a log already imported is skipped. The server reads the
+map_recordings.json next to the server, and a log already imported is skipped (one imported before
+night maps were read from night_enemy has those read again, as tools/import_spawns.py). The server reads the
 file again when it changes. A mod's own spawn rules for a map win over these.
 """
 import hashlib
@@ -36,15 +37,24 @@ def import_logs(logs, out=None, say=print):
     data.setdefault("missions", {})
     table_teams = {int(r["id"]): int(r["enemy_team_id"] or 0) for r in stc.table("spot")}
     table_allies = {int(r["id"]): int(r["ally_team_id"] or 0) for r in stc.table("spot")}
-    heliports = import_spawns.heliport_spots()
+    heliports, night = import_spawns.heliport_spots(), import_spawns.night_missions()
     got = {}
+    night_read = data.setdefault("night_read", [])
     for log in logs:
         digest = hashlib.sha256(Path(log).read_bytes()).hexdigest()
-        if digest in data["logs"]:
+        if digest in night_read:
             say(f"{Path(log).name}: already imported")
             continue
+        if digest in data["logs"]:
+            fresh = {}
+            import_spawns.merge({"missions": fresh}, import_spawns.reread(read_log(log), table_teams, table_allies, heliports, night))
+            for mid, entry in fresh.items():
+                recordings.add(data["missions"].setdefault(mid, {}), entry)
+            night_read.append(digest)
+            say(f"{Path(log).name}: night maps read again, {len(fresh)} changed")
+            continue
         entries = read_log(log)
-        spawns = import_spawns.collect(entries, table_teams, table_allies, heliports)
+        spawns = import_spawns.collect(entries, table_teams, table_allies, heliports, night)
         fresh = {}
         import_spawns.merge({"missions": fresh}, spawns)
         for mid, runs in recordings.collect_markers(entries, import_spawns._mission_id).items():
@@ -53,6 +63,7 @@ def import_logs(logs, out=None, say=print):
             recordings.add(data["missions"].setdefault(mid, {}), entry)
             got[int(mid)] = got.get(int(mid), 0) + int((entry.get("turns") or {}).get("1") or 0)
         data["logs"].append(digest)
+        night_read.append(digest)
         say(f"{Path(log).name}: {sum(int((e.get('turns') or {}).get('1') or 0) for e in fresh.values())} "
             f"map starts on {len(fresh)} maps")
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -2,7 +2,15 @@
 the modder's pictures in them.
 
   mod.json "custom_art": {"<new code>": {"from": "<code of the doll it copies>", "skin": <skin id, 0 or none: default look>,
-                                         "images": {"<slot>": "art/<new code>/<slot>.png"}}}
+                                         "base": <skin id>, "images": {"<slot>": "art/<new code>/<slot>.png"}}}
+
+"base": the new code's default look is a copy of that skin of the source (its bundles character_<from>_<base>[_spine]
+and its chibi prefabs, renamed from <from>_<base>), and it has no other looks; the pictures, if any, go into it.
+A skin belongs to the gun ids in its fit_gun, so this is how another doll shows a skin's art. A skin with Live2D
+keeps it: the client loads Pics/Guns/<code>/<code>_big_New_Live2D.prefab (and _D_ for damaged) and the live2d row
+whose code is the doll's (CommonController.LoadBigPic, CommonLive2DController.SetLive2D). Those two prefabs are
+copied from resource_perfab_live2d under the new code (LIVE2D), still using the skin's Live2D model bundle, and the
+mod build adds the row (gfserver/mods.py base_look_live2d).
 
 Slots (SLOTS): portrait, damaged, card (the list pictures; made from the portrait when missing),
 chibi (battle sprite sheet), dorm (dorm sprite sheet). A doll uses the art through its model, the gun
@@ -31,9 +39,13 @@ import hashlib
 import io
 import json
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from gfserver import config  # noqa: E402
 LIST_FILE = ROOT / "build" / "custom_art.json"
 PREFIX = "gfmodart"                     # file names of built copies: PREFIX + bundle name without "_" and "-"
 SUFFIXES = ("", "_he", "_nom", "_spine")
@@ -45,6 +57,7 @@ SHEETS = ("chibi", "dorm")
 SHARED = {"resource_spine": ("assets/resources/dabao/spine/", "prefab"),
           "resource_spine_add": ("assets/resources/dabao/spine/", "prefab_add"),
           "resource_icon_spinehead": ("assets/resources/dabao/pics/icons/spinehead/", "head")}
+LIVE2D = {"resource_perfab_live2d": ("assets/resources/dabao/pics/guns/", "live2d")}   # with "base" only
 CODE = re.compile(r"[A-Za-z][A-Za-z0-9]{1,31}")
 _tree = {}
 
@@ -62,9 +75,6 @@ def _config_tree():
     """The archived resource config's typetree (read once)."""
     if "tree" not in _tree:
         import UnityPy
-        import sys
-        sys.path.insert(0, str(ROOT))
-        from gfserver import config
         meta = json.loads((config.ARCHIVE_DIR / "resconfig.json").read_text("utf-8"))
         _tree["tree"] = next(o for o in UnityPy.load(str(config.ARCHIVE_DIR / meta["file"])).objects
                              if o.type.name == "MonoBehaviour").read_typetree()
@@ -117,9 +127,6 @@ def file_of(name):
 
 
 def _find_original(fname):
-    import sys
-    sys.path.insert(0, str(ROOT))
-    from gfserver import config
     hits = config.original_bundles(fname)
     if hits:
         return hits[0]
@@ -300,7 +307,7 @@ def collect(found):
                     raise ArtError(f"{m['name']}: custom art {code}: the {slot} picture {rel} is missing")
                 images[slot] = f
             out[str(code)] = {"from": str(spec.get("from") or ""), "mod": m["name"], "images": images,
-                              "skin": int(spec.get("skin") or 0)}
+                              "skin": int(spec.get("skin") or 0), "base": int(spec.get("base") or 0)}
     return out
 
 
@@ -453,14 +460,14 @@ def _clone_model(code, src, spec, entries, tree, find, out_dir, listing, written
         path = find(e["resname"] + ".ab")
         v = variant_of(e, src)
         if path is not None:
-            (Path(out_dir) / fname).write_bytes(clone_bundle(Path(path).read_bytes(), src, code, name,
-                                                             spec if v == skin else plain, cabs, look_code(src, v)))
+            config.write_new(Path(out_dir) / fname, clone_bundle(Path(path).read_bytes(), src, code, name,
+                                                                 spec if v == skin else plain, cabs, look_code(src, v)))
             written[fname] = name
             bundles[e["assetBundleName"]] = name
             made += v == 0
         listing.append({"code": code, "from": src, "source": e["assetBundleName"], "bundle": name,
                         "file": fname, "section": sec, "built": path is not None})
-    for shared, (folder, suffix) in SHARED.items() if made else ():
+    for shared, (folder, suffix) in dict(SHARED, **(LIVE2D if spec.get("base") else {})).items() if made else ():
         pf = next(((sec, e) for sec in _sections(tree) for e in tree[sec] if e["assetBundleName"] == shared), None)
         paths = prefab_paths(pf[1], src, folder) if pf else []
         path = find(pf[1]["resname"] + ".ab") if paths else None
@@ -468,7 +475,7 @@ def _clone_model(code, src, spec, entries, tree, find, out_dir, listing, written
         data = clone_prefabs(Path(path).read_bytes(), src, code, name, paths, cabs, bundles) if path else None
         if data:
             fname = file_of(name)
-            (Path(out_dir) / fname).write_bytes(data)
+            config.write_new(Path(out_dir) / fname, data)
             written[fname] = name
             listing.append({"code": code, "from": src, "source": shared, "bundle": name, "file": fname,
                             "section": pf[0], "built": True, "paths": paths})
@@ -483,19 +490,24 @@ def build(custom, out_dir, find=_find_original, tree=None, log=print):
     known = {e["assetBundleName"].lower() for sec in _sections(tree) for e in tree[sec]}
     listing, written = [], {}
     for code, spec in sorted(custom.items()):
-        src = spec["from"]
+        src, base = spec["from"], int(spec.get("base") or 0)
+        if base and src:
+            src = look_code(src, base)
+            spec = dict(spec, skin=0)
         entries = model_entries(tree, src) if src else []
+        if base and not entries:
+            raise ArtError(f"{spec['mod']}: custom art {code}: {spec['from']} has no skin {base}")
         if not entries:
             raise ArtError(f"{spec['mod']}: custom art {code}: {src or '(none)'} is not a T-Doll model the game has")
         if any(f"character_{code.lower()}{s}" in known for s in SUFFIXES):
             raise ArtError(f"{spec['mod']}: custom art {code}: the game already has a model called {code}")
         if not _clone_model(code, src, spec, entries, tree, find, out_dir, listing, written):
             raise ArtError(f"{spec['mod']}: custom art {code}: the art of {src} is not on this computer (press Set up in the launcher)")
-        nu = model_entries(tree, src + "Mod")
+        nu = [] if base else model_entries(tree, src + "Mod")
         if nu and f"{code}Mod" not in custom and not any(f"character_{code.lower()}mod{s}" in known for s in SUFFIXES):
             _clone_model(f"{code}Mod", src + "Mod", {"from": src + "Mod", "mod": spec["mod"], "images": {}, "skin": 0},
                          nu, tree, find, out_dir, listing, written)
-        look = f"skin {spec['skin']}" if spec.get("skin") else "default look"
+        look = f"skin {spec['skin']}" if spec.get("skin") else f"default look from skin {base}" if base else "default look"
         log(f"  custom art: {code} (from {src}, {look}): {', '.join(sorted(spec['images'])) or 'no pictures'}")
     LIST_FILE.parent.mkdir(parents=True, exist_ok=True)
     if listing:

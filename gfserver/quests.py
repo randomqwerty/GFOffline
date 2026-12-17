@@ -954,6 +954,10 @@ KEPT_MAILS = (16, 17)
 # received type 1 mails); the client drops an unlocked one itself when it is claimed (Mail$$IsMailNeedDelete).
 MAILBOX_TYPES = (1, 3, 6)
 
+# Mail types the mailbox doesn't show (Mail$$predicateCommonMail). Their own screens claim them (quests, point event,
+# bingo, career, Loot Rack, daily exploration map), or the client does at the home screen (Mail$$predicateAutoMail: 2, 5, 11, 18, 26).
+NOT_IN_MAILBOX = frozenset((2, 5, 7, 8, 10, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27))
+
 
 def mail_list(state, body):
     """A locked mail stays listed after its end time, as live lists it (locking keeps it)."""
@@ -1007,7 +1011,8 @@ def delete_mails(state, body):
 
 
 def quick_get_all_mails(state, body):
-    """Index/quickGetResourceInMails: claim every unclaimed mail; the reply is one package
-    (RequestQuickGetResourceInMails reads it with Package$$GetPackage)."""
-    picked = [m for m in _mails(state) if not m["if_received"] and m["end_time"] > time.time()]
+    """Index/quickGetResourceInMails, the mailbox's Get All: claim every unclaimed mail the mailbox shows; the
+    reply is one package (RequestQuickGetResourceInMails reads it with Package$$GetPackage)."""
+    picked = [m for m in _mails(state) if not m["if_received"] and m["end_time"] > time.time()
+              and int(m["type"]) not in NOT_IN_MAILBOX]
     return quiet_records(state, _merge(grant(state, m) for m in picked))

@@ -2,8 +2,8 @@
 
 Reply formats (from the client's handlers):
   Index/modName           "1"  {"new_name"}                         RequestChangeName
-  Index/adjutant          "1"  {"adjutant_multi": {...} | json str}  RequestChangeAdjutant
-                               (same shape as the save's user_adjutant_multi)
+  Index/adjutant          "1"  {"adjutant_multi": "single|0|1|20057|4508|0|3|502|0,..."}  RequestChangeAdjutant
+                               (GetAdjutantInfosString; also taken as the save's user_adjutant_multi object)
   Commander/changeGender  "1"  {"gender"}            Commander/changeDressed "1" {"dressed_info"}
   Commander/changeEmoji   "1"  {"emoji" | "commander_emoji"}
   Commander/savePreset    "1"  {"pos", "preset_info"}   Commander/usePreset "1" {"pos"}
@@ -66,8 +66,30 @@ def mod_name(state, body):
     return "1"
 
 
+ADJUTANT_FIELDS = ("index", "target_type", "target_id", "skin_id", "is_sexy", "mod", "background", "adjutant_skin")
+
+
+def adjutant_lines(text):
+    """RequestChangeAdjutant's "kind|index|type|id|skin|sexy|mod|background|adjutant skin,..." (the form of the save's
+    user_record.adjutant_multi) as the user_adjutant_multi object GameData$$ReadUserInfo reads at login."""
+    out = {"single": [], "combined": []}
+    for line in str(text or "").split(","):
+        parts = line.strip().split("|")
+        if len(parts) < 2 or parts[0] not in out:
+            continue
+        out[parts[0]].append(dict(zip(ADJUTANT_FIELDS, (parts[1:] + ["0"] * len(ADJUTANT_FIELDS))[:len(ADJUTANT_FIELDS)])))
+    return out
+
+
 def adjutant(state, body):
-    value = _obj((body or {}).get("adjutant_multi"))
+    raw = (body or {}).get("adjutant_multi")
+    value = _obj(raw)
+    if isinstance(value, str):
+        # the client's packed text (nothing was saved while only JSON was taken: the main screen kept the old one)
+        value = adjutant_lines(value)
+        if not value["single"] and not value["combined"]:
+            return None
+        state.setdefault("user_record", {})["adjutant_multi"] = raw
     if not isinstance(value, dict):
         return None
     state["user_adjutant_multi"] = value
@@ -1217,6 +1239,7 @@ def kalina_level_up(state, body):
 KALINA_GIFT_TITLE = "Kalina's Daily Gift of Thanks"
 KALINA_GIFT_TEXT = ("Dear Commander, \n Thanks so much for taking care of me. Here's a small gift. I hope you'll "
                     "like it, and good luck with your work today!\n\n Your keen Logistics Officer\n Kalina")
+KALINA_MAIL = 1      # MailType.other: waits in the mailbox; the client claims type 5 (attendance) by itself at login
 KALINA_GIFT_IDS = list(range(301, 379)) + list(range(1011, 1081))
 
 
@@ -1255,7 +1278,7 @@ def kalina_gift(state, now=None, rng=random):
     level = int((state.get("kalina_with_user_info") or {}).get("level") or 1)
     steps = kinds[rng.choice(sorted(kinds))]
     pid = steps[min(len(steps) - 1, round(max(0, level - 1) * (len(steps) - 1) / max(1, top - 1)))]
-    mail = quests.send_mail(state, 5, pid, KALINA_GIFT_TITLE, quests._reward(quests.prizes()[pid]), now)
+    mail = quests.send_mail(state, KALINA_MAIL, pid, KALINA_GIFT_TITLE, quests._reward(quests.prizes()[pid]), now)
     mail["content"] = KALINA_GIFT_TEXT
     return mail
 
@@ -1677,15 +1700,69 @@ def target_end_battle(state, body):
         item = next((r for r in state.get("item_with_user_info") or [] if str(r["item_id"]) == iid), None)
         if item is not None:
             item["number"] = str(max(0, int(item["number"]) - int(num)))
+    if row["target_type"] == SPEEDRUN:
+        _note_speedrun(state, mid, body)
+        return {}
     best = state.setdefault("targettrain_best_score", {})
     best[str(mid)] = max(int(best.get(str(mid)) or 0), int((body or {}).get("score") or 0))
     return {}
 
 
+# The special targets (target_type 3) rank wins on two boards (Index/rank type; sub_type: the stage id / 100): the
+# kill time in seconds, endBattle's score (BattleController.finalBattleTimeCache), and the damage taken in percent of
+# the echelon's HP, TotalTakeDamagePercent in log_data. Lower is better on both.
+SPEEDRUN = 3
+SPEEDRUN_BOARDS = {113: "time", 114: "damage"}
+
+
+def _note_speedrun(state, mid, body, now=None):
+    """Keep a won special target's best time and least damage, each with its log_data (the fight's echelon and damage
+    list, which a row of the board opens)."""
+    if str(body.get("is_win")).lower() not in ("1", "true"):
+        return
+    log = body.get("log_data") or ""
+    log = log if isinstance(log, str) else json.dumps(log, ensure_ascii=False, separators=(",", ":"))
+    try:
+        damage = json.loads(log).get("TotalTakeDamagePercent")
+    except (ValueError, AttributeError):
+        damage = None
+    best = state.setdefault("targettrain_speedrun", {}).setdefault(str(mid), {})
+    for key, value, digits in (("time", body.get("score"), 2), ("damage", damage, 3)):
+        if value is None or key == "time" and not float(value) > 0:
+            continue
+        value = round(float(value), digits)
+        if key not in best or value < best[key]["score"]:
+            best[key] = {"score": value, "at": int(now or time.time()), "log": log}
+
+
+def _speedrun_text(value):
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def _speedrun_rank(state, body, now):
+    """A special target's board: the commander's own best, or nobody and rank 0 ("N/A") before the first win. The
+    ranking screen reads last_time and log_data, and a row's rank as a string only (JsonData.op_Explicit in
+    TargetTrainRankingUIController$$AnalysisFinalRankData: a number there stops it)."""
+    ui, card = state["user_info"], _card(state)
+    stage = f"{body.get('sub_type') or 0}01"
+    best = ((state.get("targettrain_speedrun") or {}).get(stage) or {}).get(SPEEDRUN_BOARDS[int(body["type"])])
+    entry = {"rank": "1" if best else "0", "id": 1, "user_id": int(ui.get("user_id") or 0), "user_name": str(ui.get("name", "")),
+             "user_level": int(ui.get("lv") or 1), "server_name": "", "headpic_id": int(card.get("headpic_id") or 0),
+             "frame_id": int(card.get("frame_id") or 0), "score": _speedrun_text(best["score"]) if best else "0",
+             "last_time": best["at"] if best else now, "log_data": best["log"] if best else ""}
+    listed = [entry] if best and not int(body.get("index") or 0) else []
+    return {"rank_list": listed, "count": 1 if best else 0, "rank_count": 1 if best else 0, "user_info": entry,
+            "refresh_time": now + 7 * 86400, "last_time": entry["last_time"]}
+
+
 def target_log(state, body):
     """Targettrain/log {"mission_id"} -> the best score as plain text
     (MissionSelectionDroneTrainSettingController$$RequestGetPersonalRecordHandler shows it)."""
-    return str((state.get("targettrain_best_score") or {}).get(str((body or {}).get("mission_id")), 0))
+    mid = str((body or {}).get("mission_id"))
+    fastest = ((state.get("targettrain_speedrun") or {}).get(mid) or {}).get("time")
+    if fastest:
+        return _speedrun_text(fastest["score"])
+    return str((state.get("targettrain_best_score") or {}).get(mid, 0))
 
 
 def seven_attendance(state, body):
@@ -2080,14 +2157,38 @@ def _live_board(state, body, me, now):
     return dict(saved, rank_list=board[index:index + length], user_info=me, refresh_time=now + 7 * 86400)
 
 
+ZLS_RANK, ZLS_SCORE_ITEM = 1001, "9020"
+
+
+def _zls_rank(state, now):
+    """ZLS's support ranking (type 1001; luapatch 3010 OPSPanelController RefreshRankUI): it reads rank_list rows'
+    id, user_id, score and rank with .Int (numbers, not strings) and commander_info / server_name as text, then
+    user_info.rank, rank_count and zls_support_total (every player's support together: here the commander's own,
+    item 9020, which the panel also shows as the commander's score)."""
+    ui, card = state["user_info"], _card(state)
+    score = next((int(r.get("number") or 0) for r in state.get("item_with_user_info") or []
+                  if str(r.get("item_id")) == ZLS_SCORE_ITEM), 0)
+    entry = {"rank": 1, "id": 1, "user_id": int(ui.get("user_id") or 0), "user_name": str(ui.get("name", "")),
+             "user_level": int(ui.get("lv") or 1), "score": score, "headpic_id": int(card.get("headpic_id") or 0),
+             "frame_id": int(card.get("frame_id") or 0), "commander_info": "", "server_name": ""}
+    return {"rank_list": [entry], "count": 1, "rank_count": 1, "user_info": entry, "zls_support_total": score,
+            "refresh_time": now + 7 * 86400}
+
+
 def rank(state, body, now=None):
     body, now = body or {}, int(now or time.time())
+    if int(body.get("type") or 0) == ZLS_RANK:
+        return _zls_rank(state, now)
+    if int(body.get("type") or 0) in SPEEDRUN_BOARDS:
+        return _speedrun_rank(state, body, now)
     ui, card = state["user_info"], _card(state)
-    entry = {"rank": 1, "id": 1, "user_id": str(ui.get("user_id", "")), "user_name": str(ui.get("name", "")),
+    # rank: a string, as the Theater's final ranking reads it (TheaterRankingUIController$$AnalysisFinalRankData)
+    entry = {"rank": "1", "id": 1, "user_id": str(ui.get("user_id", "")), "user_name": str(ui.get("name", "")),
              "user_level": int(ui.get("lv") or 1), "server_name": "", "server_id": 0, "last_time": now,
              "headpic_id": int(card.get("headpic_id") or 0), "frame_id": int(card.get("frame_id") or 0),
              "score": str(_activity_score(state, body.get("rank_id")))}
-    entry["sum_pt"] = entry["score"]        # the Theater ranking reads sum_pt (TheaterRankingUIController$$AnalysisTotalRankData)
+    # the Theater's rankings read sum_pt (AnalysisTotalRankData) and best_pt (AnalysisFinalRankData)
+    entry["sum_pt"] = entry["best_pt"] = entry["score"]
     board = _live_board(state, body, entry, now)
     if board is not None:
         return board

@@ -7,7 +7,7 @@ the same folder as --source, to patch that folder instead of copying it, unless 
 from tools/archive_live.py instead of downloading the resource config. Safe to run again.
 
 The source folder is only read. Its tables and bundles are what the server works from. The copy holds real copies of
-the files that get patched, run or written (about 350 MB) and hard links to the rest, so it takes little space when it is on
+the files that get patched or may be written (about 330 MB) and hard links to the rest, so it takes little space when it is on
 the same NTFS drive as the source; anywhere else the rest is copied too. After a Steam update, set up again.
 The one thing the game doesn't keep on disk is its resource config (about 2 MB): that comes from the live service once, into archive/, unless --archive has it.
 """
@@ -78,12 +78,13 @@ def check_files(source):
 
 DATA = Path("GirlsFrontLine_Data")
 RES = DATA / "StreamingAssets" / "Res"
-# Real copies: the programs next to the exe (GameAssembly.dll is patched, and anything that writes beside the exe must not
-# reach the game's own files), the patched resources.assets, and every file in StreamingAssets but the bundles and media:
+# Real copies: the files next to the exe (GameAssembly.dll is patched, and the anti-cheat may update its own) except
+# Unity's own (LINKED_TOP), the patched resources.assets, and every file in StreamingAssets but the bundles and media:
 # the game writes the tables (Res/Pc/stc), the text cache (langcache_*.dat) and the SDK's MTLocalData in place, which
 # through a link would change the source's own files. Bundles and media (SWAPPED) it replaces by downloading to .temp and
 # moving, so those, and everything else in the data folder, are linked.
 COPIED_DATA = ("resources.assets",)
+LINKED_TOP = ("UnityPlayer.dll", "UnityCrashHandler64.exe", "WinPixEventRuntime.dll")
 STREAMING = DATA / "StreamingAssets"
 SWAPPED = (".ab", ".bytes")
 
@@ -111,11 +112,12 @@ def _size(files):
 
 
 def _top_files(folder):
-    return [f for f in folder.iterdir() if f.is_file()] if folder.is_dir() else []
+    return [f for f in folder.iterdir() if f.is_file() and f.name not in LINKED_TOP] if folder.is_dir() else []
 
 
 def _linked_files(source):
-    return [f for f in (source / DATA).rglob("*") if f.is_file() and f.suffix != ".tmp"
+    top = [source / n for n in LINKED_TOP if (source / n).is_file()]
+    return top + [f for f in (source / DATA).rglob("*") if f.is_file() and f.suffix != ".tmp"
             and not (f.parent == source / DATA and f.name in COPIED_DATA) and not _written(f.relative_to(source))]
 
 
@@ -164,12 +166,12 @@ def copy_game(source, game):
     game.mkdir(parents=True, exist_ok=True)
     copied = _top_files(source) + [source / DATA / n for n in COPIED_DATA]
     _check_space(_size(copied) - _size(_top_files(game) + [game / DATA / n for n in COPIED_DATA]), game)
-    print(f"Copying the files that get patched or run ({_size(copied) / 2**20:.0f} MB).", flush=True)
+    print(f"Copying the files that get patched or written ({_size(copied) / 2**20:.0f} MB).", flush=True)
     for f in copied:            # robocopy writes into a file, so none of these may be a link to the source's own
         dst = game / f.relative_to(source)
         if dst.is_file() and os.path.samefile(f, dst):
             dst.unlink()
-    _robocopy(source, game, "/LEV:1", "/XF", "*.tmp")
+    _robocopy(source, game, "/LEV:1", "/XF", "*.tmp", *LINKED_TOP)
     _robocopy(source / DATA, game / DATA, *COPIED_DATA)
     written = _written_files(source)
     for f in written:
@@ -185,6 +187,8 @@ def copy_game(source, game):
           "(an NTFS drive) to save that space.", flush=True)
     _check_space(_size(linked) - _size(game / f.relative_to(source) for f in linked), game)
     _robocopy(source / DATA, game / DATA, "/E", "/XF", "*.tmp", *COPIED_DATA)
+    if any((source / n).is_file() for n in LINKED_TOP):
+        _robocopy(source, game, *LINKED_TOP)
 
 
 def main():

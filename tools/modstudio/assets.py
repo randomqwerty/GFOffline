@@ -6,6 +6,8 @@ player is given (grant "items"); new music is a music_collection row (the base's
 background is picked as a map's background. Files: mods/<mod>/art/assets/<category>/<name>.png (pictures,
 at the template's size) or .adx (music, encoded here) with the uploaded sound file beside it for listening.
 A map or home background also keeps the uploaded picture (<name>_source.png) and its placement (ga.placed).
+An animated GIF for a home background also keeps its frames (<name>_frames/000.png ..., at most FRAME_SIDE on a
+side) and their durations: the game plays them (game_assets "frames"); the first frame is the still picture.
 """
 import base64
 import io
@@ -101,12 +103,14 @@ def listing(mod_name, cat):
     out = [{"key": x["key"], "name": names.get(x["key"]) or x["key"], "changed": f"{cat}/{x['key']}" in mine,
             "seconds": int(((x.get("collection") or {}).get("time")) or 0), "moving": bool(x.get("moving"))} for x in items]
     own = [{"key": ref.split("/", 1)[1], "name": e.get("name") or ref.split("/", 1)[1], "from": e.get("from"),
-            "preview": bool(e.get("preview")), "place": e.get("place") if e.get("source") else None}
+            "preview": bool(e.get("preview")), "place": e.get("place") if e.get("source") else None,
+            "frames": len((e.get("frames") or {}).get("ms") or [])}
            for ref, e in mine.items() if ref.startswith(cat + "/") and e.get("new")]
     for x in out:
         if x["changed"]:
             e = mine[f"{cat}/{x['key']}"]
             x["preview"], x["place"] = bool(e.get("preview")), e.get("place") if e.get("source") else None
+            x["frames"] = len((e.get("frames") or {}).get("ms") or [])
     return {"items": out, "own": own}
 
 
@@ -321,13 +325,52 @@ def _place(mod_name, cat, key, entry, place, img=None):
     entry["file"], entry["place"] = f"art/assets/{cat}/{key}.png", p
 
 
+FRAME_SIDE = 1024
+
+
+def _frames(img):
+    """([RGBA frame], [ms]) of an animated picture, else None. Each frame is the whole picture at that moment."""
+    from PIL import ImageSequence
+    if getattr(img, "n_frames", 1) < 2:
+        return None
+    frames, ms = [], []
+    for i, fr in enumerate(ImageSequence.Iterator(img)):
+        if i >= ga.MAX_FRAMES:
+            break
+        f = fr.convert("RGBA")
+        f.thumbnail((FRAME_SIDE, FRAME_SIDE))
+        frames.append(f)
+        d = int(fr.info.get("duration") or 0)
+        ms.append(100 if d <= 10 else max(ga.MIN_FRAME_MS, d))       # as browsers play 0 and 10 ms frames
+    img.seek(0)
+    return frames, ms
+
+
+def _keep_frames(mod_name, key, entry, img):
+    """Store an animated home background's frames, or drop old ones for a still picture."""
+    import shutil
+    folder = w.mod_dir(mod_name) / "art" / "assets" / "home_bg" / f"{key}_frames"
+    got = _frames(img)
+    shutil.rmtree(folder, ignore_errors=True)
+    entry.pop("frames", None)
+    if not got:
+        return
+    folder.mkdir(parents=True)
+    for i, f in enumerate(got[0]):
+        (folder / f"{i:03d}.png").write_bytes(_png(f.convert("RGB")))
+    entry["frames"] = {"dir": f"art/assets/home_bg/{key}_frames", "ms": got[1]}
+
+
 def _store(mod_name, cat, key, body, entry):
     """Write the uploaded file for one name; fills entry["file"] (and "preview" for music)."""
     folder = w.mod_dir(mod_name) / "art" / "assets" / cat
     folder.mkdir(parents=True, exist_ok=True)
     if cat in ("map_bg", "home_bg"):
         try:
-            _place(mod_name, cat, key, entry, body.get("place"), _open_picture(body["data"]) if body.get("data") else None)
+            img = _open_picture(body["data"]) if body.get("data") else None
+            if img is not None and cat == "home_bg":
+                _keep_frames(mod_name, key, entry, img)
+            _place(mod_name, cat, key, entry, body.get("place"), img)
         except (TypeError, ValueError) as e:
             raise Error(str(e) if isinstance(e, Error) else "That placement can't be used.")
         return
@@ -480,6 +523,9 @@ def remove(mod_name, body):
         for f in folder.glob(f"{key}*") if folder.is_dir() else ():
             if f.stem in (key, key + "_source"):
                 f.unlink()
+        if (folder / f"{key}_frames").is_dir():
+            import shutil
+            shutil.rmtree(folder / f"{key}_frames", ignore_errors=True)
         if e.get("cosmetic"):
             w.put_rows(mod, "friend_cosmetic", [], remove_keys=[e["cosmetic"]])
         if e.get("item"):
@@ -497,6 +543,43 @@ def remove(mod_name, body):
             mod["meta"].pop("game_assets", None)
         w.save_mod(mod_name, mod)
     return listing(mod_name, cat)
+
+
+MAP_PICTURE = 1600
+
+
+def map_picture(mod_name, key):
+    """JPEG of a map background as the game draws it, at most MAP_PICTURE wide (the map editor's in-game look):
+    the mod's own picture for that name (mod_name first, then any mod), else the game's. None when unknown."""
+    from PIL import Image
+    if not ga.CODE.fullmatch(str(key or "")):
+        return None
+    names = ([mod_name] if mod_name else []) + [n for n in w.all_mod_names() if n != mod_name]
+    img = None
+    for n in names:
+        e = _entries(w.load_mod(n)).get(f"map_bg/{key}")
+        f = w.mod_dir(n) / e["file"] if e and e.get("file") else None
+        if f and f.is_file():
+            img = Image.open(f)
+            break
+    if img is None:
+        cache = w.CACHE / "map_pictures" / f"{key}.jpg"
+        if cache.is_file():
+            return cache.read_bytes()
+        try:
+            img = _game_picture("map_bg", key)
+        except (ga.AssetError, KeyError, StopIteration):
+            return None
+    img = img.convert("RGB")
+    if img.width > MAP_PICTURE:
+        img = img.resize((MAP_PICTURE, max(1, round(img.height * MAP_PICTURE / img.width))))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=85)
+    if not any((w.mod_dir(n) / "art" / "assets" / "map_bg").glob(f"{key}.png") for n in names):
+        cache = w.CACHE / "map_pictures" / f"{key}.jpg"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(buf.getvalue())
+    return buf.getvalue()
 
 
 def own_map_backgrounds():

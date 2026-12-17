@@ -230,8 +230,11 @@ def doll_row(w, design, base_row):
     was = _tile_of(base_row)
     if int(tile.get("center") or 13) != was["center"]:
         row["effect_grid_center"] = int(tile.get("center") or 13)
-    if set(tile.get("cells") or []) != set(was["cells"]):
-        row["effect_grid_pos"] = ",".join(str(c) for c in sorted(set(tile.get("cells") or [])))
+    center = int(tile.get("center") or 13)
+    view = {center + dr + 5 * dc for dr in (-1, 0, 1) for dc in (-1, 0, 1)}     # the game's stat page freezes on others
+    cells = {int(c) for c in tile.get("cells") or [] if int(c) in view and int(c) != 13}
+    if cells != set(was["cells"]):
+        row["effect_grid_pos"] = ",".join(str(c) for c in sorted(cells))
     if set(tile.get("targets") or []) != set(was["targets"]):
         row["effect_guntype"] = ",".join(str(x) for x in sorted(set(tile.get("targets") or []))) or "0"
     buffs = [(int(b["stat"]), int(b["value"])) for b in tile.get("buffs") or [] if int(b.get("stat") or 0) and int(b.get("value") or 0)]
@@ -608,6 +611,9 @@ def team_design(row, members):
                          "advance": bool(int(m.get("is_advance", 1) or 0))} for m in members]}
 
 
+TEMPLATE_LEADER = 90001         # team 1's leader, the Drone, which new teams start from (designs._base_row)
+
+
 def team_rows(design, base_row):
     row = dict(base_row)
     ai, stay = TEAM_AI.get(design.get("ai") or "map_default", (0, 0))
@@ -615,8 +621,12 @@ def team_rows(design, base_row):
     was = team_design(base_row, [{"enemy_character_type_id": m["enemy"], "coordinator_x": 0, "coordinator_y": 0,
                                   "level": 0, "number": 0} for m in members])
     lead = members[int(design.get("leader") or 0)]["enemy"] if members else row.get("enemy_leader", 0)
-    if int(design.get("leader") or 0) != was["leader"]:
-        row["enemy_leader"] = int(lead)     # (the game's leader need not be a member; kept unless changed)
+    # (the game's leader need not be a member; kept unless changed, but a new team's template leader, the Drone of team 1,
+    # is replaced: the map draws a team as its leader, so custom teams showed as Drone-Type Practice Targets)
+    copied = design.get("copy") not in (None, "") or int(base_row.get("id") or 0) == int(design["id"])
+    outside = members and int(row.get("enemy_leader") or 0) not in {int(m["enemy"]) for m in members}
+    if int(design.get("leader") or 0) != was["leader"] or outside and (not copied or int(row.get("enemy_leader") or 0) == TEMPLATE_LEADER):
+        row["enemy_leader"] = int(lead)
     row.update({"id": int(design["id"]), "effect_ext": int(design.get("fixed_ce") or 0)})
     if design.get("ai") != was["ai"] or str(design.get("ai_param") or "") != str(was["ai_param"]):
         row.update({"ai": ai, "if_stay": stay,
@@ -747,6 +757,11 @@ def _ai_code(v, base_row):
     return int(base_row.get("enemy_ai_type") or 1) if str(v) in MAP_AI_WORDS else int(v or 1)
 
 
+def _full_map_information(text):
+    from gfserver import mods
+    return mods.full_map_information(text)
+
+
 def map_row(design, base_row):
     """The mission row; its campaign, list place and unlock come from the mod's Campaign entry (gfserver/mods.py).
     Only settings that differ from base_row's are written, so the game's own values stay as they are."""
@@ -765,7 +780,7 @@ def map_row(design, base_row):
         "win_turn": ("win_turn", int(design.get("win_turn") or 0)), "turn_limit": ("turn_limit", int(design.get("turn_limit") or 0)),
         "boss_team": ("boss_team_id", str(int(design.get("boss_team") or 0))),
         "background": ("map_res_name", design.get("background") or base_row.get("map_res_name") or ""),
-        "frame": ("map_information", design.get("frame") or base_row.get("map_information") or ""),
+        "frame": ("map_information", _full_map_information(design.get("frame") or base_row.get("map_information") or "")),
     }
     for key, (f, v) in plain.items():
         if changed(design.get(key, was[key]), was[key]):

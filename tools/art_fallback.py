@@ -18,9 +18,13 @@ Run by build_mods.py (so by Setup and Build mods); writes build/<bundle file>.ab
 it changes and build/fallbacks.json, which build_resconfig.py applies.
 """
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from gfserver import config  # noqa: E402
 FALLBACKS_FILE = ROOT / "build" / "fallbacks.json"
 PAIRS = (("_nom", "_he"), ("_he", "_nom"))
 
@@ -99,7 +103,7 @@ def build_bundle(src, pairs, out):
         added.append([new, old])
     tree["m_Container"] = sorted(cont, key=lambda c: c[0])
     ab.save_typetree(tree)
-    Path(out).write_bytes(env.file.save(packer="original"))
+    config.write_new(out, env.file.save(packer="original"))
     return added
 
 
