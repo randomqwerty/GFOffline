@@ -83,8 +83,14 @@ tabs), stored in `settings.json`. See `server/README.md`. A `mod.json` with a `"
 Each mod is its own folder and can be switched on or off by itself: the side panel's **Turn mods on or off** lists them all.
 These entries sit beside the others in Mod Studio:
 
-- **Story text**: the original line next to yours, one row per line. The original's stage cues stay in place, so only the speaker and
-  the words are edited. Whole translated files can be imported at once; each is checked for lost cues.
+- **Story**: one editor for new scenes and the game's own. A new scene plays on the mod's own maps, before the battle, after a
+  win or after a loss; any of the game's scenes can be opened, changed or translated (its text beside each changed line). Each
+  line is set up with pickers (who is on stage, their face, position, size and look, background, music, sounds, and every
+  effect the game's stories use, with its settings) and a text box with colour, size and pauses (the only formatting the game's story text uses),
+  plus the player's choices and lines shown only after one of them. Every effect and look has a preview, and game
+  codes (animated effects, credits, montage pictures) are picked from pictures. **Play the scene** steps through it;
+  **Export…** saves it as the game's script or as clean text. Translated files
+  can also be imported whole.
 - **Event listing**: makes a map group appear on the Events screen, with its title, description, picture and banner, and can open the
   first map. It only takes maps with a negative campaign number, the game's event maps.
 - **Game text**: search any text in the game and replace it for this mod.
@@ -94,6 +100,13 @@ Story files go in `mods/<name>/story/<file>.txt`, named as in the client's `avgt
 later mod's copy of a file wins. They are built into the `*assettextavg.ab` bundle (`tools/build_mods.py`), which restores the original
 when no mod has story files, and they count towards the data version, so players get them after a server restart and the re-download
 at login. New art still isn't possible (see Art).
+
+Scenes are kept as `mods/<name>/scenes/<key>.json` and written as the game's story script by `gfserver/story_script.py` when
+mods are built: each becomes a new file `<mod folder>-<key>.txt` in the same bundle, declared in the resource config like
+the art aliases. Saving a scene writes the mod's `story_util` rows (`mission_id` = the map, `start`, `end`/`first`, `fail`),
+which is how the client finds a map's story. Listening to the game's music and sounds in the studio needs `ffmpeg`.
+A changed game scene is saved as its story file; lines left as they were are written back exactly as the game had them
+(`story_script.parse_line` / `line_script`).
 
 ## Sharing
 

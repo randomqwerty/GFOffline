@@ -494,7 +494,8 @@ def catalog(kind):
                  "desc": plain_text(text_of(text, r.get("introduction")))} for r in world_table("item")]
     if kind == "story":
         import content
-        return [{"id": n, "name": n} for n in sorted(content.originals())]
+        import scenes
+        return [{"id": n, "name": scenes.title_of(n)} for n in sorted(content.originals()) if n != "profiles.txt"]
     if kind == "event_image":
         import content
         return [{"id": n, "name": n} for n in content.event_images()]
@@ -1017,6 +1018,9 @@ def mod_summary(name):
             hidden |= {f"mission_skill_config:{x['id']}" for x in own[0]} | {f"mission_buff_config:{own[1]['id']}"}
     mine = {int(r["id"]) for r in t.get("squad", [])}
     hidden |= {f"squad_chip:{c['id']}" for c in t.get("squad_chip", []) if int(c["id"]) // 1000 in mine}
+    import scenes
+    ents["story"] = scenes.summary(name, mod, ents.get("story") or [])
+    hidden |= scenes.owned_rows(name, mod)
     ents["row"] = [r for r in ents["row"] if r["id"] not in hidden]
     meta = {k: v for k, v in mod["meta"].items() if k not in ("text", "grant", "map_rules", "combos")}
     return {"meta": meta, "entities": ents, "campaign": mod["meta"].get("campaign") or mod["meta"].get("chapter")}
@@ -1194,6 +1198,23 @@ class Handler(BaseHTTPRequestHandler):
             if not parts or parts[0] != "api":
                 return self._static(u.path)
             route = parts[1:]
+            if route and route[0] in ("scene-faces", "scene-face", "scene-background", "scene-sound", "scene-effect",
+                                          "scene-credits", "scene-radio"):
+                import scenes           # outside LOCK: pictures and sounds take seconds the first time
+                if route == ["scene-faces"]:
+                    return self._send(200, {"count": scenes.faces(q.get("code") or "")})
+                if route == ["scene-face"]:
+                    return self._send(200, scenes.face_picture(q.get("code") or "", int(q.get("face") or 0)), "image/png")
+                if route == ["scene-background"]:
+                    return self._send(200, scenes.background_picture(q.get("name") or ""), "image/jpeg")
+                if route == ["scene-sound"]:
+                    return self._send(200, scenes.sound(q.get("kind") or "", q.get("name") or ""), "audio/ogg")
+                if route == ["scene-effect"]:
+                    return self._send(200, *scenes.effect_picture(q.get("code") or ""))
+                if route == ["scene-credits"]:
+                    return self._send(200, *scenes.credits_picture(q.get("name") or ""))
+                if route == ["scene-radio"]:
+                    return self._send(200, scenes.radio_frame(), "image/png")
             with LOCK:
                 if route == ["meta"]:
                     return self._send(200, meta_info())
@@ -1285,6 +1306,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, data, "image/jpeg") if data else self._send(404, {"error": "no picture"})
                 if route == ["own-map-backgrounds"]:
                     return self._send(200, assets.own_map_backgrounds())
+                if route == ["scene-catalog"]:
+                    import scenes
+                    return self._send(200, dict(scenes.catalog(), maps=scenes.own_maps(q.get("mod") or None), fx_codes=scenes.effect_codes(),
+                                                credits=scenes.credits_list(), profiles=scenes.backgrounds()))
                 if route == ["buffinfo"]:
                     return self._send(200, buff_info([i for i in (q.get("ids") or "").split(",") if i]))
             return self._send(404, {"error": "not found"})
@@ -1298,6 +1323,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._body()
             route = parts[1:] if parts[:1] == ["api"] else None
+            if route == ["scene-export"]:
+                import scenes
+                return self._send(200, scenes.export(body.get("scene") or {}, body.get("how") or "text", bool(body.get("notes", True))))
             if route == ["mod"]:
                 name = body.get("name", "")
                 d = mod_dir(name)

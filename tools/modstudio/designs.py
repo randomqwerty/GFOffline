@@ -11,6 +11,7 @@ import skills
 import studio as w
 import content
 import guard
+import scenes
 
 GRANT_DOLL = {"level": 100, "number": 5, "skill1": 10, "skill2": 10, "enhance": 1}
 GRANT_UPGRADED = dict(GRANT_DOLL, level=120, mod=3)      # a doll with a Neural Upgrade comes fully upgraded
@@ -151,7 +152,7 @@ def models_catalog(kind):
 
 def get(mod_name, kind, eid):
     d = _get(mod_name, kind, eid)
-    if kind in content.KINDS:
+    if kind in content.KINDS or kind in scenes.KINDS:
         return d
     d["history"] = guard.info(mod_name, kind, eid)
     if kind == "unit":
@@ -162,6 +163,8 @@ def get(mod_name, kind, eid):
 
 
 def _get(mod_name, kind, eid):
+    if kind in scenes.KINDS:
+        return scenes.get(mod_name, kind, eid)
     if kind in content.KINDS:
         return content.get(mod_name, kind, eid)
     mod = w.load_mod(mod_name) if mod_name else None
@@ -242,6 +245,8 @@ def _get(mod_name, kind, eid):
 
 def new(kind, template=None, gun_type=1):
     """A new design: a copy of `template` (any unit, enemy, team, map or skill) or a blank one."""
+    if kind in scenes.KINDS:
+        return scenes.new(kind, template)
     if kind in content.KINDS:
         return content.new(kind, template)
     t = template not in (None, "", "0")
@@ -407,6 +412,8 @@ def _check_deploy(d):
 def save(mod_name, kind, d, force=False):
     """Save a design. A save that brings in problems (guard.problems) is put back and returned with "blocked",
     unless force; a kept save goes into the unit's history."""
+    if kind in scenes.KINDS:
+        return scenes.save(mod_name, kind, d)
     if kind in content.KINDS:
         return content.save(mod_name, kind, d)
     for k in ("locked", "helpers", "history"):
@@ -747,6 +754,8 @@ def _skill_component_ids(mod, group):
 
 
 def delete(mod_name, kind, eid):
+    if kind in scenes.KINDS:
+        return scenes.delete(mod_name, kind, eid)
     if kind in content.KINDS:
         return content.delete(mod_name, kind, eid)
     with w.LOCK:

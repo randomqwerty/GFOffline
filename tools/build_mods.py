@@ -10,7 +10,9 @@ Steps:
     (needs UnityPy), or remove a previously built one when no mod has text any more
  3. art: extra paths for existing images (mod "art", title art for mod chapters, mission icons for
     mod maps), added to the bundles holding them -> build/<bundle>.ab + build/asset_aliases.json
- 4. story files (story/<file>.txt in a mod): replace the game's in the story bundle -> build/<bundle>.ab
+ 4. story files (story/<file>.txt in a mod): replace the game's in the story bundle -> build/<bundle>.ab;
+    scenes made in Mod Studio (scenes/<key>.json, gfserver/story_script.py) are added to it as new files
+    (<mod folder>-<key>.txt), declared as alias paths of that bundle
  5. custom art (mod "custom_art"): copies of a doll's art bundles with the mod's pictures, under a new
     model code -> build/gfmodart*.ab + build/custom_art.json (tools/custom_art.py)
  6. game assets (mod "game_assets"): replaced or added pictures and music -> build/<bundle>.ab,
@@ -36,6 +38,7 @@ TEXT_BUNDLE_SUFFIX = "assettexttable.ab"
 TEXTES_BUNDLE_SUFFIX = "assettextes.ab"         # profiles config: chapter list names
 STORY_BUNDLE_SUFFIX = "assettextavg.ab"         # story files
 STORY_DIR = "assets/resources/dabao/avgtxt/"
+STORY_BUNDLE = "asset_textavg"                  # its bundle name in the resource config
 PROFILES_DIR = "assets/resources/dabao/profilesconfig/"
 CHAPTER_FILE = PROFILES_DIR + "chapterconfig.txt"
 TEXT_DIR = "assets/resources/dabao/table/"
@@ -300,8 +303,45 @@ def read_story(names=None, src=None):
     return out
 
 
-def build_story_bundle(found, src, out):
-    """The story bundle with each mod's story/<file>.txt in place of the game's file of that name; a later mod's file wins."""
+def scene_files(found, src=None):
+    """{file name: script bytes} of every enabled mod's scenes (scenes/<key>.json)."""
+    from gfserver import story_script
+    files, backgrounds = {}, None
+    for m in found:
+        for f in sorted((m["dir"] / "scenes").glob("*.json")) if (m["dir"] / "scenes").is_dir() else []:
+            if backgrounds is None:
+                backgrounds = story_script.read_backgrounds(read_story({"profiles.txt"}, src)["profiles.txt"])
+            try:
+                scene = json.loads(f.read_text("utf-8"))
+                raw = story_script.script(scene, backgrounds)
+            except (ValueError, story_script.SceneError) as e:
+                raise mods.ModError(f"{m['name']}: scene {f.stem}: {e}")
+            files[story_script.file_stem(m["dir"].name, f.stem) + ".txt"] = raw
+    return files
+
+
+def _add_text_asset(sf, tree, template, name, raw):
+    """A new TextAsset in the bundle's file (a copy of template) at avgtxt/<name>."""
+    import copy
+    import hashlib
+    pid = int.from_bytes(hashlib.md5(name.lower().encode("utf-8")).digest()[:8], "little") >> 2    # the same each build
+    while pid in sf.objects:
+        pid += 1
+    obj = copy.copy(template)
+    obj.path_id = pid
+    sf.objects[pid] = obj
+    asset = obj.read()
+    asset.m_Name = name.rsplit(".", 1)[0]
+    asset.m_Script = raw.decode("utf-8", "surrogateescape")
+    asset.save()
+    tree["m_Container"].append((STORY_DIR + name.lower(), {"preloadIndex": len(tree["m_PreloadTable"]), "preloadSize": 1,
+                                                          "asset": {"m_FileID": 0, "m_PathID": pid}}))
+    tree["m_PreloadTable"].append({"m_FileID": 0, "m_PathID": pid})
+
+
+def build_story_bundle(found, src, out, scenes=None):
+    """The story bundle with each mod's story/<file>.txt in place of the game's file of that name (a later mod's file wins)
+    and the scenes ({file name: bytes}, scene_files) added. Returns the added names."""
     import UnityPy
     env = UnityPy.load(src.read_bytes())
     container = story_container(env)
@@ -318,8 +358,21 @@ def build_story_bundle(found, src, out):
         asset = container[key].read()
         asset.m_Script = raw.decode("utf-8", "surrogateescape")
         asset.save()
-    print(f"  story: {len(files)} file(s)")
+    added = sorted(n for n in scenes or {} if n.lower() not in container)
+    if added:
+        sf = next(f for k, f in env.file.files.items() if "." not in k)
+        ab = next(o for o in sf.objects.values() if o.type.name == "AssetBundle")
+        tree = ab.read_typetree()
+        template = next(iter(container.values()))
+        for name in added:
+            _add_text_asset(sf, tree, template, name, scenes[name])
+        tree["m_Container"].sort(key=lambda c: c[0])
+        ab.save_typetree(tree)
+    for name in sorted(set(scenes or {}) - set(added)):
+        print(f"  WARNING scene {name}: the game has a story file of that name; not added")
+    print(f"  story: {len(files)} file(s) changed, {len(added)} scene(s) added")
     config.write_new(out, env.file.save(packer="original"))
+    return added
 
 
 def _put(src, dst):
@@ -529,8 +582,10 @@ def main():
         print("  chapters and config: none; original profiles config restored")
     ssrc = pristine_text_bundle(STORY_BUNDLE_SUFFIX)
     sbuilt = ROOT / "build" / ssrc.name
-    if any(m.get("story") for m in found):
-        build_story_bundle(found, ssrc, sbuilt)
+    scenes = scene_files(found, ssrc)
+    story_paths = []
+    if any(m.get("story") for m in found) or scenes:
+        story_paths = ["AVGTxt/" + n for n in build_story_bundle(found, ssrc, sbuilt, scenes)]
     elif sbuilt.exists():
         sbuilt.unlink()
         print("  story: none; original story files restored")
@@ -540,10 +595,11 @@ def main():
             print(f"  WARNING banner for event {b['event']}: {b['pic']} is not an image the client has")
     art = build_art(wanted_art(found, chapters, index), index, ROOT / "build")
     before = json.loads(ALIASES_FILE.read_text("utf-8")) if ALIASES_FILE.exists() else []
-    stale = {e["file"] for e in before if isinstance(e, dict) and "file" in e} - set(art)
+    stale = {e["file"] for e in before if isinstance(e, dict) and "file" in e} - set(art) - {sbuilt.name}
     for fname in stale:                 # no longer aliased: back to the original bundle
         (ROOT / "build" / fname).unlink(missing_ok=True)
     aliases = [{"path": p, "bundle": b["bundle"], "file": f} for f, b in art.items() for p in b["paths"]]
+    aliases += [{"path": p, "bundle": STORY_BUNDLE, "file": sbuilt.name} for p in story_paths]
     if aliases:
         ALIASES_FILE.write_text(json.dumps(aliases, indent=1), "utf-8")
     else:

@@ -12,6 +12,8 @@ A mod is a folder under mods/ (see mods/README.md):
   mods/<name>/tables/<t>.json   optional: rows for .stc table <t> (same as mod.json "tables"[t])
   mods/<name>/catchdata/<t>.json  optional: rows for catchdata table <t>
   mods/<name>/story/<file>.txt    optional: replaces the game's story file of that name (avgtxt/<file>.txt)
+  mods/<name>/scenes/<key>.json   optional: a new story scene (Mod Studio), added as avgtxt/<name>-<key>.txt
+                                  (gfserver/story_script.py); story_util rows play it on a map
   mods/<name>/art/<code>/<slot>.png  optional: pictures of "custom_art"
   mods/<name>/art/assets/<category>/<name>.png|.adx  optional: files of "game_assets"
 
@@ -50,8 +52,9 @@ MANIFEST = BUILD_DIR / "manifest.json"
 # orders get one entry per sort key; 8: a one-way link is listed in map_route at both of its ends; 9: mod dolls'
 # buffed tiles outside the shown 3x3 are dropped, and a skin's live2d row is added for custom art with a base look; 10: each
 # layer of a map's map_information has its three parts; 11: fog and background settings have no more layers than
-# the map).
-BUILD_REVISION = 11
+# the map); 12: supply and repair points without durability get the game's usual uses; 13: 0 counts as
+# empty there).
+BUILD_REVISION = 13
 STORY_CUE = re.compile(r"<(?!/?Speaker\b)[^<>]+>[^<>|;]*")
 
 
@@ -702,6 +705,7 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
     copies = copy_maps(_copied_missions(mods), tables, changed)
     if "spot" in changed:
         changed["spot"] |= two_sided_lines(tables["spot"], changed["spot"])
+        changed["spot"] |= supply_uses(tables["spot"], changed["spot"])
     for r in tables.get("mission", ()) if "mission" in changed else ():
         if str(r["id"]) in changed["mission"] and r.get("map_information"):
             full = full_map_information(r["map_information"])
@@ -974,6 +978,24 @@ def two_sided_lines(spots, keys):
         r["map_route"] = ",".join(have + extra)
         r["curve_control"] = "|".join(cc + [curve.get((o, sid), "0,0") for o in extra])
         out.add(sid)
+    return out
+
+
+# durability of a supply point (type 5: "<resupplies>") or repair point (type 8: "<resupplies>,<repairs>") left empty:
+# the client offers a resupply only while uses are left (SpotAction$$get_limitCanSupply: StcSpot supplyTime > 0), so a
+# mod map's supply points showed with no resupply. The game's own are almost all 1 and 99,99.
+SPOT_USES = {5: "1", 8: "99,99"}
+
+
+def supply_uses(spots, keys):
+    """Give changed supply / repair points without durability the game's usual uses ("0" too: a field left empty is 0
+    by now). Returns the keys of the rows changed."""
+    keys, out = {str(k) for k in keys}, set()
+    for r in spots:
+        default = SPOT_USES.get(int(r.get("type") or 0))
+        if default and str(r["id"]) in keys and str(r.get("durability") or "").strip() in ("", "0"):
+            r["durability"] = default
+            out.add(str(r["id"]))
     return out
 
 

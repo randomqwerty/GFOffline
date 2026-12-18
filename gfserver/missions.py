@@ -9364,12 +9364,20 @@ def _spent_buffs(m):
 
 def _gone_buffs(m):
     """Drop the buffs of our units no longer on the map (recorded: all 23 withdrawn units had none left in the next
-    reply that lists buffs)."""
+    reply that lists buffs). Their special spots go too: the client ends one whose source unit it can't find
+    (SpecialSpotAction ctor / UpdateInfo: CheckTeamMoveDeath, playing its death effect), so one still sent came back
+    and blew up after every action (the Division turret of a withdrawn echelon)."""
     fx = m.get("effects")
-    if not fx or not fx.get("buffs"):
+    if not fx:
         return
     here = {"team": m.get("team_pos") or {}, "sangvis": m.get("sangvis_pos") or {}, "vehicle": m.get("vehicle_pos") or {}}
-    fx["buffs"] = {i: b for i, b in fx["buffs"].items() if b["kind"] not in here or str(b["unit"]) in here[b["kind"]]}
+    if fx.get("buffs"):
+        fx["buffs"] = {i: b for i, b in fx["buffs"].items() if b["kind"] not in here or str(b["unit"]) in here[b["kind"]]}
+    kinds = {SOURCE_GUN: "team", SOURCE_SANGVIS: "sangvis", SOURCE_VEHICLE: "vehicle"}
+    if fx.get("specials"):
+        fx["specials"] = {i: sp for i, sp in fx["specials"].items()
+                          if int(sp.get("source_type") or 0) not in kinds
+                          or str(sp.get("source_value")) in here[kinds[int(sp["source_type"])]]}
 
 
 # Map items (Grenade 528, Flashbang 530, ...): a skill's drop_item "item:n,..." gives (or, negative,

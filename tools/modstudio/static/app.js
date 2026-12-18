@@ -45,7 +45,7 @@ const KINDS = {
   team: { label: "Enemy teams", catalog: "team", one: "enemy team" },
   map: { label: "Maps", catalog: "mission", one: "map" },
   skill: { label: "Skills", catalog: "skill", one: "skill" },
-  story: { label: "Story text", catalog: "story", one: "story file" },
+  story: { label: "Story", one: "story scene" },
   event: { label: "Event listings", one: "event" },
   text: { label: "Game text (names, descriptions)", one: "text" },
   config: { label: "Game screen settings", one: "setting" },
@@ -300,23 +300,7 @@ async function openAllMods() {
     })));
 }
 
-// ------------------------------------------------------------------ story text, event listings, game text
-
-function storyEditor(e) {
-  const rows = e.rows.map((r, i) => {
-    const text = h("textarea", { rows: Math.max(1, Math.min(4, Math.ceil(Math.max(r.text.length, r.original.length) / 60))) });
-    text.value = r.text;
-    text.addEventListener("input", () => { r.text = text.value; dirty(); });
-    const speaker = r.cue.includes("<Speaker>") ? textInput(r, "speaker", { placeholder: "who speaks" }) : h("span", { class: "muted small" }, "narration");
-    return h("tr", {}, h("td", { class: "muted small" }, i + 1), h("td", {}, speaker,
-      r.original_speaker && r.original_speaker !== r.speaker ? h("div", { class: "muted small" }, r.original_speaker) : null),
-      h("td", { class: "story-original" }, r.original), h("td", {}, text));
-  });
-  const problems = e.problems && e.problems.length ? h("ul", { class: "problems" }, e.problems.map(p => h("li", {}, p))) : null;
-  return card("", problems,
-    h("p", { class: "muted small" }, "Change the text on the right; music, backgrounds and effects stay as they are. A + in the text starts a new line in the game's text box."),
-    h("table", { class: "story" }, h("thead", {}, h("tr", {}, h("th", {}, "#"), h("th", {}, "Speaker"), h("th", {}, "The game's text"), h("th", {}, "This mod's text"))), h("tbody", {}, rows)));
-}
+// ------------------------------------------------------------------ event listings, game text, story files
 
 function eventEditor(e) {
   const banner = h("span", { class: "ref" }, e.image || "none");
@@ -419,14 +403,18 @@ async function newStoryDialog() {
         h("div", { class: "row" }, h("button", { onclick: () => $("#dialog").classList.add("hidden") }, "Close")));
     } catch (err) { toast(err.message, 8000); }
   });
-  close = openDialog(h("h3", {}, "Add story text"),
-    h("p", { class: "muted" }, "Translate a story file here, or add text files you already have. Each file's name must match the game's, such as -14-1-1.txt."),
+  close = openDialog(h("h3", {}, "Add a story scene"),
+    h("p", { class: "muted" }, "Write a new scene for this mod's maps, or change (or translate) one of the game's own."),
     h("div", { class: "row" }, h("button", { class: "primary", onclick: async () => {
       close();
-      const name = await pickDialog("story", "Pick a story file");
+      showEditor(await api("newdesign/story"));
+    } }, "Write a new scene"),
+    h("button", { onclick: async () => {
+      close();
+      const name = await pickDialog("story", "Pick one of the game's story scenes");
       if (name !== null) showEditor(await api(`newdesign/story?from=${encodeURIComponent(name)}`));
-    } }, "Pick a story file…")),
-    field("Or add text files", input),
+    } }, "Change one of the game's scenes…")),
+    field("Or add story files you already have", input, "Text files named like the game's, such as -14-1-1.txt (for example a translation)."),
     h("div", { class: "row" }, h("button", { onclick: () => close() }, "Cancel")));
 }
 
@@ -665,7 +653,7 @@ function renderEditor() {
   if (!e) { root.replaceChildren(h("div", { class: "empty" }, "Nothing open")); return; }
   if (e.render) { const y = window.scrollY; root.replaceChildren(e.render()); window.scrollTo(0, y); return; }   // a page of its own (mapconfig.js)
   const editors = { unit: dollEditor, equip: equipEditor, fairy: fairyEditor, hoc: hocEditor, sangvis: sangvisEditor, enemy: enemyEditor, team: teamEditor, map: window.mapEditor,
-                    skill: window.skillEditor, row: rowEditor, story: storyEditor, event: eventEditor, text: textEditor, config: configEditor, ally: allyEditor, building: buildingEditor };
+                    skill: window.skillEditor, row: rowEditor, story: window.sceneEditor, event: eventEditor, text: textEditor, config: configEditor, ally: allyEditor, building: buildingEditor };
   const y = window.scrollY;
   root.replaceChildren(editorHead(e), editors[e.kind](e));
   window.scrollTo(0, y);

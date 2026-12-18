@@ -1,4 +1,5 @@
-"""Mod Studio: the parts of a content mod besides units and maps: story text, event listings and game text.
+"""Mod Studio: the parts of a content mod besides units and maps: story files (stored here, edited in scenes.py),
+event listings and game text.
 
 Story files live in mods/<name>/story/<file>.txt, the rest in mod.json and tables/, as gfserver/mods.py describes. Copying rows from the
 Chinese client's data (cn-data/stc/<table>.json, when that folder exists) is here too: it is how honkai_collab's maps and dolls were made.
