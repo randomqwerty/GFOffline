@@ -291,12 +291,30 @@ do
 			end
 		end
 
+		local undo_buffs_note = nil      -- what put_map cleared, logged with the redraw's buff pass
 		-- the map part of GameData.ReadUserInfo, in its order
 		local function put_map(map)
 			local act, spots = get(map, "mission_act_info"), get(map, "spot_act_info")
 			if act == nil or spots == nil then
 				error("the undo reply has no map")
 			end
+			-- the units keep their buffs (BuffAction, with the skills they carry) in their own lists, which a new
+			-- MissionAction doesn't reach: each old one is cleared off its unit first (ZLS: Yugiri's buff stayed on
+			-- Sakura and her skill stayed spent after an undo)
+			local cleared, failed = 0, nil
+			pcall(function()
+				local old = GD.missionAction
+				local all = old ~= nil and old.allBuffAction or nil
+				local buffs = {}
+				if all ~= nil then
+					for i = 0, all.Count - 1 do buffs[#buffs + 1] = all[i] end
+				end
+				for _, b in ipairs(buffs) do
+					local ok, e = pcall(function() b:Clear() end)
+					if ok then cleared = cleared + 1 elseif failed == nil then failed = tostring(e) end
+				end
+			end)
+			undo_buffs_note = "old buffs cleared " .. cleared .. (failed and (", first failure: " .. failed) or "")
 			GD.ClearMissionActionData()
 			local list = GD.listSpotAction
 			list:Clear()
@@ -307,6 +325,15 @@ do
 			if turn ~= nil then
 				ma.currentTurnBelong = turn
 			end
+			-- each loading step on its own: one that throws (a special spot's effect played before the scene is back:
+			-- SpecialSpotAction.PlayEffect, undoing a swap on 10777) is logged and the rest still load; the scene reload
+			-- after draws the map from the data
+			local function step(name, fn)
+				local ok, e = pcall(fn)
+				if not ok then
+					pcall(GF_MOD_ERROR, "undo redraw step " .. name, tostring(e))
+				end
+			end
 			-- each part where the login has it; read from the map's top level too, where the server also puts some
 			local function part(key, fn)
 				local v = get(act, key)
@@ -314,7 +341,7 @@ do
 					v = get(map, key)
 				end
 				if v ~= nil then
-					fn(v)
+					step(key, function() fn(v) end)
 				end
 			end
 			part("spots_change", function(v) ma:ReadChangeSpot(v) end)
@@ -327,12 +354,14 @@ do
 			part("sangvis_teams_info", function(v) ma:ReadSangvisTeam(v, true) end)
 			part("special_skill_102_enemy", function(v) ma:ReadStealData(v, true) end)
 			part("spot_trans_info", function(v) ma:LoadSpotTransData(v, true) end)
-			ma:LoadRangeAttackData(act, true)
-			ma:LoadDieEnemy(act, true)
-			ma:LoadTeleportData(act, true)
-			ma:LoadSkillData(act, true, true, true, true)
-			ma:LoadBattleEnvironment(act)
-			ma:LoadTriggerDisplay(act, true)
+			step("LoadRangeAttackData", function() ma:LoadRangeAttackData(act, true) end)
+			step("LoadDieEnemy", function() ma:LoadDieEnemy(act, true) end)
+			step("LoadTeleportData", function() ma:LoadTeleportData(act, true) end)
+			-- no effect playback (playRightNow false): a special spot's effect played before the scene is back threw out of
+			-- the redraw (SpecialSpotAction.PlayEffect, undoing a swap on 10777)
+			step("LoadSkillData", function() ma:LoadSkillData(act, true, true, true, false) end)
+			step("LoadBattleEnvironment", function() ma:LoadBattleEnvironment(act) end)
+			step("LoadTriggerDisplay", function() ma:LoadTriggerDisplay(act, true) end)
 		end
 
 		local function relogin()
@@ -429,24 +458,32 @@ do
 
 		-- one per map: the planning mode button is made again by every InitDeployment
 		local undo_of = setmetatable({}, {__mode = "k"})
+		-- made or brought up to date from InitDeployment and RefreshPlanUI: a map restarted from one reopened at login
+		-- refreshes the planning buttons without InitDeployment (the user)
+		local function undo_button(self)
+			local start = self.btnStartPlan
+			if start == nil then
+				error("no planning mode button")
+			end
+			local copy = undo_of[start]
+			if copy ~= nil and (copy.go == nil or not pcall(function() return copy.go.transform.parent end)) then
+				copy = nil
+			end
+			if copy == nil then
+				undo_of[start] = copy_beside(start, "GFUndo", "Undo", 1, 0, guarded("undo", undo_now))
+			else
+				follow(copy)
+			end
+		end
 		util.hotfix_ex(Plan, 'InitDeployment', function(self)
 			self:InitDeployment()
-			guarded("undo button", function()
-				local start = self.btnStartPlan
-				if start == nil then
-					error("no planning mode button")
-				end
-				if undo_of[start] == nil then
-					undo_of[start] = copy_beside(start, "GFUndo", "Undo", 1, 0, guarded("undo", undo_now))
-				end
-			end)()
+			guarded("undo button", function() undo_button(self) end)()
 		end)
 		util.hotfix_ex(Plan, 'RefreshPlanUI', function(self)
 			self:RefreshPlanUI()
 			guarded("undo button", function()
-				local copy = self.btnStartPlan ~= nil and undo_of[self.btnStartPlan] or nil
-				if copy ~= nil then
-					follow(copy)
+				if self.btnStartPlan ~= nil then
+					undo_button(self)
 				end
 			end)()
 		end)
@@ -458,8 +495,10 @@ do
 		-- (as the game's loop: those in missionAction.growSpots aren't). Logged once ("undo redraw teams").
 		local Deploy = CS.DeploymentController
 		xlua.private_accessible(Deploy)
+
 		local teams_logged = false
 		util.hotfix_ex(Deploy, 'InitTeamSpots', function(self)
+			local redrawn = teams_moved
 			if teams_moved then
 				teams_moved = false
 				guarded("undo redraw teams", function()
@@ -484,6 +523,124 @@ do
 				end)()
 			end
 			self:InitTeamSpots()
+			if redrawn then
+				-- the redraw keeps the map's pieces: a unit that left (a retreated ally) isn't made again and a building
+				-- keeps its old state (no skill button), so every spot remakes its own from the redrawn data (map 10775)
+				guarded("undo redraw pieces", function()
+					local grow = GD.missionAction ~= nil and GD.missionAction.growSpots or nil
+					local list, bad = GD.listSpotAction, nil
+					for i = 0, list.Count - 1 do
+						local action = list:GetDataByIndex(i)
+						local spot = action ~= nil and action.spot or nil
+						if spot ~= nil and not (grow ~= nil and grow:Contains(action)) then
+							for _, step in ipairs({"CheckTeam", "CheckBuild", "CheckBuildShow", "CheckAllEffects"}) do
+								local ok, e = pcall(function() spot[step](spot) end)
+								if not ok and bad == nil then bad = step .. ": " .. tostring(e) end
+							end
+						end
+					end
+					pcall(function() self:CheckBuild() end)
+					-- each unit drops the buffs the restored map doesn't have (a performer's "performed this turn" 570003
+					-- kept her ZLS skill spent) and takes up its restored ones (and the skills they carry)
+					local stale, units, repointed, attached = 0, 0, 0, 0
+					pcall(function()
+						local now = {}
+						local all = GD.missionAction.allBuffAction
+						for i = 0, all.Count - 1 do now[all[i]] = true end
+						local bg = CS.DeploymentBackgroundController.Instance
+						for _, key in ipairs({"allyTeams", "playerTeams", "enemyTeams", "squadTeams", "sangvisTeams", "vehicleTeams"}) do
+							local teams = bg[key]
+							for i = 0, teams.Count - 1 do
+								pcall(function()
+									local team = teams[i]
+									units = units + 1
+									for _, field in ipairs({"allListBuffAction", "currentListBuffAction"}) do
+										local list = team[field]
+										for j = list.Count - 1, 0, -1 do
+											local b = list[j]
+											if not now[b] then
+												pcall(function() if b.iconObj ~= nil then CS.UnityEngine.Object.Destroy(b.iconObj) end end)
+												pcall(function() if b.simpleiconObj ~= nil then CS.UnityEngine.Object.Destroy(b.simpleiconObj) end end)
+												list:RemoveAt(j)
+												stale = stale + 1
+											end
+										end
+									end
+									-- a force's controller still holds the force record the undo replaced; its restored buffs
+									-- (Yugiri's 570070, which carries her ZLS skill) attach only to the record they name
+									-- and the new record links back to its controller (DeploymentTeam.teamcontrol): a buff finds its
+									-- unit through it (BuffAction.get_Team), so one given after the undo (Yugiri's on Sakura) showed nowhere
+									for _, pair in ipairs({{"allyTeams", "allyTeam", "listAllyTeams"}, {"enemyTeams", "enemyTeam", "listEnemyTeams"}}) do
+										if key == pair[1] and team[pair[2]] ~= nil then
+											local fresh = GD.missionAction[pair[3]]:GetDataById(team[pair[2]].instanceId)
+											if fresh ~= nil then
+												if fresh ~= team[pair[2]] then
+													team[pair[2]] = fresh
+													repointed = repointed + 1
+												end
+												fresh.teamcontrol = team
+											end
+										end
+									end
+									team:FindBuffAction()
+									-- FindBuffAction attached none (undo skill check, 2026-12-19: force 5 had no buffs, so no skill):
+									-- each restored buff naming this force goes on its lists itself
+									if key == "allyTeams" and team.allyTeam ~= nil then
+										local id = team.allyTeam.instanceId
+										for b, _ in pairs(now) do
+											if b.allyInstanceId == id and not team.allListBuffAction:Contains(b) then
+												b.team = team
+												team.allListBuffAction:Add(b)
+												pcall(function()
+													if not team.currentListBuffAction:Contains(b) then team.currentListBuffAction:Add(b) end
+												end)
+												pcall(function() b:RefreshUI(false) end)
+												attached = attached + 1
+											end
+										end
+									end
+								end)
+							end
+						end
+					end)
+					pcall(GF_MOD_ERROR, "undo buffs", tostring(undo_buffs_note) .. "; units " .. units .. ", stale buffs taken off " .. stale .. ", forces given their new record " .. repointed .. ", buffs attached " .. attached)
+					-- a map's item panel (ZLS's scores) shows the item counts the undo set again
+					pcall(function() CS.DeploymentUIController.Instance:RefreshItemUI() end)
+					-- a building's skill buttons come with a unit's arrival on it (its DeploymentBuildingController.CheckControlUI
+					-- -> DeploymentController.CheckBuildActionSkill)
+					local bg = CS.DeploymentBackgroundController.Instance
+					local shown = {}
+					for _, key in ipairs({"playerTeams", "sangvisTeams", "vehicleTeams"}) do
+						pcall(function()
+							local teams = bg[key]
+							for i = 0, teams.Count - 1 do
+								local team = teams[i]
+								local spot = team.currentSpot
+								if spot ~= nil and spot.spotAction ~= nil and spot.spotAction.buildingAction ~= nil then
+									local ok, e = pcall(function()
+										local ctl = spot.buildControl
+										pcall(function() ctl:RefreshController(false) end)
+										local skills = ctl:CheckControlUI(team)
+										local n = skills ~= nil and skills.Count or -1
+										if n > 0 then
+											pcall(function() self:CheckBuildActionSkill(team, skills) end)
+											local ui = CS.DeploymentUIController.Instance
+											local okui, eui = pcall(function() ui:ShowBuildSkill(skills) end)
+											if not okui then GF_MOD_ERROR("undo building skills", "ShowBuildSkill: " .. tostring(eui)) end
+										end
+										return n
+									end)
+									shown[#shown + 1] = key .. " skills " .. tostring(e) .. (ok and "" or " (error)")
+								end
+							end
+						end)
+					end
+					for _, s in ipairs(shown) do
+						if s:find("(error)", 1, true) then GF_MOD_ERROR("undo building skills", s) end
+					end
+					if bad ~= nil then GF_MOD_ERROR("undo redraw pieces", bad) end
+				end)()
+			end
 		end)
 
 		local Login = CS.LoginController

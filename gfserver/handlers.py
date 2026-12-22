@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import (account, attendance, client_settings, base, battlepass, bingo, breakout, carnival, chess, config, crypto, events, factory, formation, friends, gashapon, guilds, gray_zone, inventory, paid_shop,
-               map_undo, missions, mod_save, mods, player, quests, recruit, returnback, sangvis_sim, squads, stc, theater, trial, upgrades, workshop)
+               map_undo, missions, mod_save, mods, player, quests, recruit, returnback, sangvis_sim, score_prizes, squads, stc, theater, trial, upgrades, workshop)
 from .store import Store
 
 log = logging.getLogger("gfserver.handlers")
@@ -211,6 +211,7 @@ def _index_reply(req, store, acct):
     paid_shop.card_mails(state)             # today's Monthly Gems Card mail, in the list the client is sent
     account.explore_settle(state)           # runs finished while away (and auto runs since)
     account.recover_resource(state, {})    # natural regen while away
+    account.recover_energy(state, {})      # armor energy too (item 57; the client asks only from its exchange popup)
     account.kalina_gift(state)             # Kalina's Daily Gift of Thanks mail
     returnback.on_login(state)
     carnival.check(state)
@@ -517,7 +518,7 @@ for _name, _fn in {
     "Daily/index": gray_zone.index, "Daily/startPlan": gray_zone.start_plan,
     "Daily/finishPlan": gray_zone.finish_plan, "Daily/resetMap": gray_zone.reset_map,
     "Daily/eventOption": gray_zone.event_option, "Daily/getExmissionLog": lambda s, b: [],
-    "Giftbox/open": workshop.open_gift_box, "Giftbox/checkOverTime": lambda s, b: {},  # nothing expired; delete_item must be a dict when present (RequestOpenOutDatePresent)
+    "Giftbox/open": workshop.open_gift_box, "Giftbox/checkOverTime": workshop.check_over_time,
     "Mission/quickFixVehicle": missions.quick_fix_in_mission, "Mission/withdrawAlly": lambda s, b: {"type5_score": 0},
     "Mall/buyUniform": account.mall_buy_many, "Mall/buyVehicleSkin": account.mall_buy_many,
     "Sangvis/preset": account.save_sangvis_preset,
@@ -554,7 +555,7 @@ for _name, _fn in {
     "Mission/accountMission": missions.account_mission, "Mission/missionGroupReset": missions.mission_group_reset,
     "Mission/skip": missions.skip_missions, "Mission/weakReset": missions.weak_reset,
     "Mission/avg": missions.mission_avg, "Mission/weakResetCampaign": missions.weak_reset_campaign,
-    "Index/getEventInfo": lambda s, b: [],
+    "Index/getEventInfo": score_prizes.event_info,
     # RequestDrawEvent {mission_group_id}: draw_info [{draw_event_id, draw_num, draw_endtime}], the
     # same entries as Mission/drawEvent's list (RequestDrawEvent$$SuccessJsonHandleData); the ZLS panel also reads mission_avg
     "Mission/eventDraw": lambda s, b: dict({"draw_info": events.draw_list(s, b)}, **(
@@ -582,7 +583,7 @@ for _name, _fn in {
     "Mission/intelligencePoint": missions.unlock_mission,
     "Mission/no_skip_winter_activity": lambda s, b: "1",    # story credits watched
     # RequestDailyExMissionMop -> GameData$$AnalysisMissionResultReward (lists optional)
-    "Mission/simu": lambda s, b: {"reward_gun": [], "reward_equip": [], "reward_prize": [], "reward_item": []},
+    "Mission/simu": missions.armor_assault_sweep,
     # Defense Drill (trial.py)
     "Mission/startTrial": trial.start, "Mission/startTrialExercise": trial.start_battle,
     "Mission/endTrialExercise": trial.end_battle, "Mission/abortTrial": trial.abort,
@@ -620,7 +621,7 @@ for _name, _fn in {
     # online-only: the client reads these keys, and there is nothing behind them offline
     "Index/rankGuns": lambda s, b: {"gun_info": []}, "Index/bingGetGameSign": lambda s, b: {"game_sign": ""},
     "Index/questionnaire": lambda s, b: {"token": ""},
-    "Index/getEventPrize": lambda s, b: {"package": {}}, "Index/getEventAllPrize": lambda s, b: {},
+    "Index/getEventPrize": score_prizes.get_prize, "Index/getEventAllPrize": score_prizes.get_all_prizes,
     "Event/lotteryIndex": lambda s, b: {"lottery_with_user": []}, "Event/drawLottery": lambda s, b: {},
     "Event/setShippingAddress": lambda s, b: {},
     "Mall/getSkinGiftInfo": lambda s, b: {}, "Mall/setMallSkinGift": lambda s, b: {},

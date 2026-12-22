@@ -17,6 +17,8 @@ a quarter of the gems' worth in each of manpower, ammo, rations and parts, at th
 Battle pass products are given at once too, not mailed: the pass screen unlocks from the client's own bag
 (PassOrderUserData$$UnlockLevel: GameData.GetItem of either unlock_itemid item), so the reply's "items" {id: count}
 are set there by the patch.
+With the collab_events mod built, collab costume packages the saved list lacks (point_mall 5xxxx rows whose prize is a
+costume of a collab doll, gun ids 1000-1999) are on sale too, with no end (collab_products).
 """
 import copy
 import json
@@ -48,8 +50,62 @@ def _reply():
 
 
 def products():
-    """{product id: product} from the saved list."""
-    return {str(p["id"]): p for k, p in _reply().items() if k.isdigit() and isinstance(p, dict)}
+    """{product id: product} from the saved list, and the collab costume packages."""
+    out = {str(p["id"]): p for k, p in _reply().items() if k.isdigit() and isinstance(p, dict)}
+    for pid, p in collab_products().items():
+        out.setdefault(pid, p)
+    return out
+
+
+COLLAB_MOD = "collab_events"
+COLLAB_DOLLS = range(1000, 2000)
+COLLAB_MARK = "offline_collab_"
+
+
+def collab_on():
+    from . import mods
+    return COLLAB_MOD in [m.get("name") for m in (mods.manifest() or {}).get("mods") or []]
+
+
+@lru_cache(maxsize=1)
+def collab_skin_gifts():
+    """Gift item ids that are costumes of collab dolls."""
+    skins = {int(r["id"]): r for r in stc.table("skin")}
+    return frozenset(int(g["id"]) for g in stc.table("gift_item")
+                     if int((skins.get(int(g.get("skin") or 0)) or {}).get("fit_gun") or 0) in COLLAB_DOLLS)
+
+
+def gives_collab_skin(gift):
+    """True when a "gift" field ("id-n,...") holds a collab costume."""
+    ids = {x.partition("-")[0].strip() for x in str(gift or "").split(",")}
+    return any(i.isdigit() and int(i) in collab_skin_gifts() for i in ids)
+
+
+@lru_cache(maxsize=1)
+def _collab_products():
+    from . import game_text
+    text = game_text.load()
+    out, seen = {}, set()
+    for pid, row in sorted(_point_mall().items()):
+        prize = quests.prizes().get(int(row.get("prize_id") or 0)) or {}
+        if not 50000 <= pid < 60000 or row["prize_id"] in seen or not gives_collab_skin(prize.get("gift")):
+            continue
+        seen.add(row["prize_id"])
+        title = text.get(str(prize.get("name") or ""), "").replace("//c", ",") or f"Costume package {pid}"
+        out[str(pid)] = {"id": str(pid), "third_product_id": COLLAB_MARK + str(pid), "product_type": str(row["type"]),
+                         "price": "0", "title": title, "description": title, "channel_id": "en_mica",
+                         "gem": str(row.get("gem") or 0), "sale_starttime": 0, "sale_endtime": 2100057600,
+                         "is_show": "1", "qa_starttime": False, "qa_endtime": False, "xsolla_sku": "",
+                         "xsolla_limit": "", "rotate_switch": ""}
+    return out
+
+
+def collab_products():
+    """{product id: product} for collab costume packages missing from the saved list (collab_events mod only)."""
+    if not collab_on():
+        return {}
+    saved = {str(p.get("id")) for p in _reply().values() if isinstance(p, dict)}
+    return {pid: p for pid, p in _collab_products().items() if pid not in saved}
 
 
 @lru_cache(maxsize=1)
@@ -63,6 +119,13 @@ def product_list():
     third_product_id (MallGood.thirdProductId, a store id unused offline: Mall/ifAble sends the product id) is
     GEM_PACK_MARK + id, so the patch can tell them apart without the product type."""
     out = copy.deepcopy(_reply())
+    extra = collab_products()
+    if extra:
+        n = max([int(k) for k in out if k.isdigit()], default=-1) + 1
+        for i, p in enumerate(extra.values()):
+            out[str(n + i)] = copy.deepcopy(p)
+        # the client reads the entries by position: products first, Err_No / Err_Msg last, as recorded
+        out = {k: out[k] for k in sorted(out, key=lambda k: (not k.isdigit(), int(k) if k.isdigit() else 0))}
     for k, p in out.items():
         if not k.isdigit() or not isinstance(p, dict):
             continue

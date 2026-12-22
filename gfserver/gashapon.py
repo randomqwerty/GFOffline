@@ -71,7 +71,39 @@ def _pools(now):
     else:
         pools = {str(a["id"]): a for a in _recorded().get("activity_list") or []
                  if int(a.get("start_time") or 0) <= now <= int(a.get("end_time") or 1 << 40)}
+    for pid, a in _collab_pools(len(pools)).items():
+        pools.setdefault(pid, a)
     return {pid: _with_banner(pid, a) for pid, a in pools.items()}
+
+
+COLLAB_END = 2100057600
+
+
+@lru_cache(maxsize=1)
+def collab_pool_ids():
+    """Pools whose costumes are for collab dolls (45: VA-11 HALL-A)."""
+    from . import paid_shop
+    out = set()
+    for r in _recorded().get("reward_list") or []:
+        if str(r["item_type"]) == GIFT and paid_shop.gives_collab_skin(r["item_id"]):
+            out |= {int(x) for x in str(r["pool"]).split(",") if x.strip().isdigit()}
+    return sorted(out - {0})
+
+
+def _collab_pools(n):
+    """With the collab_events mod built, the collab pools stay open (made as _rerun makes a picked pool)."""
+    from . import paid_shop
+    if not paid_shop.collab_on():
+        return {}
+    recorded = {int(a["id"]): a for a in _recorded().get("activity_list") or []}
+    out = {}
+    for i, pid in enumerate(collab_pool_ids()):
+        a = dict(recorded.get(pid) or {"id": str(pid), "name": f"gasha-{10000000 + pid}", "type": LIMITED,
+                                       "banner": PLACEHOLDER.format(pid), "preview": "1", "price_1": "6",
+                                       "price_10": "60", "rotate_switch": ""})
+        a.update(start_time=0, end_time=COLLAB_END, sort=str(n + i + 2))
+        out[str(pid)] = a
+    return out
 
 
 def _with_banner(pid, pool):

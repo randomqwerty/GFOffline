@@ -969,11 +969,72 @@ class Launcher(tk.Tk):
     def build_keys(self, box):
         self.var_custom_keys = self.setting_var("custom_keys")
         ttk.Checkbutton(box, text="Use my own keys", variable=self.var_custom_keys).pack(anchor="w")
-        ttk.Label(box, text="For fights and story scenes. Changes apply the next time you start the game. Esc for going back, and the keys on the "
-                            "results screen, are fixed by the game.", style="Muted.TLabel", wraplength=720).pack(anchor="w", pady=(2, 8))
+        ttk.Label(box, text="For fights, story scenes and the menu keys below. Changes apply the next time you start the game. Esc for going back, "
+                            "and the keys on the results screen, are fixed by the game.", style="Muted.TLabel", wraplength=720).pack(anchor="w", pady=(2, 8))
         self.keys_box = ttk.Frame(box)
-        self.keys_box.pack(fill="both", expand=True)
+        self.keys_box.pack(fill="x")
         self.render_keys()
+
+        ttk.Label(box, text="Menu keys", style="Head.TLabel").pack(anchor="w", pady=(14, 2))
+        ttk.Label(box, text="Keys that press a button on a game screen for you, on any screen outside fights. To add one, press F8 in the game "
+                            "(or the key set above), click the button, then press its key. Click a marker there to change its key or "
+                            "remove it. Changes here apply the next time you start the game.",
+                  style="Muted.TLabel", wraplength=720).pack(anchor="w", pady=(2, 6))
+        self.var_menu_labels = tk.BooleanVar(value=cs.read_menu_labels())
+        ttk.Checkbutton(box, text="Show each key as a small circle on the game screen", variable=self.var_menu_labels,
+                        command=self.set_menu_labels).pack(anchor="w", pady=(0, 6))
+        self.menu_keys_box = ttk.Frame(box)
+        self.menu_keys_box.pack(fill="x")
+        self.render_menu_keys()
+
+    def render_menu_keys(self):
+        for child in self.menu_keys_box.winfo_children():
+            child.destroy()
+        binds = cs.read_menu_keys()
+        if not binds:
+            ttk.Label(self.menu_keys_box, text="None yet.", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        row, screen = 0, None
+        for b in sorted(binds, key=lambda b: (cs.screen_name(b["screen"]), b["screen"], b["key"])):
+            if b["screen"] != screen:
+                screen = b["screen"]
+                ttk.Label(self.menu_keys_box, text=cs.screen_name(screen), font=("Segoe UI", 10, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 1))
+                ttk.Button(self.menu_keys_box, text="Clear this screen", command=lambda s=screen: self.clear_menu_screen(s)).grid(row=row, column=2, pady=(6, 1))
+                row += 1
+            ttk.Label(self.menu_keys_box, text=cs.KEY_LABELS.get(b["key"], b["key"]), width=10, anchor="center", relief="solid").grid(row=row, column=0, pady=1)
+            where = f"{round(b['x'] * 100)}% across, {round(b['y'] * 100)}% up"
+            ttk.Label(self.menu_keys_box, text=where).grid(row=row, column=1, sticky="w", padx=(10, 16))
+            ttk.Button(self.menu_keys_box, text="Remove", command=lambda b=b: self.remove_menu_key(b)).grid(row=row, column=2)
+            row += 1
+        bar = ttk.Frame(self.menu_keys_box)
+        bar.grid(row=max(1, row), column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Button(bar, text="Refresh", command=self.render_menu_keys).pack(side="left")
+        if hasattr(self, "var_menu_labels"):
+            self.var_menu_labels.set(cs.read_menu_labels())
+        if binds:
+            ttk.Button(bar, text="Remove all", command=lambda: self.remove_menu_key(None)).pack(side="left", padx=(6, 0))
+
+    def set_menu_labels(self):
+        if cs.write_menu_keys(cs.read_menu_keys(), labels=self.var_menu_labels.get()) is None:
+            messagebox.showerror("Menu keys", "The game copy wasn't found, so nothing was changed.", parent=self)
+
+    def clear_menu_screen(self, screen):
+        if not messagebox.askyesno("Menu keys", f"Remove every menu key on {cs.screen_name(screen)}?", parent=self):
+            return
+        if cs.write_menu_keys([b for b in cs.read_menu_keys() if b["screen"] != screen]) is None:
+            messagebox.showerror("Menu keys", "The game copy wasn't found, so nothing was changed.", parent=self)
+        self.render_menu_keys()
+
+    def remove_menu_key(self, bind):
+        binds = cs.read_menu_keys()
+        if bind is None:
+            if not messagebox.askyesno("Menu keys", "Remove every menu key?", parent=self):
+                return
+            binds = []
+        else:
+            binds = [b for b in binds if (b["screen"], b["key"]) != (bind["screen"], bind["key"])]
+        if cs.write_menu_keys(binds) is None:
+            messagebox.showerror("Menu keys", "The game copy wasn't found, so nothing was changed.", parent=self)
+        self.render_menu_keys()
 
     def key_of(self, action, default):
         return self.settings["keys"].get(action) or default

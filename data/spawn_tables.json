@@ -9444,6 +9444,12 @@
      ]
     }
    ]
+  },
+  "11806": {
+   "_name": "Trapped in a Vortex EX",
+   "_source": "A puzzle map: the two factions are led into each other; its heliports never spawn (the player, 2026-12-20: an enemy came out of 86960).",
+   "spawn_points": false,
+   "spawns": []
   }
  }
 }

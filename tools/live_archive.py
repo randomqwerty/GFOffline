@@ -81,6 +81,7 @@ def own_calls(uid):
         "Sangvis/duplicateIndex": {},
         "Event/letterIndex": {},
         "Explore/getMallList": {},
+        "Index/getEventInfo": {},
     }
 
 

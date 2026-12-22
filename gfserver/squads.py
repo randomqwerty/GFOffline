@@ -66,6 +66,18 @@ def _item(state, item_id):
     return row
 
 
+def add_capped(state, item_id, n):
+    """Adds what fits under the item's upper_limit (none when 0) and returns it. For regular sources only (the
+    condenser, simulations): rewards, quests and mails pass the cap (quests.grant), as on the live server."""
+    row = _item(state, item_id)
+    have, n = int(row["number"]), max(0, int(n))
+    top = int(next((r.get("upper_limit") or 0 for r in stc.table("item") if str(r["id"]) == str(item_id)), 0) or 0)
+    if top:
+        n = min(n, max(0, top - have))
+    row["number"] = str(have + n)
+    return n
+
+
 def _spend(state, item_id, n):
     row = _item(state, item_id)
     used = min(int(row["number"]), max(0, int(n)))

@@ -42,7 +42,14 @@ def read_log(path):
             i += 1
         if i >= len(raw):
             break
-        obj, i = dec.raw_decode(raw, i)
+        try:
+            obj, i = dec.raw_decode(raw, i)
+        except ValueError:          # a damaged stretch (zero bytes from a write cut short): go on from the next entry
+            nxt = raw.find("\n{", i)
+            if nxt < 0:
+                break
+            i = nxt + 1
+            continue
         out.append(obj)
     return out
 

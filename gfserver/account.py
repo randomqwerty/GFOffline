@@ -257,15 +257,15 @@ def home(state, body, now=None):
     visit to the main screen. The client adds the recover_* amounts and takes gem, daily, weekly and
     fetter_bounty_with_user as they are, so they come from the save (a recorded reply would put the
     gem count and quest panel back to the day it was recorded). Resources come back through
-    Index/recoverResource, so recover_* is 0; career_quest_grade is guarded and left out."""
+    Index/recoverResource, so recover_* is 0 (armor energy aside); career_quest_grade is guarded and left out."""
     from . import quests, sangvis_sim
     now = int(now or time.time())
     sangvis_sim.daily_energy(state, now)
     q = quests.quest_info(state, body)
     reply = {"kick": 0, "recover_mp": 0, "recover_ammo": 0, "recover_mre": 0, "recover_part": 0,
              "gem": int(state["user_info"].get("gem") or 0), **recover_ssoc(state, body, now),
-             # armor energy: the hourly rate is a server rule not in the client data
-             "recover_energy": 0, "last_energy_recover_time": now,
+             # armor energy (item 57): the garage's hourly regen since the last one, added by the client
+             **recover_energy(state, body, now),
              "build_coin_flag": battery_flag(state, now), "friend_messagelist": [], "friend_applylist": [],
              "index_getmaillist": quests.mail_list(state, body), "push_message_list": [],
              "daily": q["daily"], "weekly": q["weekly"],
@@ -365,16 +365,36 @@ def _shop_file(path, mtime):
     return tables, {str(r["id"]): r for r in tables["mall_list"].values()}
 
 
+COLLAB_END = 2142266400     # the end_time the recording gives goods that never leave
+
+
+@lru_cache(maxsize=2)
+def _shop_collab(path, mtime):
+    """The shop with collab costume packages on sale: the client shows a good only while start_time < now < end_time,
+    and the recording has no end_time for them. One of each, as other costume packages."""
+    from . import paid_shop
+    tables, _ = _shop_file(path, mtime)
+    mall = {}
+    for k, r in tables["mall_list"].items():
+        if "end_time" not in r and paid_shop.gives_collab_skin(r.get("gift")):
+            r = dict(r, end_time=COLLAB_END, rest_num=1)
+        mall[k] = r
+    tables = dict(tables, mall_list=mall)
+    return tables, {str(r["id"]): r for r in mall.values()}
+
+
 def _shop(uid):
-    """(tables, id -> row, is this account's own archive). Treat what comes back as read-only."""
-    from . import archived, config
+    """(tables, id -> row, is this account's own archive). Treat what comes back as read-only.
+    With the collab_events mod built, collab costume packages are on sale (_shop_collab)."""
+    from . import archived, config, paid_shop
     own = archived.path(uid, "Mall/staticTables")
     path = own if own is not None and own.is_file() else config.RESPONSES_DIR / "Mall" / "staticTables.json"
     if not path.is_file():
         path = config.ROOT / "data" / "shop.json"
     if not path.is_file():
         return dict(NO_SHOP), {}, False
-    tables, rows = _shop_file(path, path.stat().st_mtime_ns)
+    load = _shop_collab if paid_shop.collab_on() else _shop_file
+    tables, rows = load(path, path.stat().st_mtime_ns)
     return tables, rows, path == own
 
 
@@ -1008,9 +1028,9 @@ def battery_flag(state, now=None):
 
 
 def _add_batteries(state, amount):
+    """What fits under the battery cap (item 506 upper_limit, game_config build_coin_max) is added and returned."""
     from . import squads
-    row = squads._item(state, BATTERY_ITEM)
-    row["number"] = str(int(row["number"]) + amount)
+    return squads.add_capped(state, BATTERY_ITEM, amount)
 
 
 def get_build_coin(state, body, now=None):
@@ -1020,13 +1040,13 @@ def get_build_coin(state, body, now=None):
     me = str(state["user_info"].get("user_id", ""))
     visited = str(body.get("v_user_id") or "")
     if visited not in ("", "0", me):
-        amount = friends.collect_battery(state, visited, now)
-        _add_batteries(state, amount)
+        amount = _add_batteries(state, friends.collect_battery(state, visited, now))
         return {"build_coin": amount, "build_coin_max": 0, "remain_coin": 0}
     amount = battery_flag(state, now)
     if amount:
-        state["_condenser"]["stored"] = 0.0
-        _add_batteries(state, amount)
+        got = _add_batteries(state, amount)
+        state["_condenser"]["stored"] = float(amount - got)        # what didn't fit stays in the condenser
+        amount = got
     return {"build_coin": amount, "build_coin_max": 0, "remain_coin": 0}
 
 
@@ -1264,9 +1284,12 @@ def _gift_size(reward):
 
 
 def kalina_gift(state, now=None, rng=random):
-    """Today's gift mail, once a day (_kalina_gift_day: the server day it was sent)."""
+    """Today's gift mail, once a day (_kalina_gift_day: the server day it was sent), kept for one day."""
     from . import paid_shop, quests, stc
     now = int(now or time.time())
+    for m in quests._mails(state):          # ones sent before the one-day rule
+        if m.get("title") == KALINA_GIFT_TITLE and int(m.get("end_time") or 0) > int(m.get("start_time") or 0) + 86400:
+            m["end_time"] = int(m["start_time"]) + 86400
     day = paid_shop._day(now)
     if state.get("_kalina_gift_day") == day:
         return None
@@ -1279,7 +1302,7 @@ def kalina_gift(state, now=None, rng=random):
     steps = kinds[rng.choice(sorted(kinds))]
     pid = steps[min(len(steps) - 1, round(max(0, level - 1) * (len(steps) - 1) / max(1, top - 1)))]
     mail = quests.send_mail(state, KALINA_MAIL, pid, KALINA_GIFT_TITLE, quests._reward(quests.prizes()[pid]), now)
-    mail["content"] = KALINA_GIFT_TEXT
+    mail.update(content=KALINA_GIFT_TEXT, end_time=now + 86400)       # gone after a day (player report)
     return mail
 
 
@@ -2158,20 +2181,41 @@ def _live_board(state, body, me, now):
 
 
 ZLS_RANK, ZLS_SCORE_ITEM = 1001, "9020"
+ZLS_PRIZE_MAIL = 17         # the type event milestone prizes come in (carnival.MAIL_PRIZE)
+
+
+def _zls_config(name, default):
+    from . import stc
+    return next((r["parameter_value"] for r in stc.catch("game_config_info") if r["parameter_name"] == name), default)
+
+
+def _zls_support_prizes(state, now):
+    """The server-wide support milestones (zls_support_progress "33:7479;66:7480;100:7481", percent of
+    zls_support_max): the panel only shows their prizes; each is mailed once, all reached here."""
+    from . import quests
+    sent = state.setdefault("_zls_support_prizes", [])
+    for part in str(_zls_config("zls_support_progress", "")).split(";"):
+        need, _, prize = part.partition(":")
+        if prize.strip().isdigit() and need.strip() not in sent:
+            quests._prize_mail(state, ZLS_PRIZE_MAIL, int(need), "zls_support", int(prize))
+            sent.append(need.strip())
 
 
 def _zls_rank(state, now):
     """ZLS's support ranking (type 1001; luapatch 3010 OPSPanelController RefreshRankUI): it reads rank_list rows'
     id, user_id, score and rank with .Int (numbers, not strings) and commander_info / server_name as text, then
-    user_info.rank, rank_count and zls_support_total (every player's support together: here the commander's own,
-    item 9020, which the panel also shows as the commander's score)."""
+    user_info.rank, rank_count and zls_support_total (every player's support together). With no other players the
+    total is the bar's full zls_support_max (the user, 2026-12-19), so every milestone is reached and mailed; the
+    commander's own score is item 9020."""
     ui, card = state["user_info"], _card(state)
     score = next((int(r.get("number") or 0) for r in state.get("item_with_user_info") or []
                   if str(r.get("item_id")) == ZLS_SCORE_ITEM), 0)
     entry = {"rank": 1, "id": 1, "user_id": int(ui.get("user_id") or 0), "user_name": str(ui.get("name", "")),
              "user_level": int(ui.get("lv") or 1), "score": score, "headpic_id": int(card.get("headpic_id") or 0),
              "frame_id": int(card.get("frame_id") or 0), "commander_info": "", "server_name": ""}
-    return {"rank_list": [entry], "count": 1, "rank_count": 1, "user_info": entry, "zls_support_total": score,
+    _zls_support_prizes(state, now)
+    total = int(_zls_config("zls_support_max", 1000) or 1000)
+    return {"rank_list": [entry], "count": 1, "rank_count": 1, "user_info": entry, "zls_support_total": total,
             "refresh_time": now + 7 * 86400}
 
 

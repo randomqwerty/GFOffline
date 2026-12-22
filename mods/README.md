@@ -86,7 +86,7 @@ These entries sit beside the others in Mod Studio:
 - **Story**: one editor for new scenes and the game's own. A new scene plays on the mod's own maps, before the battle, after a
   win or after a loss; any of the game's scenes can be opened, changed or translated (its text beside each changed line). Each
   line is set up with pickers (who is on stage, their face, position, size and look, background, music, sounds, and every
-  effect the game's stories use, with its settings) and a text box with colour, size and pauses (the only formatting the game's story text uses),
+  effect the game's stories use, with its settings) and a text box with colour, size and pauses (one coloured or sized part per text box, as the game shows it),
   plus the player's choices and lines shown only after one of them. Every effect and look has a preview, and game
   codes (animated effects, credits, montage pictures) are picked from pictures. **Play the scene** steps through it;
   **Export…** saves it as the game's script or as clean text. Translated files

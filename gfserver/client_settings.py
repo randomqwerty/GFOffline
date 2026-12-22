@@ -81,7 +81,9 @@ KEY_ACTIONS = (
     ("restart", "Restart fight", "Fights", "R"),
     ("story_next", "Next line", "Story scenes", "Space"),
     ("story_next2", "Next line (second key)", "Story scenes", "Return"),
+    ("menu_setup", "Set up menu keys (in the game)", "Menus", "F8"),      # client_patch/menu_keys.lua
 )
+MENU_SETUP_REFUSED = ("Escape",)      # some screens read it straight from Input to go back
 
 # Unity KeyCode name -> what the screen shows
 KEY_LABELS = {**{chr(c): chr(c) for c in range(ord("A"), ord("Z") + 1)},
@@ -112,6 +114,8 @@ def check_keys(keys):
         key = keys.get(action) or key
         if key not in KEY_LABELS:
             raise SettingsError(f"unknown key {key!r} for {labels[action]}")
+        if action == "menu_setup" and key in MENU_SETUP_REFUSED:
+            raise SettingsError(f"{KEY_LABELS[key]} can't open menu key setup")
         if (group, key) in used:
             raise SettingsError(f"{KEY_LABELS[key]} is set for both {labels[used[group, key]]} and {labels[action]}")
         used[group, key] = action
@@ -236,6 +240,59 @@ def options_text(settings):
         for action, key in sorted((settings.get("keys") or {}).items()):
             lines += [f"key.{action}={key}", f"label.{action}={KEY_LABELS[key]}"]
     return "".join(line + "\n" for line in lines)
+
+
+# Menu keys (client_patch/menu_keys.lua): keys that click a spot on a screen outside fights, set in the game and kept
+# in the game copy, screen,key,x,y a line. screen is the game's screen name (CommonSceneManagerController.currentSceneName); x and y run
+# from 0 to 1 across the window from its bottom left. A line MENU_LABELS_OFF hides the key labels the game draws.
+MENU_KEYS_FILE = "gf_menu_keys.txt"
+MENU_LABELS_OFF = "labels=off"
+MENU_RESERVED = ("Escape",)                 # and the setup key
+SCREEN_NAMES = {"Home": "Home screen", "Deployment": "Map", "MissionSelection": "Combat (mission list)",
+                "Formation": "Echelons", "Factory": "Factory", "Research": "Research", "Dorm": "Dorm", "Mall": "Shop",
+                "Squad": "HOC", "Theater": "Theater", "Repair": "Repair", "Login": "Login"}
+
+
+def screen_name(scene):
+    return SCREEN_NAMES.get(scene, scene)
+
+
+def read_menu_keys(game_dir=None):
+    """The menu keys saved in the game copy: [{"screen", "key", "x", "y"}], lines the game wouldn't read left out."""
+    f = Path(game_dir or config.GAME_DIR) / MENU_KEYS_FILE
+    if not f.is_file():
+        return []
+    out = []
+    for line in f.read_text("utf-8", "replace").splitlines():
+        parts = line.strip().split(",")
+        if len(parts) != 4 or parts[0] == "*" or parts[1] not in KEY_LABELS or parts[1] in MENU_RESERVED:    # * was every screen
+            continue
+        try:
+            x, y = float(parts[2]), float(parts[3])
+        except ValueError:
+            continue
+        if parts[0] and 0 <= x <= 1 and 0 <= y <= 1:
+            out.append({"screen": parts[0], "key": parts[1], "x": x, "y": y})
+    return out
+
+
+def read_menu_labels(game_dir=None):
+    """Whether the game shows the menu keys' labels (on unless the file says off)."""
+    f = Path(game_dir or config.GAME_DIR) / MENU_KEYS_FILE
+    return not (f.is_file() and MENU_LABELS_OFF in (line.strip() for line in f.read_text("utf-8", "replace").splitlines()))
+
+
+def write_menu_keys(binds, game_dir=None, labels=None):
+    """Write the menu keys into the game copy (never a Steam install), with labels shown or not (None: as they were).
+    Returns the file, or None when not written."""
+    game = Path(game_dir or config.GAME_DIR)
+    if not game.is_dir() or "steamapps" in str(game.resolve()).lower():
+        return None
+    if labels is None:
+        labels = read_menu_labels(game)
+    f = game / MENU_KEYS_FILE
+    f.write_text("".join(f"{b['screen']},{b['key']},{b['x']:.4f},{b['y']:.4f}\n" for b in binds) + ("" if labels else MENU_LABELS_OFF + "\n"), "utf-8")
+    return f
 
 
 def upgrades_text():

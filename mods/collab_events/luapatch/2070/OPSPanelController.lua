@@ -51,6 +51,16 @@ local InitSpots = function(self)
 	end
 	CS.OPSPanelProcessItem.canmapmove = true;	
 	if self.campaionId == -46 then
+		-- [gf-offline] this client lays the chapter labels out flat in front of their 3D spots, so they drifted off them
+		-- (more as the map zooms) and a label's click panned to the label: each goes just above its first spot, depth included
+		local holders = CS.OPSPanelBackGround.Instance.spotMissionHolders;
+		for i=0,holders.Count-1 do
+			local holder = holders:GetDataByIndex(i);
+			if holder.spots3D ~= nil and holder.spots3D.Count > 0 then
+				local at = holder.spots3D[0].transform.localPosition;
+				holder.transform.localPosition = CS.UnityEngine.Vector3(at.x, at.y + 900, at.z);  -- above the spot's map list
+			end
+		end
 		firstEnter = false;
 		for i=0,CS.OPSPanelBackGround.Instance.all3dSpots.Count-1 do
 			local spot = CS.OPSPanelBackGround.Instance.all3dSpots:GetDataByIndex(i);
@@ -174,12 +184,21 @@ local ShowSelectView = function(self,spot)--显示左边关卡列表
 end
 		
 local selectprocessInfo;
+-- [gf-offline] a chapter's focus aims 3000 below it (movepaneloffset), which this client's 3D spots, deeper than
+-- the flat labels it was made for, put at the top edge: the aim keeps its sideways offset only
+local function PanelFocus(pos)
+	local bg = CS.OPSPanelBackGround.Instance;
+	local ok, off = pcall(function() return bg.movepaneloffset end);
+	local dy = (ok and off ~= nil) and off.y or -3000;
+	bg:FocusPanelMove(CS.UnityEngine.Vector3(pos.x, pos.y - dy, pos.z));
+end
+
 local SelectProcessInfo = function(self,processInfo)
 	--print(processInfo.panelHolder);
 	if processInfo.diffcluty == -1 then
 		ShowSelectView(self,processInfo.panelspot);
 		CS.OPSPanelBackGround.Instance:SaveRecord();
-		CS.OPSPanelBackGround.Instance:FocusPanelMove(processInfo.panelspot.transform.localPosition);
+		PanelFocus(processInfo.panelspot.transform.localPosition);
 		return;
 	end
 	if processInfo.panelspot ~= nil then
@@ -218,7 +237,7 @@ local SelectMissionPanel = function(self,panelMission)--选中上面关卡
 			return;
 		end
 		--CS.OPSPanelBackGround.Instance.movepanelscale = CS.OPSPanelBackGround.Instance.scale;
-		CS.OPSPanelBackGround.Instance:FocusPanelMove(panelMission.holder.transform.localPosition);
+		PanelFocus(panelMission.holder.transform.localPosition);
 		if panelMission.holder.order == selectHolderOrder then
 			--selectHolderOrder = -1;
 			--print("关闭");

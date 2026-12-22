@@ -375,3 +375,5 @@ input.wide { width: 100%; min-width: 280px; }
 .sc-stage { container-type: inline-size; }
 .sc-nopic { align-self: flex-end; height: 70%; width: 22%; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 6%;
   border: 1px dashed rgba(255,255,255,.4); border-radius: 40% 40% 4px 4px; color: #ddd; font-size: 11px; }
+.sc-warn { color: #ffcc66; margin-top: 2px; }
+.sc-raw { width: 100%; min-height: 360px; font: 12px/1.5 Consolas, monospace; white-space: pre; }

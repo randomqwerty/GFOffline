@@ -342,12 +342,15 @@ if GF_MOD_ON("collab_events") then
 					-- timer count down and nothing else (2026-12-10)
 					local calls = 0
 					-- keys (the games were made for touch): Do-Re Me holds the microphone on the Up arrow (a press is also
-					-- its fever tap; Space is the battle's pause), the dance game's five steps are 1-5, P opens and closes
+					-- its fever tap; Space is the battle's pause), the dance game's five steps are the arrows and Space /
+					-- Enter for the diamond (1-5 too; the user, 2026-12-19), P opens and closes
 					-- the game's own pause (its menu didn't show for a player, who was left with a stopped game). Do-Re
 					-- Me's marker also stops rising when nothing holds it (2026-12-10)
 					local music = lower:find("^collaboration/zlsr/minigamemusic") ~= nil
 					local dance = lower:find("^collaboration/zlsr/minigamedance") ~= nil
 					local hold, held, key_held, released = nil, false, false, 0
+					-- the dance buttons in order: left, up, right, down arrows, then the diamond
+					local steps = {LeftArrow = 1, UpArrow = 2, RightArrow = 3, DownArrow = 4, Space = 5, Return = 5, KeypadEnter = 5}
 					local function keys()
 						local I, K = real.UnityEngine.Input, real.UnityEngine.KeyCode
 						if I.GetKeyDown(K.P) and type(env.PauseGame) == "function" then
@@ -378,6 +381,11 @@ if GF_MOD_ON("collab_events") then
 						if dance and type(env.OnPlayerActButtonClick) == "function" then
 							for n = 1, 5 do
 								if I.GetKeyDown(K["Alpha" .. n]) or I.GetKeyDown(K["Keypad" .. n]) then
+									env.OnPlayerActButtonClick(n)
+								end
+							end
+							for key, n in pairs(steps) do
+								if I.GetKeyDown(K[key]) then
 									env.OnPlayerActButtonClick(n)
 								end
 							end
@@ -907,9 +915,34 @@ if GF_MOD_ON("collab_events") then
 			load_all(camp)
 		end
 
+		-- ZLS's score panel (items 9031 Griffin, 9030 the band) has its ActivityMapConfig line commented out in this
+		-- client: "OPSShowItemDeployment|9031,9030|ZombieLandSagaRevenge_DeploymentItems|11267,11268,11269"
+		local function zls_scores_on()
+			local list = CS.OPSConfig.Instance.opsDeploymentShowItems
+			for i = 0, list.Count - 1 do
+				if list[i].deploymentprefabUrl == "ZombieLandSagaRevenge_DeploymentItems" then
+					return
+				end
+			end
+			local c = CS.OPSConfig.OPSShowItemDeploymentConfig()
+			c.deploymentprefabUrl = "ZombieLandSagaRevenge_DeploymentItems"
+			c.showItemIds = CS.System.Collections.Generic.List(CS.System.Int32)()
+			c.showItemIds:Add(9031)
+			c.showItemIds:Add(9030)
+			c.showMissionIds = CS.System.Collections.Generic.List(CS.System.Int32)()
+			for id = 11267, 11269 do
+				c.showMissionIds:Add(id)
+			end
+			list:Add(c)
+		end
+
 		-- the Division maps' item counts (TheDivision_DeploymentItems) are listed by its event screen's script; a map
 		-- continued straight from the start screen comes before that screen, so the map lists them too
 		util.hotfix_ex(CS.DeploymentUIController, 'LoadItemData', function(self)
+			local zok, ze = pcall(zls_scores_on)
+			if not zok then
+				GF_MOD_ERROR("ZLS scores", "map score panel: " .. tostring(ze))
+			end
 			local env = PANELS[DIVISION].env
 			if env ~= nil and type(env.DivisionItemsOn) == "function" then
 				local good, e = pcall(env.DivisionItemsOn)

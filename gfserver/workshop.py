@@ -247,6 +247,53 @@ def new_equip(state, equip_id, rng=random):
     return _put(state, "equip_with_user_info", row)
 
 
+COMPONENT_STATS = ("heavy_damage", "light_damage", "reload", "precision", "atk_speed", "hit", "armor", "dodge",
+                   "crit_rate", "crit_damage", "L_armor_piercing", "def_break", "H_armor_piercing", "energy", "energy_bak")
+
+
+@lru_cache(maxsize=1)
+def _component_tables():
+    return ({int(r["id"]): r for r in stc.table("vehicle_component")},
+            {int(r["id"]): r for r in stc.table("vehicle_component_roll")},
+            {int(r["id"]): r for r in stc.table("vehicle_component_att_value")})
+
+
+def new_component(state, component_id, rng=random):
+    """A dropped vehicle component: its att_roll row (vehicle_component_roll) gives attr_num rolls, drawn by weight
+    without repeats from its stats and skill groups (skill_groupN_weight); one skill at most, from that group's
+    "<skill>,<weight>;..." list. A stat's value is the vehicle_component_att_value row of the component's rank;
+    the stats themselves stay 0 until unlocked (unlocked_att). Recorded live (1077 drops): stat chips (5001-5004,
+    no skill groups) 2 stats, the rest 3 rolls with a skill in about 60%, in any slot, never a stat twice."""
+    comps, rolls, values = _component_tables()
+    comp = comps.get(int(component_id))
+    if comp is None:
+        return None
+    roll, value = rolls.get(int(comp.get("att_roll") or 0)) or {}, values.get(int(comp.get("rank") or 0)) or {}
+    options = [(k, int(roll.get(k) or 0)) for k in COMPONENT_STATS if int(roll.get(k) or 0) > 0]
+    options += [("skill_group%d" % g, int(roll.get("skill_group%d_weight" % g) or 0)) for g in (1, 2, 3)
+                if int(roll.get("skill_group%d_weight" % g) or 0) > 0 and str(roll.get("skill_group%d" % g) or "").strip()]
+    picked = []
+    for _ in range(int(roll.get("attr_num") or 0)):
+        if not options:
+            break
+        key = rng.choices([k for k, _ in options], weights=[w for _, w in options])[0]
+        if key.startswith("skill_group"):
+            skills = [x.split(",") for x in str(roll[key]).split(";") if x.strip()]
+            skill = rng.choices([x[0].strip() for x in skills], weights=[int(x[1]) if len(x) > 1 else 1 for x in skills])[0]
+            picked.append("skill:%s" % skill)
+            options = [o for o in options if not o[0].startswith("skill_group")]
+        else:
+            picked.append("%s:%d" % (key, int(value.get(key) or 0)))
+            options = [o for o in options if o[0] != key]
+    picked += [""] * (5 - len(picked))
+    pool = state.setdefault("vehicle_component_with_user_info", {})
+    row = {"id": _new_id(pool), "user_id": str(state["user_info"].get("user_id", "")), "component_id": str(component_id),
+           "exp": "0", "level": "0", "skin": "0", "is_locked": "0",
+           **{"roll_%d" % (i + 1): r for i, r in enumerate(picked[:5])}, "unlocked_att": "",
+           **{k: "0" for k in COMPONENT_STATS}, "skill": ""}
+    return _put(state, "vehicle_component_with_user_info", row)
+
+
 def max_equip(row):
     """An equipment record at its top enhancement level with full calibration."""
     from .quests import _config
@@ -749,6 +796,42 @@ def _draw_weight(prize_id):
 @lru_cache(maxsize=1)
 def _presents():
     return {int(r["item_id"]): r for r in stc.table("present")}
+
+
+def check_over_time(state, body, now=None):
+    """Giftbox/checkOverTime {} -> package: packs past their present.due_time ("2025/05/15  00:00:00") go, each paying
+    its due_prize_id; delete_item {"<item>": "<count>"} names them (RequestOpenOutDatePresent). Recorded live: 6 / 5 / 4
+    of 1700031-1700033 gave 2800 of each resource (100 / 200 / 300 each)."""
+    from . import quests
+    now = int(now or time.time())
+    rows, out, gone = state.get("item_with_user_info") or [], {}, {}
+    for box in _presents().values():
+        due = " ".join(str(box.get("due_time") or "").split())
+        if not due:
+            continue
+        try:
+            if time.mktime(time.strptime(due, "%Y/%m/%d %H:%M:%S")) > now:
+                continue
+        except ValueError:
+            continue
+        have = next((i for i in rows if str(i["item_id"]) == str(box["item_id"])), None)
+        n = int(have["number"]) if have else 0
+        if n <= 0:
+            continue
+        have["number"] = "0"
+        gone[str(box["item_id"])] = str(n)
+        prize = quests._reward(quests.prizes().get(int(box.get("due_prize_id") or 0), {}))
+        for _ in range(n):
+            for k, v in quests.grant(state, prize).items():
+                if isinstance(v, list):
+                    out[k] = list(out.get(k) or []) + v
+                elif isinstance(v, int):
+                    out[k] = int(out.get(k) or 0) + v
+                else:
+                    out[k] = ",".join(x for x in (str(out.get(k) or ""), str(v)) if x)
+    if gone:
+        out["delete_item"] = gone
+    return out
 
 
 def open_gift_box(state, body, rng=random):

@@ -124,8 +124,9 @@ PARAM_DEFAULTS = {
     "montage": [["duration", "5"], ["rate", "10"], ["CG", ""]],
     "password": [["code", "UGUIPrefabs/AVG/InputBox"], ["password", "0000"], ["errormsg", ""]],
 }
+USUAL_VALUE = {"frame": "2", "wait_text": "1", "pictures_fade": "1", "fade_in": "1", "fade_out": "1", "scale": "1"}   # for tags left empty
 CHOICES = {"c": "Buttons", "t": "Labels", "r": "Quiz"}
-SIZES = {"small": 30, "big": 55, "huge": 70}
+SIZES = {"small": 30, "big": 55, "huge": 65}          # the game's own story text uses 25-65
 STOP_LOOP = "Stop_AVG_loop"          # the sound cue that stops a looping sound
 SILENCE = "BGM_Empty"
 WHEN = ("start", "end", "fail")
@@ -243,6 +244,11 @@ def _to_tag(e, table):
     v = _write_value(e.get("value"))
     if kind == "pair":
         return f"<{tag}></{tag}>"
+    if kind in ("number", "text", "seconds") and (v is None or v == ""):
+        # never left open: the game's parser takes an unclosed <边框> and the like up to a later closer
+        v = USUAL_VALUE.get(e.get("id"))
+        if v is None:
+            return ""
     if kind == "" or v is None or (v == "" and kind != "opt"):
         return f"<{tag}>"
     return f"<{tag}>{v}</{tag}>"
@@ -276,43 +282,35 @@ def _size(v):
 
 
 def text_of(runs):
-    """[[script text], ...]: one per click (a pause starts the next). Written as the game's own lines are: only
-    <color> and <size>, one colour tag around each stretch of that colour with sizes inside it, never nested in itself
-    (the game types tags out letter by letter until they close, so extra tags show)."""
-    out, cur, color = [], [], None
-
-    def close():
-        nonlocal color
-        if color:
-            cur.append("</color>")
-            color = None
+    """[[script text], ...]: one per click (a pause starts the next). The game's typewriter (AVGController.
+    CheckContainsRichText) handles one formatted stretch per step: it wraps each letter between the first opening
+    tag and its closer in all the step's tags. So only the first formatted stretch of a step keeps its colour and size
+    (colour outside, size inside, as the game writes them); later ones are written plain. "+" starts a new step."""
+    out, cur, used = [], [], False
     for r in _merge(runs):
         if r.get("pause"):
-            close()
             out.append("".join(cur))
-            cur = []
+            cur, used = [], False
             continue
         if r.get("br"):                 # only from the game's own text: the editor has no new line
-            close()
             cur.append("+")
+            used = False
             continue
         if "raw" in r:
-            close()
             if re.fullmatch(r"<[^<>\r\n]*>", str(r["raw"])):
                 cur.append(r["raw"])
+                used = True
             continue
         t = _plain(r.get("t"))
         if not t:
             continue
         c = str(r.get("color") or "").upper()
-        c = c if COLOR.fullmatch(c) else None
-        if c != color:
-            close()
-            if c:
-                cur.append(f"<color={c}>")
-                color = c
-        cur.append(f"<size={_size(r['size'])}>{t}</size>" if _size(r.get("size")) else t)
-    close()
+        c, n = (c if COLOR.fullmatch(c) else None), _size(r.get("size"))
+        if (c or n) and not used:
+            used = True
+            t = f"<size={n}>{t}</size>" if n else t
+            t = f"<color={c}>{t}</color>" if c else t
+        cur.append(t)
     out.append("".join(cur))
     return out
 
@@ -520,6 +518,41 @@ def parse_text(text):
             continue
         runs.append({"raw": m.group(0)})
     emit(text[pos:])
+    return out
+
+
+def check_line(line, backgrounds):
+    """Plain-language problems the game would have with a hand-written script line ([] when fine)."""
+    out = []
+    if "||" not in line:
+        return ["it has no || between who is on stage and the effects, so the game can't read it"]
+    head, rest = line.split("||", 1)
+    m = re.search(r"[:：]", re.sub(r"<[^<>]*>", lambda t: "x" * len(t.group(0)), rest))
+    if not m:
+        return ["it has no : before the text"]
+    cues, text = rest[:m.start()], rest[m.end():]
+    needs = {v[0] for v in EFFECTS.values() if v[2] in ("number", "text", "seconds", "params", "nested", "sound")} | {"BIN", "BGM", "分支", "true"}
+    known = {v[0] for v in list(EFFECTS.values()) + list(TEXT_EFFECTS.values())} | {"BIN", "BGM", "分支", "true", "SE1"}
+    for tag in re.findall(r"<([^<>/]+)>", cues):
+        t = tag.split("=")[0]
+        if t in needs and f"</{t}>" not in cues:
+            out.append(f"<{t}> is not closed with </{t}>: the game reads on to a later closer and the scene can end early")
+        elif t not in known and f"</{t}>" not in cues and not any(t == v[0] for v in MARKS.values()):
+            out.append(f"<{t}> is not a tag the game's stories use")
+    for n in re.findall(r"<BIN>([^<]*)</BIN>", cues):
+        if not n.strip().isdigit() or int(n) >= len(backgrounds) or not backgrounds[int(n)]:
+            out.append(f"background number {n} doesn't exist")
+    for part in re.split(r"<[ctr]>", text)[0].split("+"):
+        d = spans = 0
+        for t in re.finditer(r"<(/?)(color|size)\b[^>]*>", part):
+            if t.group(1):
+                d -= 1
+            else:
+                spans += d == 0
+                d += 1
+        if spans > 1:
+            out.append("more than one coloured or sized part in one text box: the game types the tags out letter by letter")
+            break
     return out
 
 

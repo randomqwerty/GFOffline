@@ -1323,6 +1323,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._body()
             route = parts[1:] if parts[:1] == ["api"] else None
+            if route == ["scene-text"]:
+                import scenes
+                return self._send(200, scenes.as_text(body.get("scene") or {}))
+            if route == ["scene-parse"]:
+                import scenes
+                return self._send(200, scenes.from_text(body.get("text") or ""))
             if route == ["scene-export"]:
                 import scenes
                 return self._send(200, scenes.export(body.get("scene") or {}, body.get("how") or "text", bool(body.get("notes", True))))

@@ -105,11 +105,29 @@ function nodesToRuns(root) {
   return runs;
 }
 
+/** Formatted stretches in each step of the text (a pause or the game's own line break starts a step). The game's
+    typewriter handles one per step (story_script.text_of writes the rest plain). */
+function formattedParts(runs) {
+  const out = [];
+  let n = 0, last = "";
+  for (const r of runs || []) {
+    if (r.pause || r.br) { out.push(n); n = 0; last = ""; continue; }
+    const f = r.t ? `${r.size || ""}|${(r.color || "").toUpperCase()}` : "";
+    if (f && f !== "|" && f !== last) n++;
+    last = f === "|" ? "" : f;
+  }
+  out.push(n);
+  return out;
+}
+
 /** Text box with formatting buttons; onChange(runs). */
 function richText(runs, onChange, extras = []) {
   const box = h("div", { class: "sc-text", contenteditable: "true", spellcheck: "true" });
   box.replaceChildren(...runsToNodes(runs, true));
-  const changed = () => onChange(nodesToRuns(box));
+  const warn = h("div", { class: "sc-warn small hidden" }, "The game shows only one coloured or sized part per text box: the first keeps its look, the rest show plain. Put the rest on another line.");
+  const check = (rs) => warn.classList.toggle("hidden", Math.max(0, ...formattedParts(rs)) < 2);
+  const changed = () => { const rs = nodesToRuns(box); check(rs); onChange(rs); };
+  check(runs);
   box.addEventListener("input", changed);
   box.addEventListener("keydown", (ev) => {
     // a new line in the game's text starts a new step of the story: another line card does that
@@ -148,7 +166,7 @@ function richText(runs, onChange, extras = []) {
     h("button", { class: "small", title: "The text stops here until the player clicks, then goes on in a fresh box", onmousedown: keep(() => {
       document.execCommand("insertHTML", false, '<span class="sc-pause" contenteditable="false" title="Pause: the player clicks to see the rest">⏸</span>&#8203;');
     }) }, "⏸ Pause"), ...extras);
-  return h("div", { class: "sc-rich" }, bar, box);
+  return h("div", { class: "sc-rich" }, bar, box, warn);
 }
 
 // ------------------------------------------------------------------ pickers
@@ -247,7 +265,7 @@ async function pickSound(kind) {
   const got = await scenePicker(kind === "music" ? "Pick music" : "Pick a sound", items, {
     help: (kind === "music" ? "Music keeps playing on the next lines until you change it." : "A sound played once when the line starts (sounds marked loops keep going until stopped).")
       + (cat.listen ? " Press ▶ to listen." : " To listen here, install ffmpeg."),
-    thumb: (r) => cat.listen ? listenButton(kind, r.id) : null,
+    thumb: (r) => cat.listen && !r.nofile ? listenButton(kind, r.id) : null,
   });
   document.querySelectorAll("audio.sc-playing").forEach(a => a.pause());
   return got ? got.id : null;
@@ -440,8 +458,43 @@ function linesCard(e, cat) {
       } }, "+ Add a line") : null, pager()].filter(Boolean));
   };
   render();
-  return card("Lines", h("p", { class: "muted small" }, "Each card is one text box in the game. Type in the box; click the name to choose who is on stage and who speaks. ",
-    "The buttons beside a card set its background, music, sound, effects and choices (lit up when set). The background, music, night and flashback carry on from earlier lines until changed."), list);
+  const help = h("p", { class: "muted small" }, "Each card is one text box in the game. Type in the box; click the name to choose who is on stage and who speaks. ",
+    "The buttons beside a card set its background, music, sound, effects and choices (lit up when set). The background, music, night and flashback carry on from earlier lines until changed.");
+  const body = h("div", {}, list);
+  const asText = h("button", { class: "small", title: "See and edit the scene as the game's story file" }, "Edit as text");
+  asText.onclick = async () => {
+    if (body.firstChild !== list) { body.replaceChildren(list); asText.textContent = "Edit as text"; return; }
+    let got;
+    try { got = await api("scene-text", { scene: e }); } catch (err) { return toast(err.message); }
+    body.replaceChildren(textView(e, got.text, () => { render(); body.replaceChildren(list); asText.textContent = "Edit as text"; }));
+    asText.textContent = "Back to cards";
+  };
+  return card("Lines", h("div", { class: "row wrap" }, help, asText), body);
+}
+
+/** The scene as the game's story file, one line per text box. Apply checks it and turns it back into cards. */
+function textView(e, text, done) {
+  const area = h("textarea", { class: "sc-raw", spellcheck: "false", wrap: "off" });
+  area.value = text;
+  const note = h("div", { class: "sc-warn small" });
+  const apply = async (anyway) => {
+    let got;
+    try { got = await api("scene-parse", { text: area.value }); } catch (err) { return toast(err.message); }
+    if (!got.lines.length) return toast("There are no lines");
+    if (got.problems.length && !anyway) {
+      note.replaceChildren(h("b", {}, "The game may have trouble with this:"), h("ul", {}, ...got.problems.slice(0, 20).map(p => h("li", {}, p))),
+        h("button", { class: "small", onclick: () => apply(true) }, "Use it anyway"));
+      return;
+    }
+    e.lines = got.lines;
+    dirty();
+    toast(`${got.lines.length} lines. Save to keep them.`);
+    done();
+  };
+  return h("div", {}, h("p", { class: "muted small" }, "One line per text box: who is on stage || effects : text. ",
+      "Apply turns it back into cards (it checks it first); Save as usual afterwards."),
+    area, note, h("div", { class: "row" }, h("button", { class: "primary small", onclick: () => apply(false) }, "Apply"),
+      h("button", { class: "small", onclick: done }, "Cancel")));
 }
 
 function nameOf(cat, code) {

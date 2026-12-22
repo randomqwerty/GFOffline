@@ -3,7 +3,7 @@
 Missions 11832-11834 are played as phases (stc breakout_phase: mission, order). Battles run on the
 client (GF.Tarkov); the server keeps the run, which the client also reads at login:
   breakout_phase_with_user_info {"user_id", "mission_id", "breakout_phase_order" (the phase id),
-      "team": "<leader>-<lv>|<id>-<lv>,...", "breakout_item1_package" / "breakout_item3_package" /
+      "team": "<leader>-<copies>|<id>-<copies>,...", "breakout_item1_package" / "breakout_item3_package" /
       "tmp_package": comma lists of breakout_item ids, "shopping_breakout_item": "<item>:<stock>,...",
       "resource": "breakout_mre:<n>;breakout_part:<n>", "organize_package_order",
       "last_battleinfo" / "mission_battleinfo": "enemy_die:<n>;gun_die:<n>;duration:<s>"}
@@ -18,13 +18,23 @@ Reply formats (from the client's handlers):
       "reward_prize": [], "mission_keys": {"<key>": n}, "mission_drop": {}} (RequestBOBattleResult; the
       client adds item2_drop and mission_keys itself)
   Mission/abortBreakout {"mission_id"} -> {}
+"breakout_phase_order" is the phase's order within the mission, not its id (PlayerData$$LoadData finds the phase by
+mission and order, else order - 1). After a won phase it is the next order; after the mission's last phase it is one
+past the last, which leaves PlayerData.nextPhaseInfo empty so the client shows the mission result instead of the team
+screen. The saved run is then closed (mission_id 0).
 A run starts with game_config breakout_start_part parts and the phase's breakout_mre_reg rations; each
 won phase adds the next phase's rations and shop stock (breakout_item_inshop). Items cost cost_part and
-sell for sold_part (breakout_item); a gun level costs cost_upgrade[level - 2] parts (breakout_gun).
+sell for sold_part (breakout_item). The team's numbers are copies of each gun, not levels: each hire
+costs its cost_mre rations (BreakoutCharacterLabelController$$OnClickLabel checks playerData.mre >=
+cost_mre and adds 1 to the gun's count; levels are bought in battle). GUESS: a copy let go returns
+its rations.
 The phase's item_drop ("2-<item>:<n>") and drop_missionkey ("<key>:<n>") are paid on a win; winning a
 mission's last phase clears the mission.
-APPROXIMATION: the starting team (the first phase's shop guns at level 1, the last one leading), free
-hiring of new guns, and carrying nothing over between missions are guesses.
+A run starts with the leader alone at full copies (STOCK_MAX; the hiring screen offers StockMax less the
+team's copies, so none of it): the phase's "main" gun (11832: MDR; 11833 / 11834: P90; the others are
+hired; the player, from live footage). FormationData$$LoadData reads "<leader>-<n>|" with nothing
+after the bar as no other guns.
+APPROXIMATION: carrying nothing over between missions is a guess.
 """
 from collections import Counter
 from functools import lru_cache
@@ -32,6 +42,7 @@ from functools import lru_cache
 from . import quests, squads, stc
 
 KEY = "breakout_phase_with_user_info"
+STOCK_MAX = 3      # BreakoutEmployController.StockMax: copies of a gun a team holds
 
 
 @lru_cache(maxsize=1)
@@ -66,6 +77,15 @@ def _mission_phases(mid):
     return sorted((p for p in _phases().values() if int(p["mission"]) == int(mid)), key=lambda p: int(p["order"]))
 
 
+def _phase(mid, order):
+    return next((p for p in _mission_phases(mid) if int(p["order"]) == int(order)), None)
+
+
+def _active(run):
+    """The run's current phase, or None when there is no run going."""
+    return _phase(int(run.get("mission_id") or 0), int(run.get("breakout_phase_order") or 0))
+
+
 def _run(state):
     if not state.get(KEY):          # null in a new account
         state[KEY] = {"user_id": str(state["user_info"].get("user_id", "")), "mission_id": "0", "breakout_phase_order": "0"}
@@ -82,7 +102,7 @@ def _set_resource(run, mre, part):
 
 
 def _team(text):
-    """"12-3|5-3,17-3" -> {gun: level} (leader first)."""
+    """"12-3|5-3,17-3" -> {gun: copies} (leader first)."""
     out = {}
     for part in str(text or "").replace("|", ",").split(","):
         gid, _, lv = part.partition("-")
@@ -103,11 +123,11 @@ def start(state, body):
     if not phases:
         return None
     run = _run(state)
-    if int(run.get("mission_id") or 0) != mid or int(run.get("breakout_phase_order") or 0) not in {int(p["id"]) for p in phases}:
+    if int(run.get("mission_id") or 0) != mid or _active(run) is None:
         first = phases[0]
-        guns = _list(first["breakout_gun_inshop"])
-        run.update(mission_id=str(mid), breakout_phase_order=str(first["id"]),
-                   team=(f"{guns[-1]}-1|" + ",".join(f"{g}-1" for g in guns[:-1])).rstrip("|") if guns else "",
+        leader = int(first.get("main") or 0)
+        run.update(mission_id=str(mid), breakout_phase_order=str(first["order"]),
+                   team=f"{leader}-{STOCK_MAX}|" if leader else "",
                    breakout_item1_package="", breakout_item3_package="", tmp_package="", shopping_breakout_item="",
                    organize_package_order="0", last_battleinfo="", mission_battleinfo="enemy_die:0;gun_die:0;duration:0")
         _set_resource(run, int(first["breakout_mre_reg"] or 0), int(quests._config().get("breakout_start_part") or 220))
@@ -115,29 +135,25 @@ def start(state, body):
     return {"team": run["team"], "resource": run["resource"], "shopping_breakout_item": run["shopping_breakout_item"]}
 
 
-def _upgrade_cost(gid, frm, to):
-    costs = _list(_guns().get(gid, {}).get("cost_upgrade"))
-    return sum(costs[lv - 2] for lv in range(max(2, frm + 1), to + 1) if 0 <= lv - 2 < len(costs))
-
-
 def team(state, body):
     run = _run(state)
     new = _team((body or {}).get("team"))
-    if not new or not int(run.get("mission_id") or 0) or any(g not in _guns() for g in new):
+    if not new or _active(run) is None or any(g not in _guns() for g in new):
         return None
     old = _team(run.get("team"))
-    cost = sum(_upgrade_cost(g, old.get(g, 1), lv) for g, lv in new.items())
+    cost = sum(int(_guns()[g].get("cost_mre") or 0) * (n - old.get(g, 0)) for g, n in new.items() if n > old.get(g, 0))
+    back = sum(int(_guns().get(g, {}).get("cost_mre") or 0) * (n - new.get(g, 0)) for g, n in old.items() if n > new.get(g, 0))
     mre, part = _resource(run)
-    if cost > part:
-        return None
-    _set_resource(run, mre, part - cost)
+    # the client checks the rations before each hire (BreakoutCharacterLabelController$$OnClickLabel) and closes
+    # on a refused call, so a shortfall here is taken as the server's count being off, not refused
+    _set_resource(run, mre - cost + back, part)
     run["team"] = str((body or {}).get("team"))
     return {"resource": run["resource"]}
 
 
 def shopping(state, body):
     body, run = body or {}, _run(state)
-    if not int(run.get("mission_id") or 0):
+    if _active(run) is None:
         return None
     before = Counter(_list(run.get("breakout_item1_package")) + _list(run.get("breakout_item3_package")))
     p1, p3 = str(body.get("breakout_item1_package") or "").strip(","), str(body.get("breakout_item3_package") or "").strip(",")
@@ -174,9 +190,8 @@ def _add_info(total, part):
 
 def battle_win(state, body):
     body, run = body or {}, _run(state)
-    pid = int(body.get("breakout_phase_order") or run.get("breakout_phase_order") or 0)
-    phase = _phases().get(pid)
-    if phase is None or int(phase["mission"]) != int(run.get("mission_id") or 0):
+    phase = _phase(int(run.get("mission_id") or 0), int(body.get("breakout_phase_order") or run.get("breakout_phase_order") or 0))
+    if phase is None:
         return None
     for k in ("breakout_item1_package", "tmp_package", "team"):
         if k in body:
@@ -194,8 +209,9 @@ def battle_win(state, body):
             drops.append({"item_id": int(iid), "item_num": int(n or 1)})
     keys = {k: v for k, v in _pairs(phase.get("drop_missionkey")).items()}
     nxt = next((p for p in _mission_phases(phase["mission"]) if int(p["order"]) == int(phase["order"]) + 1), None)
+    run["breakout_phase_order"] = str(int(phase["order"]) + 1)
+    reply = None
     if nxt is not None:
-        run["breakout_phase_order"] = str(nxt["id"])
         mre, part = _resource(run)
         _set_resource(run, mre + int(nxt["breakout_mre_reg"] or 0), part)
         _add_stock(run, nxt)
@@ -207,8 +223,9 @@ def battle_win(state, body):
         rec["medal1"] = "1"
         missions._open_next(state, missions._missions().get(int(phase["mission"]), {}))
         quests.record(state, "mission_win")
+        reply = dict(run)
         run["mission_id"] = "0"
-    return {KEY: dict(run), "item2_drop": drops, "reward_prize": [], "mission_keys": keys, "mission_drop": {}}
+    return {KEY: reply or dict(run), "item2_drop": drops, "reward_prize": [], "mission_keys": keys, "mission_drop": {}}
 
 
 def abort(state, body):

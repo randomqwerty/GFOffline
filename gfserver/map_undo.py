@@ -271,12 +271,13 @@ def _int(v, default=0):
 
 def _reset_skills(act, m, was):
     """The client keeps a skill's cooldown on its unit (MissionAction$$LoadFairySkillPerform sets the ones listed and
-    leaves the rest), so a cooldown the undo took away is listed as ready (next_skill_cd_turn = this turn). Effect sets
+    leaves the rest), so a cooldown the undo took away is listed as ready (next_skill_cd_turn = last turn: one used
+    this turn carries this turn and stays spent, ZLS's Ai Mizuno after an undo). Effect sets
     the undo emptied are sent empty ("[]", as resume_info sends an empty one), where resume_info leaves them out."""
     if not isinstance(act, dict):
         return
     cds = m.get("cooldowns") or {}
-    gone = [dict(c, next_skill_cd_turn=int(m["turn"])) for k, c in (was.get("cooldowns") or {}).items() if k not in cds]
+    gone = [dict(c, next_skill_cd_turn=int(m["turn"]) - 1) for k, c in (was.get("cooldowns") or {}).items() if k not in cds]
     if gone:
         act["fairy_skill_perform"] = json.dumps(list(cds.values()) + gone, separators=(",", ":"))
     if (was.get("effects") or {}).get("specials") or (was.get("effects") or {}).get("buffs"):

@@ -31,7 +31,7 @@ TAG = re.compile(r"<(BIN|BGM|SE1|SE2|SE)>(.*?)</\1>")
 DABAO = "Assets/Resources/DaBao/"
 _MEM = {}
 _RENDER = threading.RLock()        # one picture or sound made at a time (bundle loads are large)
-CATALOG_VERSION = 4
+CATALOG_VERSION = 7
 
 
 # ---------------------------------------------------------------------------- what the game has
@@ -113,11 +113,24 @@ def _build_catalog():
         if b and b.lower() not in seen and f"avgtexture/{b.lower()}.png" in lower:
             seen.add(b.lower())
             bgs.append({"id": b, "name": _pretty(b), "uses": bg_uses.get(b, 0)})
-    music = []
-    for b in tree.get("bytesData") or []:
+    music, files = [], set()
+    for b in tree.get("bytesData") or []:      # every music file (the other .acb files are dolls' voices and sounds)
         key = b["fileName"][:-4] if b["fileName"].lower().endswith(".acb") else None
-        if key and (key.startswith("BGM") or key in music_uses) and key != ss.SILENCE:
+        if key and (MUSIC_FILE.match(key) or key in music_uses) and key != ss.SILENCE:
+            files.add(key.lower())
             music.append({"id": key, "name": _pretty(key.removeprefix("BGM_")), "uses": music_uses.get(key, 0)})
+    real = {k: next(m for m in music if m["id"].lower() == k) for k in files}
+    alias = music_aliases()
+    for key in [*music_uses, *alias]:   # every other name for a track (textdata/AudioTemplate.txt): numbers, BGM_Wake ...
+        if not key or key.lower() in files or key == ss.SILENCE or ss.CODE_BAD.search(key):
+            continue
+        to = real.get(alias.get(key, "").lower())
+        if not to and key not in music_uses:
+            continue
+        files.add(key.lower())
+        label = to["name"] if to else (f"Track {key}" if key.isdigit() else _pretty(key.removeprefix("BGM_")))
+        music.append({"id": key, "name": f"{label} (as {key})" if to else f"{label} (game's own name)",
+                      "uses": music_uses.get(key, 0), **({"plays": to["id"]} if to else {"nofile": True})})
     sounds = []
     acb = _avg_acb()
     if acb:
@@ -130,6 +143,7 @@ def _build_catalog():
             "sounds": order(sounds), "values": _game_values(story, backgrounds)}
 
 
+MUSIC_FILE = re.compile(r"^(BGM|GF_|DJMAX_|m_|GUN_|OP_|event_|bluestar|20\d\d|AMB_|home_)|^(dorm|Battle)$")
 WHOLE = ("shooting",)       # effects whose settings only work together, as the game wrote them
 
 
@@ -170,6 +184,26 @@ def _game_values(story, backgrounds):
 
 def _pretty(key):
     return re.sub(r"\s+", " ", re.sub(r"[_]+", " ", str(key))).strip()
+
+
+def music_aliases():
+    """{name a story can play: music file} from the game's textdata/AudioTemplate.txt (AudioBGM rows)."""
+    if "aliases" not in _MEM:
+        import build_mods, UnityPy
+        out = {}
+        try:
+            env = UnityPy.load(build_mods.pristine_text_bundle(build_mods.TEXTES_BUNDLE_SUFFIX).read_bytes())
+            obj = next(o for p, o in env.container.items() if p.lower().endswith("textdata/audiotemplate.txt"))
+            text = obj.read().m_Script
+            text = text if isinstance(text, str) else bytes(text).decode("utf-8", "replace")
+        except (OSError, StopIteration, ValueError):
+            text = ""
+        for row in text.splitlines():
+            f = [x.strip() for x in row.split("|")]
+            if len(f) >= 3 and f[0] == "AudioBGM" and f[1] and f[2] and f[1] != f[2]:
+                out[f[1]] = f[2]
+        _MEM["aliases"] = out
+    return _MEM["aliases"]
 
 
 def _known(kind):
@@ -663,6 +697,8 @@ def credits_list():
 
 def sound(kind, name):
     """OGG of a music track (its first 90 s) or a story sound, decoded from the game's HCA with ffmpeg."""
+    if kind == "music":         # another name for a track plays that track
+        name = next((m.get("plays", name) for m in catalog()["music"] if m["id"] == name), name)
     if kind not in ("music", "sounds") or name not in _known(kind):
         raise KeyError(f"the game has no {'music' if kind == 'music' else 'sound'} {name}")
     f = CACHE / "sound" / f"{kind}_{_safe(name)}.ogg"
@@ -924,6 +960,23 @@ def _sync_rows(mod_name, mod, scenes):
         row = ss.story_util_row(mid, moments, idx.get(str(mid)) or {}, rid)
         out.append(w.strip_row(w.coerce_row("story_util", row), "story_util"))
     w.put_rows(mod, "story_util", out, remove_keys=[r["id"] for r in ours])
+
+
+def as_text(d):
+    """The scene's story file as text, for editing it directly."""
+    lines = [{k: v for k, v in ln.items() if k != "original"} for ln in d.get("lines") or [] if isinstance(ln, dict)]
+    return {"text": "\n".join(ss.script_lines({"lines": lines}, backgrounds()))}
+
+
+def from_text(text):
+    """A story file typed by hand back into lines, with what the game would have trouble with."""
+    bgs, lines, problems = backgrounds(), [], []
+    for n, raw in enumerate(str(text or "").replace("\r", "").split("\n"), 1):
+        if not raw.strip():
+            continue
+        problems += [f"Line {len(lines) + 1}: {p}" for p in ss.check_line(raw, bgs)]
+        lines.append(ss.parse_line(raw, bgs))
+    return {"lines": lines, "problems": problems}
 
 
 def export(d, how="text", notes=True):
