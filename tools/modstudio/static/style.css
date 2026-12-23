@@ -225,7 +225,7 @@ input.wide { width: 100%; min-width: 280px; }
 .sc-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .sc-bg.sc-none { background: #000; }
 .sc-demo-bg { background: linear-gradient(135deg, #3b5f8a, #c78f5a); }
-.sc-chars { position: absolute; inset: 4% 0 0 0; display: flex; justify-content: center; align-items: flex-end; gap: 12%; }
+.sc-chars { position: absolute; inset: 0; padding-top: 2.25cqw; box-sizing: border-box; display: flex; justify-content: center; align-items: flex-end; gap: 12%; }
 .sc-chars.n2 { justify-content: space-between; padding: 0 8%; }
 .sc-char { height: 100%; max-width: 48%; object-fit: contain; object-position: bottom; filter: brightness(.45); }
 .sc-char.lit { filter: none; }
@@ -329,6 +329,9 @@ input.wide { width: 100%; min-width: 280px; }
 .sc-icon-sym { font-size: 18px; line-height: 1.1; }
 .sc-icon-label { font-size: 10px; }
 .sc-speaker .sc-slot.speaking { border-color: var(--accent); border-style: solid; }
+.sc-place { display: grid; grid-template-columns: 1fr; gap: 2px; width: 100%; }
+.sc-place label { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
+.sc-place .sc-num { width: 64px; }
 .sc-slot.sc-add { justify-content: center; min-height: 150px; }
 .sc-orig-line { margin-top: 4px; }
 .sc-edit .sc-text:empty::before { content: "Type what is said here\2026"; color: #999; }
@@ -377,3 +380,6 @@ input.wide { width: 100%; min-width: 280px; }
   border: 1px dashed rgba(255,255,255,.4); border-radius: 40% 40% 4px 4px; color: #ddd; font-size: 11px; }
 .sc-warn { color: #ffcc66; margin-top: 2px; }
 .sc-raw { width: 100%; min-height: 360px; font: 12px/1.5 Consolas, monospace; white-space: pre; }
+.sc-text .sc-pause { display: block; margin: 6px -8px; padding: 1px 8px; border-radius: 0; text-align: left; }
+.map-bg-thumb { display: block; max-width: 240px; margin-top: 6px; border-radius: 4px; }
+.sc-face span { display: block; }

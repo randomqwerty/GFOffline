@@ -61,7 +61,21 @@ function charNode(c, k, l, fxs, opts = {}) {
   if (opts.onclick) node.addEventListener("click", opts.onclick);
   const [x, y] = String(val("move") || val("move_small") || (speaker && fxs.includes("move") ? opts.moveCue : "") || "0,0").split(",").map(Number);
   node.style.transform = `translate(${(x || 0) / 19.2}cqw, ${-(y || 0) / 19.2}cqw) scale(${+val("scale") || 1})`;   // game pixels: 1920 across the stage
+  if (!radio && opts.count) faceInfo(c.code).then(info => placeChar(node, (info.place || [])[c.face || 0], k, opts.count)).catch(() => {});
   return node;
+}
+
+// where the game draws a face (AVGPicController): a square of 1024 x scale game pixels, centred 320 below the
+// middle of a 1920 x 1080 screen, at x 0 alone or -271 / 371 for a pair; 1cqw = 19.2 game pixels
+const PIC_X = { 1: [0], 2: [-271, 371] }, PIC_Y = -320;
+function placeChar(node, p, k, count) {
+  if (!p) return;
+  const side = 1024 * (p.scale || 1.4), [ox, oy] = p.offset || [0, 0];
+  const cx = (PIC_X[count] || [-480, 0, 480])[k] ?? 0, cy = PIC_Y + oy;
+  const left = 960 + cx + ox - side / 2 + p.box[0] * side, top = 540 - cy - side / 2 + p.box[1] * side;
+  Object.assign(node.style, { position: "absolute", left: left / 19.2 + "cqw", top: top / 19.2 + "cqw",
+    width: p.box[2] * side / 19.2 + "cqw", height: p.box[3] * side / 19.2 + "cqw", maxWidth: "none", transformOrigin: "50% 100%" });
+  node.classList.add("placed");
 }
 
 // ------------------------------------------------------------------ previews
@@ -78,7 +92,7 @@ function demoStage(cat, ctx, effects) {
   const tip = effects.find(x => effId(x) === "tips"), name = effects.find(x => effId(x) === "name_cue");
   const stage = h("div", { class: "sc-stage sc-demo" + (ctx.big ? "" : " sc-mid") },
     ctx.bg ? h("img", { class: "sc-bg", src: bgUrl(ctx.bg), alt: "" }) : h("div", { class: "sc-bg sc-demo-bg" }),
-    h("div", { class: "sc-chars n" + Math.min(chars.length, 3) }, chars.map((c, k) => charNode(c, k, l, fxs, { moveCue }))),
+    h("div", { class: "sc-chars n" + Math.min(chars.length, 3) }, chars.map((c, k) => charNode(c, k, l, fxs, { moveCue, count: chars.length }))),
     tip && pairless(tip) ? h("div", { class: "sc-tip" }, pairless(tip)) : null,
     h("div", { class: "sc-box" + (fxs.includes("frame") ? " framed" : "") + (fxs.includes("narrator") ? " narrator" : "") + (fxs.includes("hide_box") ? " gone" : "") },
       (name && pairless(name)) || l.name ? h("div", { class: "sc-who" }, (name && pairless(name)) || l.name) : null,

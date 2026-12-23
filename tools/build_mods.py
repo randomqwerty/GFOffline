@@ -14,7 +14,9 @@ Steps:
     scenes made in Mod Studio (scenes/<key>.json, gfserver/story_script.py) are added to it as new files
     (<mod folder>-<key>.txt), declared as alias paths of that bundle
  5. custom art (mod "custom_art"): copies of a doll's art bundles with the mod's pictures, under a new
-    model code -> build/gfmodart*.ab + build/custom_art.json (tools/custom_art.py)
+    model code -> build/gfmodart*.ab + build/custom_art.json (tools/custom_art.py); story pictures for the
+    units the game's story never shows, pointing at their regular art -> build/gfmodstory.ab
+    (tools/story_portraits.py)
  6. game assets (mod "game_assets"): replaced or added pictures and music -> build/<bundle>.ab,
     build/gfmodasset*.ab, build/<name>.acb.bytes + build/game_assets.json (tools/game_assets.py)
  7. tools/build_resconfig.py (declares build/*.ab sizes and alias paths) and copy the bundles into
@@ -423,6 +425,8 @@ def build_fallbacks(art_files, custom_files=()):
     tree = next(o for o in UnityPy.load(str(config.ARCHIVE_DIR / meta["file"])).objects
                 if o.type.name == "MonoBehaviour").read_typetree()
     custom_art.add_entries(tree)
+    import story_portraits
+    story_portraits.add_entries(tree)
     import game_assets
     game_assets.add_entries(tree)
     find = lambda f: ROOT / "build" / f if f in custom_files else _bundle_on_disk(f)
@@ -451,6 +455,15 @@ def build_custom_art(found):
             (ROOT / "build" / fname).unlink(missing_ok=True)
             if "steamapps" not in (p.lower() for p in GAME_PC.parts):
                 (GAME_PC / fname).unlink(missing_ok=True)
+    return made
+
+
+def build_story_portraits():
+    """Story pictures for units without any (tools/story_portraits.py). Returns {file name: bundle name}."""
+    import story_portraits
+    made = story_portraits.build(ROOT / "build")
+    if not made:
+        (ROOT / "build" / story_portraits.FILE).unlink(missing_ok=True)
     return made
 
 
@@ -605,6 +618,7 @@ def main():
     else:
         ALIASES_FILE.unlink(missing_ok=True)
     custom = build_custom_art(found)
+    custom.update(build_story_portraits())
     assets, gone = build_game_assets(found, set(art))
     copy_frames(found)
     fallback_files = build_fallbacks(set(art) | set(assets["replaced"]), set(custom) | set(assets["new"]))

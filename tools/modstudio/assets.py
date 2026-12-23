@@ -548,11 +548,14 @@ def remove(mod_name, body):
 MAP_PICTURE = 1600
 
 
-def map_picture(mod_name, key):
-    """JPEG of a map background as the game draws it, at most MAP_PICTURE wide (the map editor's in-game look):
-    the mod's own picture for that name (mod_name first, then any mod), else the game's. None when unknown."""
+def map_picture(mod_name, key, width=None):
+    """JPEG of a map background as the game draws it, at most width (MAP_PICTURE) wide (the map editor's in-game
+    look): the mod's own picture for that name (mod_name first, then any mod), else the game's. None when unknown."""
+    width = max(64, min(MAP_PICTURE, int(width or MAP_PICTURE)))
+    suffix = "" if width == MAP_PICTURE else f"_{width}"
     from PIL import Image
-    if not ga.CODE.fullmatch(str(key or "")):
+    key = str(key or "").split(";")[0]          # map_res_name layers: the first goes with map_information's first
+    if not ga.CODE.fullmatch(key):
         return None
     names = ([mod_name] if mod_name else []) + [n for n in w.all_mod_names() if n != mod_name]
     img = None
@@ -563,7 +566,7 @@ def map_picture(mod_name, key):
             img = Image.open(f)
             break
     if img is None:
-        cache = w.CACHE / "map_pictures" / f"{key}.jpg"
+        cache = w.CACHE / "map_pictures" / f"{key}{suffix}.jpg"
         if cache.is_file():
             return cache.read_bytes()
         try:
@@ -571,12 +574,12 @@ def map_picture(mod_name, key):
         except (ga.AssetError, KeyError, StopIteration):
             return None
     img = img.convert("RGB")
-    if img.width > MAP_PICTURE:
-        img = img.resize((MAP_PICTURE, max(1, round(img.height * MAP_PICTURE / img.width))))
+    if img.width > width:
+        img = img.resize((width, max(1, round(img.height * width / img.width))))
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=85)
     if not any((w.mod_dir(n) / "art" / "assets" / "map_bg").glob(f"{key}.png") for n in names):
-        cache = w.CACHE / "map_pictures" / f"{key}.jpg"
+        cache = w.CACHE / "map_pictures" / f"{key}{suffix}.jpg"
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_bytes(buf.getvalue())
     return buf.getvalue()

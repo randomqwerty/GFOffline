@@ -110,9 +110,6 @@ function settingsTab(e) {
     field("T-Doll losses allowed", numberInput(e.rank, "losses", { min: 0 }))),
     h("p", { class: "muted small" }, "Rank starts at S and drops one step (to C at worst) for each missed target.")));
 
-  wrap.append(h("details", { class: "card" }, h("summary", {}, "Map picture (advanced)"), h("div", { class: "fields" },
-    field("Background", mapBackgroundInput(e), "Map art name, e.g. Chapter1_Y (from the game's maps), or one added under Pictures and music (OwnMap1_Y)."),
-    field("Visible area", textInput(e, "frame"), "size|visible size|offset, e.g. 3000,2625|2472,1574|0,-758 (copy it from the map you started from)."))));
   return wrap;
 }
 
@@ -287,6 +284,56 @@ function frameBox(e) {
   return m ? { x0: +m[5] - m[3] / 2, x1: +m[5] + m[3] / 2, y0: +m[6] - m[4] / 2, y1: +m[6] + m[4] / 2 } : null;
 }
 
+/** The first layer of map_information as numbers: picture size, visible size, offset (the visible area's centre). */
+function frameParts(e) {
+  const n = String(e.frame || "").split(";")[0].split("|").map(p => p.split(",").map(Number));
+  const ok = (a) => Array.isArray(a) && a.length === 2 && a.every(Number.isFinite);
+  const area = ok(n[0]) ? n[0] : null;
+  return { area, view: ok(n[1]) ? n[1] : area, off: ok(n[2]) ? n[2] : [0, 0] };
+}
+
+function setFrame(e, f) {
+  const layers = String(e.frame || "").split(";");
+  const r = (a) => a.map(Math.round).join(",");
+  const area = f.area || f.view;
+  if (!area) return;
+  layers[0] = [r(area), r(f.view || area), r(f.off || [0, 0])].join("|");
+  e.frame = layers.join(";");
+  dirty();
+}
+
+/** Visible area around all nodes, with room for a node and its units at the edges. */
+function nodesFrame(e) {
+  if (!e.spots.length) return null;
+  const xs = e.spots.map(s => s.coordinator_x), ys = e.spots.map(s => s.coordinator_y), m = 300;
+  const x0 = Math.min(...xs) - m, x1 = Math.max(...xs) + m, y0 = Math.min(...ys) - m, y1 = Math.max(...ys) + m;
+  return { view: [x1 - x0, y1 - y0], off: [(x0 + x1) / 2, (y0 + y1) / 2] };
+}
+
+/** Layout tab card: the background under the map and the area the player can scroll over. */
+function pictureCard(e, redraw) {
+  const f = frameParts(e);
+  const num = (val, set) => { const i = h("input", { type: "number", step: 10, value: val ?? "" }); i.addEventListener("change", () => { set(Number(i.value)); redraw(); }); return i; };
+  const update = (fn) => { const cur = frameParts(e); fn(cur); setFrame(e, cur); };
+  const rerender = () => { redraw(); renderEditor(); };
+  return card("Map picture", h("div", { class: "fields one" },
+    field("Background", mapBackgroundInput(e, rerender), "Pick… shows the game's map backgrounds and your own. Tick Background above the map to see it under the nodes."),
+    field("Picture size", h("div", { class: "row" },
+      num(f.area?.[0], v => update(c => { c.area = [v, (c.area || c.view || [v, v])[1]]; })), "×",
+      num(f.area?.[1], v => update(c => { c.area = [(c.area || c.view || [v, v])[0], v]; }))),
+      "The game stretches the background to this size, centred on 0,0. Picking a background takes it from a map that uses it."),
+    field("Visible area", h("div", {},
+      h("div", { class: "row" }, "size", num(f.view?.[0], v => update(c => { c.view = [v, (c.view || [v, v])[1]]; })), "×",
+        num(f.view?.[1], v => update(c => { c.view = [(c.view || [v, v])[0], v]; }))),
+      h("div", { class: "row" }, "centre", num(f.off[0], v => update(c => { c.off = [v, c.off[1]]; })), ",",
+        num(f.off[1], v => update(c => { c.off = [c.off[0], v]; }))),
+      h("div", { class: "row" },
+        h("button", { class: "small", title: "Draw it on the map: the Visible area tool", onclick: () => { S.mapTool = "frame"; renderEditor(); } }, "Draw on map"),
+        h("button", { class: "small", title: "Around all nodes, with room at the edges", onclick: () => {
+          const n = nodesFrame(e); if (!n) return; update(c => { c.view = n.view; c.off = n.off; if (!c.area) c.area = n.view; }); rerender(); } }, "Fit to nodes"))),
+      "The part of the map the player can scroll over (the dashed box). Copying it from another map rarely fits new nodes: draw it or fit it to the nodes.")));
+}
+
 function fitBox(e) {
   let b = frameBox(e);
   for (const s of e.spots) {
@@ -423,6 +470,8 @@ function layoutTab(e) {
   if (S.mapPics === undefined) S.mapPics = true;
   if (S.mapGame === undefined) S.mapGame = true;
   if (S.mapApart === undefined) S.mapApart = true;
+  if (S.mapBg === undefined) S.mapBg = false;
+  if (S.mapSpots === undefined) S.mapSpots = true;
   if (!e._view) { const b = fitBox(e); e._view = { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, w: b.x1 - b.x0 + 240 }; }
   const panel = h("div");
   const svg = sv("svg");
@@ -433,7 +482,7 @@ function layoutTab(e) {
     v.w = w; draw();
   };
   const tools = h("div", { class: "map-tools" },
-    [["move", "Move / select"], ["link2", "Link (two-way)"], ["link1", "Link (one-way)"], ["add", "Add node"], ["del", "Delete node"]]
+    [["move", "Move / select"], ["link2", "Link (two-way)"], ["link1", "Link (one-way)"], ["add", "Add node"], ["del", "Delete node"], ["frame", "Visible area"]]
       .map(([k, label]) => h("button", { class: "small" + (S.mapTool === k ? " on" : ""), onclick: () => { S.mapTool = k; S.linkFrom = null; renderEditor(); } }, label)),
     h("span", { class: "spacer" }),
     h("button", { class: "small", title: "Undo (Ctrl+Z)", onclick: () => stepHistory(e, true) }, "↶ Undo"),
@@ -444,6 +493,10 @@ function layoutTab(e) {
       sel.value = String(S.mapGrid); sel.addEventListener("change", () => { S.mapGrid = Number(sel.value); draw(); }); return sel; })(),
     h("button", { class: "small", title: "Put the picked nodes (or all, with none picked) on the grid", onclick: () => alignNodes(e) }, "Align"),
     h("label", { class: "check small" }, (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapPics; cb.addEventListener("change", () => { S.mapPics = cb.checked; draw(); }); return cb; })(), " Pictures"),
+    h("label", { class: "check small", title: e.background ? "The map's background under the nodes, stretched to the picture size (Visible area's first pair) and centred as the game draws it" : "Pick a background under Map picture (right) first" },
+      (() => { const cb = h("input", { type: "checkbox", disabled: !e.background }); cb.checked = S.mapBg; cb.addEventListener("change", () => { S.mapBg = cb.checked; draw(); }); return cb; })(), " Background"),
+    h("label", { class: "check small", title: "The game's own node pictures, coloured by side, instead of plain shapes" },
+      (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapSpots; cb.addEventListener("change", () => { S.mapSpots = cb.checked; draw(); }); return cb; })(), " Game nodes"),
     h("label", { class: "check small", title: "Nodes at the size they have in game, whatever the zoom" },
       (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapGame; cb.addEventListener("change", () => { S.mapGame = cb.checked; draw(); }); return cb; })(), " In-game node size"),
     h("label", { class: "check small", title: "Placed and dragged nodes move to the nearest spot where they don't overlap another" },
@@ -455,7 +508,8 @@ function layoutTab(e) {
   const hint = h("div", { class: "muted small", style: "padding:0 8px 6px" }, {
     move: "Drag nodes to move them (they snap to the grid when let go, and with Keep nodes apart, off other nodes), drag empty space or right-drag anywhere to pan, scroll to zoom at the cursor. Click a node to edit it or type its position; shift-click to pick several (to copy or move them together). Nodes that overlap in game get a red ring.",
     link2: "Click two nodes to link or unlink them.", link1: "Click the node units leave from, then the one they can reach.",
-    add: "Click an empty spot to add a node.", del: "Click a node to remove it." }[S.mapTool]);
+    add: "Click an empty spot to add a node.", del: "Click a node to remove it.",
+    frame: "Drag a box over the part of the map the player can scroll over (the dashed box)." }[S.mapTool]);
   const legend = h("div", { class: "legend" }, h("span", { style: "color:var(--griffin)" }, "Griffin"), h("span", { style: "color:var(--enemy)" }, "Enemy"),
     h("span", { style: "color:var(--neutral)" }, "Neutral"), h("span", { style: "color:var(--third)" }, "win node (ring)"),
     h("span", { class: "muted" }, "■ HQ  ◆ heliport  ● node  · red dot = enemy team · blue dot = allied force · ⌂ = building · ✚ = hostage · ↻ = spawn point · dashed = one-way"));
@@ -464,7 +518,7 @@ function layoutTab(e) {
   let queued = false;
   const draw = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; drawMap(e, svg); }); } };
   draw();
-  let drag = null, pan = null, moved = false, dragFrom = null;
+  let drag = null, pan = null, moved = false, dragFrom = null, box = null;
   const toXY = (ev) => { const pt = svg.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY; const p = pt.matrixTransform(svg.getScreenCTM().inverse()); return [Math.round(p.x), Math.round(-p.y)]; };
   svg.addEventListener("wheel", ev => { ev.preventDefault(); zoom(ev.deltaY > 0 ? 1.15 : 1 / 1.15, toXY(ev)); }, { passive: false });
   svg.addEventListener("contextmenu", ev => ev.preventDefault());
@@ -472,6 +526,7 @@ function layoutTab(e) {
     if (ev.button === 2) { pan = { x: ev.clientX, y: ev.clientY, cx: e._view.cx, cy: e._view.cy }; svg.setPointerCapture(ev.pointerId); return; }
     const id = ev.target.closest("[data-spot]")?.dataset.spot;
     const tool = S.mapTool;
+    if (tool === "frame") { box = toXY(ev).map(snap); svg.setPointerCapture(ev.pointerId); return; }
     if (tool === "add" && !id) {
       pushUndo(e);
       let [x, y] = toXY(ev).map(snap);
@@ -531,6 +586,16 @@ function layoutTab(e) {
       draw();
       return;
     }
+    if (box) {
+      const [ax, ay] = box, bx = snap(px), by = snap(py);
+      if (Math.abs(bx - ax) > 50 && Math.abs(by - ay) > 50) {
+        const cur = frameParts(e);
+        cur.view = [Math.abs(bx - ax), Math.abs(by - ay)]; cur.off = [(ax + bx) / 2, (ay + by) / 2];
+        if (!cur.area) cur.area = cur.view;
+        setFrame(e, cur); draw();
+      }
+      return;
+    }
     if (!drag) return;
     const [x, y] = toXY(ev);
     // nodes follow the pointer; the grabbed one lands on the grid when let go, the others keep their places relative to it
@@ -553,9 +618,10 @@ function layoutTab(e) {
       for (const [n, [ox, oy]] of Object.entries(dragFrom.at)) { const o = spotById(e, n); if (o) { o.coordinator_x = ox + dx; o.coordinator_y = oy + dy; } }
       draw(); renderPanel();
     }
+    if (box) { box = null; renderPanel(); }
     drag = null; pan = null;
   });
-  const renderPanel = () => panel.replaceChildren(nodePanel(e, draw));
+  const renderPanel = () => panel.replaceChildren(nodePanel(e, draw), pictureCard(e, draw));
   // an edit in the node panel can be undone too
   panel.addEventListener("pointerdown", () => pushUndo(e), true);
   panel.addEventListener("keydown", () => pushUndo(e), true);
@@ -579,6 +645,37 @@ function drawMap(e, svg) {
   svg.setAttribute("viewBox", `${v.cx - v.w / 2} ${-(v.cy + hgt / 2)} ${v.w} ${hgt}`);
   svg.replaceChildren();
   const k = Math.max(0.5, v.w / 3200);
+  if (S.mapSpots) {
+    // the game's node pictures are white; it tints them with the side's colour (neutral ones stay white),
+    // over a dark shadow that keeps them clear on the map picture
+    const css = getComputedStyle(svg), defs = sv("defs");
+    for (const [b, v] of Object.entries({ 1: "--griffin", 2: "--enemy", 3: "", 0: "" })) {
+      const hex = v ? (css.getPropertyValue(v).trim().match(/^#([0-9a-f]{6})$/i) || [0, "ffffff"])[1] : "ffffff";
+      const [r, g, bl] = [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+      const f = sv("filter", { id: "spot-tint-" + b, "color-interpolation-filters": "sRGB", x: "-30%", y: "-30%", width: "160%", height: "160%" });
+      f.append(sv("feColorMatrix", { type: "matrix", values: `${r} 0 0 0 0  0 ${g} 0 0 0  0 0 ${bl} 0 0  0 0 0 1 0` }));
+      f.append(sv("feDropShadow", { dx: 0, dy: 3 * k, stdDeviation: 5 * k, "flood-color": "#000", "flood-opacity": .85 }));
+      defs.append(f);
+    }
+    svg.append(defs);
+  }
+  const area = S.mapBg && e.background ? frameArea(e) : null;
+  if (area) {
+    // the game's "map" image: sized to the picture size, centred on 0,0; mirrored copies past its edges, shown
+    // in full as in game; only what lies outside the visible area is dimmed
+    const [W, H] = area, id = svg.dataset.bg ||= "map-bg-" + Math.random().toString(36).slice(2);
+    const g = sv("g", { "pointer-events": "none" });
+    g.append(sv("image", { id, href: mapPicUrl(e.background), x: -W / 2, y: -H / 2, width: W, height: H, preserveAspectRatio: "none" }));
+    for (const i of [-1, 0, 1]) for (const j of [-1, 0, 1])
+      if (i || j) g.append(sv("use", { href: "#" + id, transform: `matrix(${i ? -1 : 1} 0 0 ${j ? -1 : 1} ${i * W} ${j * H})` }));
+    const vb = frameBox(e);
+    if (vb) {
+      const X0 = -1.5 * W - W, Y0 = -1.5 * H - H, X1 = 1.5 * W + W, Y1 = 1.5 * H + H;
+      g.append(sv("path", { d: `M${X0},${Y0}H${X1}V${Y1}H${X0}Z M${vb.x0},${-vb.y1}V${-vb.y0}H${vb.x1}V${-vb.y1}Z`,
+                            fill: "#000", "fill-opacity": .55, "fill-rule": "evenodd" }));
+    }
+    svg.append(g);
+  }
   if (S.mapGrid) {
     let step = S.mapGrid;
     while (v.w / step > 120) step *= 5;           // zoomed out: fewer lines
@@ -642,8 +739,15 @@ function drawMap(e, svg) {
     shape.setAttribute("fill", c);
     shape.setAttribute("stroke", sel ? "var(--text)" : "var(--panel)");
     shape.setAttribute("stroke-width", (sel ? 14 : 8) * k);
+    const kind = spotKind(s), side = 112 * k * (s.type === 1 ? 1.25 : 1);
+    if (S.mapSpots) {
+      shape.setAttribute("fill-opacity", 0);                  // still there to click; outlined when picked
+      if (!sel) shape.setAttribute("stroke-opacity", 0);
+      g.append(sv("image", { href: `/api/spot-picture?kind=${kind}`, x: x - side / 2, y: y - side / 2, width: side, height: side,
+        filter: `url(#spot-tint-${BELONGS[s.belong] ? s.belong : 0})`, "pointer-events": "none", onerror: "this.remove()" }));
+    }
     g.append(shape);
-    const letter = { 1: "HQ", 3: "H", 7: "HH", 5: "S", 6: "R", 8: "+" }[s.type] || (String(s.random_get) === "1" ? "?" : "");
+    const letter = S.mapSpots ? "" : { 1: "HQ", 3: "H", 7: "HH", 5: "S", 6: "R", 8: "+" }[s.type] || (String(s.random_get) === "1" ? "?" : "");
     if (letter) { const t = sv("text", { x, y: y + 16 * k, "text-anchor": "middle", "font-size": 44 * k, fill: "#fff", "pointer-events": "none", "font-weight": 700 }); t.textContent = letter; g.append(t); }
     if (Number(s.enemy_team_id)) g.append(sv("circle", { cx: x + 46 * k, cy: y - 46 * k, r: 24 * k, fill: "var(--enemy)", stroke: "var(--panel)", "stroke-width": 6 * k }));
     if (Number(s.ally_team_id)) g.append(sv("circle", { cx: x - 46 * k, cy: y - 46 * k, r: 24 * k, fill: "var(--griffin)", stroke: "var(--panel)", "stroke-width": 6 * k }));
@@ -654,15 +758,26 @@ function drawMap(e, svg) {
       const pic = (kind, id, px, py, size) => g.append(sv("image", { href: `/api/picture?kind=${kind}&id=${id}`, x: px - size / 2, y: py - size, width: size, height: size,
         "pointer-events": "none", preserveAspectRatio: "xMidYMax meet", onerror: "this.remove()" }));
       if (Number(s.building_id)) pic("building", s.building_id, x + 90 * k, y - 30 * k, 110 * k);
-      if (Number(s.ally_team_id)) pic("ally", s.ally_team_id, x - 70 * k, y - 40 * k, 150 * k);
-      if (Number(s.enemy_team_id)) pic("team", s.enemy_team_id, x + 20 * k, y - 40 * k, 160 * k);
+      // units stand on the node, as in game (side by side when both)
+      const both = Number(s.ally_team_id) && Number(s.enemy_team_id);
+      if (Number(s.ally_team_id)) pic("ally", s.ally_team_id, x - (both ? 40 : 0) * k, y + 40 * k, 150 * k);
+      if (Number(s.enemy_team_id)) pic("team", s.enemy_team_id, x + (both ? 40 : 0) * k, y + 40 * k, 160 * k);
     }
     if (e.spawns.some(r => ruleSpots(r).includes(String(s.id)))) { const t = sv("text", { x: x - 70 * k, y: y - 50 * k, "font-size": 40 * k, fill: "var(--enemy)", "pointer-events": "none" }); t.textContent = "↻"; g.append(t); }
-    const label = sv("text", { x, y: y + 96 * k, "text-anchor": "middle", "font-size": 34 * k, fill: "currentColor", "fill-opacity": .7, "pointer-events": "none" });
+    const label = sv("text", { x, y: y + 96 * k, "text-anchor": "middle", "font-size": 34 * k, fill: "#fff", stroke: "#000", "stroke-opacity": .8,
+                               "stroke-width": 8 * k, "stroke-linejoin": "round", "paint-order": "stroke", "font-weight": 600, "pointer-events": "none" });
     label.textContent = s.id;
     g.append(label);
     svg.append(g);
   }
+}
+
+/** Which of the game's node pictures a node shows (DeploymentSpotController's sprites). */
+function spotKind(s) {
+  const k = { 1: "hq", 3: "heliport", 7: "heavy", 5: "supply", 6: "rally", 8: "repair" }[s.type];
+  if (k) return k;
+  if (String(s.random_get) === "1") return "random";
+  return Number(s.special_eft) === 1 ? "radar" : "node";
 }
 
 function nodePanel(e, redraw) {
@@ -1251,14 +1366,56 @@ function copyDialog(e, nodes, sid) {
     h("div", { class: "row" }, h("button", { onclick: () => close() }, "Close")));
 }
 
-/** The map art name, with the game's and the mods' own map backgrounds to pick from. */
-function mapBackgroundInput(e) {
-  const input = textInput(e, "background");
+function mapPicUrl(key, w) {
+  return `/api/map-picture?key=${encodeURIComponent(key)}&mod=${encodeURIComponent(S.mod || "")}` + (w ? `&w=${w}` : "");
+}
+
+/** The first layer's picture size (map_information's first pair): the game stretches the background to it. */
+function frameArea(e) {
+  const m = String(e.frame || "").split(";")[0].match(/^(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\|/);
+  return m ? [+m[1], +m[2]] : null;
+}
+
+/** The map art name: typed, or picked with pictures from the game's and the mods' own map backgrounds. A picked
+    one takes its picture size from a map that uses it (the whole frame when the map has none), so it is stretched
+    as on that map. */
+function mapBackgroundInput(e, changed) {
+  const input = textInput(e, "background", { onChange: () => { thumb.src = e.background ? mapPicUrl(e.background, 240) : ""; } });
   const list = h("datalist", { id: "map-backgrounds" });
   input.setAttribute("list", "map-backgrounds");
-  Promise.all([api("own-map-backgrounds"), api("assets/map_bg")]).then(([own, game]) => {
+  const thumb = h("img", { class: "map-bg-thumb", alt: "", src: e.background ? mapPicUrl(e.background, 240) : "" });
+  thumb.onerror = () => thumb.classList.add("hidden");
+  thumb.onload = () => thumb.classList.remove("hidden");
+  const items = Promise.all([api("own-map-backgrounds"), api("assets/map_bg")]).then(([own, game]) => {
     list.replaceChildren(...own.map(x => h("option", { value: x.key }, `${x.name} (mod ${x.mod})`)),
                          ...game.items.map(x => h("option", { value: x.key }, x.name)));
-  }).catch(() => {});
-  return h("div", {}, input, list);
+    return [...own.map(x => ({ id: x.key, name: `${x.name || x.key} (mod ${x.mod})` })),
+            ...game.items.map(x => ({ id: x.key, name: x.name ? `${x.name} – ${x.key}` : x.key }))];
+  }).catch(() => []);
+  const pick = h("button", { class: "small", onclick: async () => {
+    const got = await scenePicker("Pick a map background", await items, {
+      grid: true, help: "The game's map backgrounds (named after the maps that use them) and the ones your mods added. The first look at each takes a moment.",
+      thumb: (r) => h("img", { src: mapPicUrl(r.id, 240), loading: "lazy", alt: "" }),
+      preview: async (r) => h("div", {}, h("img", { src: mapPicUrl(r.id), alt: "", style: "max-width:100%" }), h("b", {}, r.name)),
+    });
+    if (!got) return;
+    const key = got.item.id;
+    e.background = input.value = key;
+    thumb.src = mapPicUrl(key, 240);
+    let maps = [];
+    try { maps = await api(`asset-maps?key=${encodeURIComponent(key)}&mod=${encodeURIComponent(S.mod || "")}`); } catch (err) { maps = []; }
+    const m = maps[0];
+    if (m) {
+      const layers = String(e.frame || "").split(";");
+      const cur = layers[0].split("|");
+      const area = `${m.area[0]},${m.area[1]}`;
+      layers[0] = cur.length >= 3 ? [area, ...cur.slice(1)].join("|")
+        : [area, m.view ? `${m.view[0]},${m.view[1]}` : area, m.view ? `${m.view[2]},${m.view[3]}` : "0,0"].join("|");
+      e.frame = layers.join(";");
+      toast(`Picture size set to ${m.area[0]} × ${m.area[1]}, as on ${m.name}.`);
+    }
+    dirty();
+    if (changed) changed();
+  } }, "Pick…");
+  return h("div", {}, h("div", { class: "row" }, input, pick), list, thumb);
 }

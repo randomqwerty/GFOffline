@@ -15,7 +15,6 @@ import hashlib
 import io
 import json
 import re
-import shutil
 import subprocess
 import threading
 
@@ -27,11 +26,16 @@ KEY = re.compile(r"scene\d+")
 CACHE = w.CACHE / "story"
 ROW_FROM = 90001                # first story_util id for scene rows (the game's end at 1403)
 SPEAKER = re.compile(r"<Speaker>(.*?)</Speaker>")
+POSITION = re.compile(r"<Position>(.*?)</Position>")
 TAG = re.compile(r"<(BIN|BGM|SE1|SE2|SE)>(.*?)</\1>")
 DABAO = "Assets/Resources/DaBao/"
 _MEM = {}
 _RENDER = threading.RLock()        # one picture or sound made at a time (bundle loads are large)
-CATALOG_VERSION = 7
+CATALOG_VERSION = 10
+
+
+class NoFfmpeg(FileNotFoundError):
+    """ffmpeg was not found (studio.ffmpeg)."""
 
 
 # ---------------------------------------------------------------------------- what the game has
@@ -64,7 +68,7 @@ def catalog():
     out["marks"] = [{"id": k, "tag": v[0], "name": v[1], "kind": v[2], "desc": v[3]} for k, v in ss.MARKS.items()]
     out["params"], out["param_defaults"], out["choice_styles"] = ss.PARAMS, ss.PARAM_DEFAULTS, ss.CHOICES
     out["sizes"] = ss.SIZES
-    out["listen"] = bool(shutil.which("ffmpeg"))
+    out["listen"] = bool(w.ffmpeg())
     return out
 
 
@@ -74,6 +78,7 @@ def _build_catalog():
     story = build_mods.read_story()
     backgrounds = ss.read_backgrounds(story.get("profiles.txt", b""))
     names, uses = collections.defaultdict(collections.Counter), collections.Counter()
+    places = collections.defaultdict(collections.Counter)     # code -> its <Position> on the lines that show it
     bg_uses, music_uses, sound_uses = collections.Counter(), collections.Counter(), collections.Counter()
     for fname, raw in story.items():
         if "/" in fname or fname == "profiles.txt":
@@ -85,6 +90,8 @@ def _build_catalog():
                 code = part.split("(", 1)[0].strip()
                 if code:
                     uses[code.lower()] += 1
+                    at = POSITION.search(part)
+                    places[code.lower()][at.group(1).strip() if at else ""] += 1
                     who = SPEAKER.search(part)
                     if who and who.group(1).strip():
                         names[code.lower()][who.group(1).strip()] += 1
@@ -107,7 +114,7 @@ def _build_catalog():
         code = m.group(1)
         named = names.get(code.lower())
         name = next((n for n, _ in named.most_common() if not n.startswith("?")), "") if named else ""
-        portraits.append({"id": code, "name": name or code, "uses": uses.get(code.lower(), 0)})
+        portraits.append({"id": code, "name": name or code, "uses": uses.get(code.lower(), 0), **_lift(places.get(code.lower()))})
     bgs, seen = [], set()
     for b in backgrounds:
         if b and b.lower() not in seen and f"avgtexture/{b.lower()}.png" in lower:
@@ -139,6 +146,9 @@ def _build_catalog():
                 sounds.append({"id": cue, "name": _pretty(cue.removeprefix("AVG_")), "uses": sound_uses.get(cue, 0),
                                "loop": "loop" in cue.lower()})
     order = lambda lst: sorted(lst, key=lambda x: (-x["uses"], x["name"].lower()))
+    fairy = _fairy_prefabs(tree)
+    lifts = collections.Counter(r["lift"] for r in portraits if r.get("lift") and r["id"].lower() in fairy)
+    portraits += _new_portraits(lifts.most_common(1)[0][0] if lifts else "")
     return {"version": CATALOG_VERSION, "portraits": order(portraits), "backgrounds": order(bgs), "music": order(music),
             "sounds": order(sounds), "values": _game_values(story, backgrounds)}
 
@@ -280,23 +290,139 @@ def _make_background(name, f):
 
 def faces(code):
     """How many faces a speaker's picture has (its pictures are made on the way)."""
+    return face_info(code)["count"]
+
+
+def face_info(code):
+    """{"count", "place": [{"box": [left, top, width, height] of the cut-out face in its picture (0..1), "scale",
+    "offset": [x, y]}]}: where the game draws each face (a square of 1024 x scale game pixels, centred PIC_Y below
+    the screen's middle, moved by offset)."""
     d = CACHE / "faces" / _safe(code)
     meta = d / "faces.json"
     with _RENDER:
-        if not meta.is_file():
+        if not meta.is_file() or "place" not in json.loads(meta.read_text("utf-8")):
             _render_faces(code, d)
-    return json.loads(meta.read_text("utf-8"))["count"]
+    return json.loads(meta.read_text("utf-8"))
 
 
 def face_picture(code, face):
     d = CACHE / "faces" / _safe(code)
-    with _RENDER:
-        if not (d / "faces.json").is_file():
-            _render_faces(code, d)
+    face_info(code)
     f = d / f"{int(face)}.png"
     if not f.is_file():
         raise FileNotFoundError(f"{code} has no face {face}")
     return f.read_bytes()
+
+
+def _cut(img, scale=1.4, offset=(0, 0)):
+    """The face cut to what it shows (360 high at most) and where that sits in the whole picture."""
+    img = img.convert("RGBA")
+    w0, h0 = img.size
+    box = img.getchannel("A").point(lambda v: 255 if v > 16 else 0).getbbox() or (0, 0, w0, h0)   # faint edges left out
+    img = img.crop(box)
+    if img.height > 360:
+        img = img.resize((max(1, round(img.width * 360 / img.height)), 360))
+    place = {"box": [box[0] / w0, box[1] / h0, (box[2] - box[0]) / w0, (box[3] - box[1]) / h0],
+             "scale": scale, "offset": list(offset)}
+    return img, place
+
+
+def _planned():
+    """{code: look} of the story pictures the mod build adds (tools/story_portraits.py)."""
+    if "planned" not in _MEM:
+        import story_portraits
+        _MEM["planned"] = {x["code"]: x for x in story_portraits.plan(_tree())}
+    return _MEM["planned"]
+
+
+def _lift(places):
+    """{"lift": "x,y"} when most of the game's lines showing a portrait move it to the same place."""
+    if not places:
+        return {}
+    at, n = places.most_common(1)[0]
+    return {"lift": at} if at and n * 2 > sum(places.values()) else {}
+
+
+def _fairy_prefabs(tree):
+    """Lower-case codes of the game's story pictures drawn from fairy art."""
+    paths = {a["hashCode"]: a["pathKey"] for s in ("BaseAssetBundles", "AddAssetBundles") for e in tree[s] for a in e["assetAllRes"]}
+    return {a["pathKey"].rsplit("/", 1)[1][:-7].lower() for s in ("BaseAssetBundles", "AddAssetBundles") for e in tree[s]
+            for a in e["assetAllRes"] if "/AVGPicPrefabs/" in a["pathKey"] and a["pathKey"].endswith(".prefab")
+            and any("/Pics/Fairy/" in paths.get(h, "") for h in a.get("hasCodes") or [])}
+
+
+def _new_portraits(fairy_lift=""):
+    """Catalogue rows for the story pictures the mod build adds, named after the unit (and skin); fairies take
+    the place the game's own fairy pictures usually get."""
+    text = w.world_text()
+    tables = {"doll": "gun", "coalition": "sangvis", "fairy": "fairy"}
+    names = {}
+    for kind, table in tables.items():
+        for r in w.world_table(table):
+            if r.get("code"):
+                names.setdefault((kind, str(r["code"]).lower()), w.plain_text(w.text_of(text, r.get("name"))) or str(r["code"]))
+    skins = {str(r["id"]): w.plain_text(w.text_of(text, r.get("name"))) for r in w.world_table("skin")}
+    out = []
+    for code, x in _planned().items():
+        name = names.get((x["kind"], x["unit"].lower()), x["unit"])
+        if x["skin"]:
+            name += " – " + (skins.get(x["skin"]) or x["skin"].replace("_", " "))
+        out.append({"id": code, "name": name, "uses": 0, "added": True, "faces": [_face_label(f["path"]) for f in x["faces"] or x["he"]],
+                    **({"lift": fairy_lift} if x["kind"] == "fairy" and fairy_lift else {})})
+    return out
+
+
+def _face_label(path):
+    """Regular, Damaged (_D; Coalition _LL_1) or a fairy's stage."""
+    stem = path.rsplit("/", 1)[1][:-4]
+    if re.search(r"(_D|_LL_1)$", stem):
+        return "Damaged"
+    m = re.search(r"_(\d+)$", stem) if "/pics/fairy/" in path.lower() else None
+    return f"Stage {m.group(1)}" if m else "Regular"
+
+
+def _render_planned(code, out):
+    """Faces of a story picture the mod build adds: the unit's own pictures, read from their art bundles."""
+    import UnityPy
+    from PIL import Image
+    x = _planned()[code]
+    out.mkdir(parents=True, exist_ok=True)
+    count, place = 0, []
+    for i, f in enumerate(x["faces"] or x["he"]):
+        hit = _index().get(f["path"].lower())
+        path = _bundle_file(hit[1]) if hit else None
+        img = None
+        if path is not None:
+            env = UnityPy.load(str(path))
+            ab = next(o for o in env.objects if o.type.name == "AssetBundle").read_typetree()
+            want = {i["asset"]["m_PathID"] for p, i in ab["m_Container"] if p == f["path"].lower()}
+            sprite = next((o for o in env.objects if o.path_id in want and o.type.name == "Sprite"), None)
+            img = sprite.read().image if sprite is not None else None
+            if img is not None and f.get("alpha"):
+                ah = _index().get(f["alpha"].lower())
+                ap = _bundle_file(ah[1]) if ah else None
+                if ap is not None:
+                    aenv = UnityPy.load(str(ap))
+                    aab = next(o for o in aenv.objects if o.type.name == "AssetBundle").read_typetree()
+                    aw = {i["asset"]["m_PathID"] for p, i in aab["m_Container"] if p == f["alpha"].lower()}
+                    tex = next((o for o in aenv.objects if o.path_id in aw and o.type.name == "Texture2D"), None)
+                    if tex is not None:
+                        # the alpha covers the sprite's whole texture: applied there, then the sprite's rect cut out
+                        sd = sprite.read()
+                        full = sd.m_RD.texture.read().image.convert("RGB")
+                        mask = tex.read().image
+                        # the mask sits in the alpha channel when the texture has one, else in its grey
+                        mask = mask.getchannel("A") if "A" in mask.getbands() and mask.getchannel("A").getextrema()[0] < 255 else mask.convert("L")
+                        full.putalpha(mask.resize(full.size))
+                        r = sd.m_Rect
+                        img = full.crop((round(r.x), full.height - round(r.y + r.height), round(r.x + r.width), full.height - round(r.y)))
+        if img is None:
+            img = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+        img, p = _cut(img, x["scale"])
+        img.save(out / f"{i}.png")
+        place.append(p)
+        count = i + 1
+    (out / "faces.json").write_text(json.dumps({"code": code, "count": count, "place": place}), "utf-8")
 
 
 def _render_faces(code, out):
@@ -306,6 +432,8 @@ def _render_faces(code, out):
     from PIL import Image
     if code not in _known("portraits"):
         raise KeyError(f"the game has no story picture {code}")
+    if code in _planned():
+        return _render_planned(code, out)
     rel = f"AVGPicPrefabs/{code}.prefab"
     e = _entry_of(rel)
     path = _bundle_file(e) if e else None
@@ -355,7 +483,7 @@ def _render_faces(code, out):
     root = dict((p, i) for p, i in ab["m_Container"]).get((DABAO + rel).lower())
     if root is None:
         raise FileNotFoundError(f"the pictures of {code} are not on this computer")
-    pics = []
+    pics, order = [], {}
     todo = [sf.objects[root["asset"]["m_PathID"]]]
     while todo and not pics:                      # the picture list sits on the prefab or one of its children
         go = todo.pop(0).read_typetree()
@@ -367,6 +495,7 @@ def _render_faces(code, out):
                 t = o.read_typetree()
                 if "pic" in t:
                     pics = list(zip(t["pic"], t.get("picAlpha") or [None] * len(t["pic"])))
+                    order = {str(e.get("picname")): e for e in t.get("orderScale") or []}
                     break
             elif o.type.name in ("RectTransform", "Transform"):
                 for ch in o.read_typetree().get("m_Children") or []:
@@ -376,28 +505,25 @@ def _render_faces(code, out):
                         if g is not None:
                             todo.append(g)
     out.mkdir(parents=True, exist_ok=True)
-    count = 0
+    count, place = 0, []
     for i, (pic, alpha) in enumerate(pics):
-        img = None
+        img, name = None, ""
         o = resolve(sf, pic)
         try:
-            if o is not None and o.type.name == "Sprite":
-                img = o.read().image
-            elif o is not None and o.type.name == "Texture2D":
-                img = o.read().image
+            if o is not None and o.type.name in ("Sprite", "Texture2D"):
+                d = o.read()
+                img, name = d.image, d.m_Name
         except Exception:       # noqa: BLE001 - a picture in a bundle that isn't here: an empty face
             img = None
         if img is None:
             img = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
-        img = img.convert("RGBA")
-        box = img.getchannel("A").getbbox()
-        if box:
-            img = img.crop(box)
-        if img.height > 360:
-            img = img.resize((max(1, round(img.width * 360 / img.height)), 360))
+        e = order.get(name) or {}
+        off = e.get("avgOffset") or {}
+        img, p = _cut(img, float(e.get("scale") or 1.4), (float(off.get("x") or 0), float(off.get("y") or 0)))
         img.save(out / f"{i}.png")
+        place.append(p)
         count = i + 1
-    (out / "faces.json").write_text(json.dumps({"code": code, "count": count}), "utf-8")
+    (out / "faces.json").write_text(json.dumps({"code": code, "count": count, "place": place}), "utf-8")
     (CACHE / "cabs.json").write_text(json.dumps(known), "utf-8")
 
 
@@ -478,15 +604,20 @@ def effect_picture(code):
                         (CACHE / "fx" / (_safe(code) + ".png"), lambda f: _make_effect_picture(base or code, f, grey=bool(base)))):
             if f.is_file():
                 return f.read_bytes(), "image/" + f.suffix[1:]
+            # a failure is remembered, except one for want of ffmpeg (an empty mark predates that rule: retried
+            # once ffmpeg is found)
             fail = CACHE / "fx" / (_safe(code) + f.suffix + ".none")
-            if fail.is_file():
+            if fail.is_file() and (fail.stat().st_size or f.suffix != ".webp" or not w.ffmpeg()):
                 continue
             try:
                 make(f)
+                fail.unlink(missing_ok=True)
                 return f.read_bytes(), "image/" + f.suffix[1:]
+            except NoFfmpeg:
+                continue
             except FileNotFoundError:
                 fail.parent.mkdir(parents=True, exist_ok=True)
-                fail.write_text("", "utf-8")
+                fail.write_text("tried", "utf-8")
     raise FileNotFoundError(f"the effect {code} has no picture to show")
 
 
@@ -502,9 +633,11 @@ def _video_of(code):
 
 def _video_clip(src, f, seconds=4):
     """A short moving WebP (320 wide) of a .usm video, made with ffmpeg."""
-    ffmpeg = shutil.which("ffmpeg")
-    if src is None or not ffmpeg:
+    ffmpeg = w.ffmpeg()
+    if src is None:
         raise FileNotFoundError("no video to show")
+    if not ffmpeg:
+        raise NoFfmpeg("showing a video needs ffmpeg")
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_suffix(".part.webp")
     p = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", str(src), "-t", str(seconds), "-an", "-vf", "fps=10,scale=320:-2",
@@ -711,9 +844,10 @@ def sound(kind, name):
 def _make_sound(kind, name, f):
     import cri
     import game_assets as ga
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = w.ffmpeg()
     if not ffmpeg:
-        raise FileNotFoundError("listening needs ffmpeg (https://ffmpeg.org) installed on this computer")
+        raise NoFfmpeg("listening needs ffmpeg (https://ffmpeg.org): add its bin folder to PATH, or unzip it into "
+                       "a folder named ffmpeg in the app folder")
     if kind == "music":
         raw = ga.find_sound(ga.sound_entry(_tree(), name))
         hca = cri.read_afs2(bytes(cri.read_utf(raw).get(0, "AwbFile")))["files"][0]

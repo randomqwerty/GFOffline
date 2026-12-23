@@ -23,8 +23,10 @@ A script line is "<characters>||<stage cues>:<text>" (AVGController.DecodeLine):
               "()" = nobody shown
   cues        <BIN>n</BIN> background (line n of avgtxt/profiles.txt, from 0), <BGM>file</BGM> music
               (BGM_Empty = silence), <SE1>cue</SE1> a sound of AVG.acb, then effect tags
-  text        Unity rich text; "+" breaks the line in the text box; <c>, <t>, <r> start the player's choices
-A pause ({"pause": 1}) ends the script line: the rest is a new line (a new click) with the same characters.
+  text        Unity rich text; "+" starts a new text box (a click) with the same settings (AVGController.
+              InitDialogueContent splits on it), "//n" breaks the line within a box; <c>, <t>, <r> start the
+              player's choices
+A pause ({"pause": 1}) is written as "+", a line break ({"br": 1}) as "//n".
 Labels and descriptions come from the game's own use of each tag, not from its code.
 """
 import re
@@ -155,7 +157,7 @@ def file_stem(mod_dir_name, key):
 def _plain(s):
     """User text made safe for the script: no tags, no line breaks or ':' splits of its own."""
     s = str(s or "").replace("\r", "")
-    return s.replace("<", "＜").replace(">", "＞").replace("+", "＋").replace("\n", "+")
+    return s.replace("<", "＜").replace(">", "＞").replace("+", "＋").replace("\n", "//n")
 
 
 def _value(v):
@@ -285,16 +287,16 @@ def text_of(runs):
     """[[script text], ...]: one per click (a pause starts the next). The game's typewriter (AVGController.
     CheckContainsRichText) handles one formatted stretch per step: it wraps each letter between the first opening
     tag and its closer in all the step's tags. So only the first formatted stretch of a step keeps its colour and size
-    (colour outside, size inside, as the game writes them); later ones are written plain. "+" starts a new step."""
+    (colour outside, size inside, as the game writes them); later ones are written plain. A line break ("//n")
+    stays in the step."""
     out, cur, used = [], [], False
     for r in _merge(runs):
         if r.get("pause"):
             out.append("".join(cur))
             cur, used = [], False
             continue
-        if r.get("br"):                 # only from the game's own text: the editor has no new line
-            cur.append("+")
-            used = False
+        if r.get("br"):
+            cur.append("//n")
             continue
         if "raw" in r:
             if re.fullmatch(r"<[^<>\r\n]*>", str(r["raw"])):
@@ -377,7 +379,7 @@ def cues(line, backgrounds, auto=True):
 
 
 def line_script(line, backgrounds):
-    """A line's script lines (more than one when it pauses). Parts of a game line left as they were stay exact."""
+    """A line's script line, in a list. Parts of a game line left as they were stay exact."""
     if line.get("locked") is not None:
         return [str(line["locked"])]
     raw = line.get("raw") or {}
@@ -392,15 +394,33 @@ def line_script(line, backgrounds):
     if was and text_parts(was) == parts:
         parts = [raw["text"]]
     sep = raw.get("sep", ":") if raw and len(parts) == 1 and parts[0] == raw["text"] else ":"
-    return [f"{head}||{cue if i == 0 else ''}{sep}{t}" for i, t in enumerate(parts)]
+    return [f"{head}||{cue}{sep}{'+'.join(parts)}"]
+
+
+CLEAR = "()||:"
+DOTS_CLEAR, DOTS_OPEN = "()||<黑点1>:", "<黑点2>"
 
 
 def script_lines(scene, backgrounds):
     """The scene as script lines (str)."""
-    out = []
+    out, before = [], None
     for n, line in enumerate(scene.get("lines") or [], 1):
+        now = [s["code"] for s in (line.get("stage") or []) if s and s.get("code")]
+        dots = False
+        if before and now and len(before) != len(now) and not set(before) & set(now) and not line.get("raw"):
+            # AVGController.PicInfoDistribution swaps pictures between one and two on stage only through a
+            # character they share. Two place by left/right, so an empty line first clears a lone one. One
+            # is placed only on an empty stage or over a middle picture, so the fading pair must be gone:
+            # the game's files close with the dotted transition there (an empty line plays without a click)
+            dots = len(now) < len(before)
+            out.append(DOTS_CLEAR if dots else CLEAR)
+        before = now
         try:
-            out += line_script(line, backgrounds)
+            got = line_script(line, backgrounds)
+            if dots and got and DOTS_OPEN not in got[0].split(":", 1)[0]:
+                head, sep, cues = got[0].partition("||")
+                got[0] = head + sep + DOTS_OPEN + cues
+            out += got
         except SceneError as e:
             raise SceneError(f"line {n}: {e}")
     if not out:
@@ -488,9 +508,10 @@ def parse_text(text):
     runs, stack, pos = out["text"], [], 0
 
     def emit(t):
-        for k, piece in enumerate(t.split("+")):
-            if k:
-                runs.append({"br": 1})
+        for k, piece in enumerate(re.split(r"(\+|//n)", t)):
+            if k % 2:
+                runs.append({"pause": 1} if piece == "+" else {"br": 1})
+                continue
             if piece:
                 r = {"t": piece}
                 for name, val in stack:

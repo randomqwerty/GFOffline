@@ -104,7 +104,7 @@ at login. New art still isn't possible (see Art).
 Scenes are kept as `mods/<name>/scenes/<key>.json` and written as the game's story script by `gfserver/story_script.py` when
 mods are built: each becomes a new file `<mod folder>-<key>.txt` in the same bundle, declared in the resource config like
 the art aliases. Saving a scene writes the mod's `story_util` rows (`mission_id` = the map, `start`, `end`/`first`, `fail`),
-which is how the client finds a map's story. Listening to the game's music and sounds in the studio needs `ffmpeg`.
+which is how the client finds a map's story. Listening to the game's music and sounds in the studio needs `ffmpeg`: on PATH, or unzipped into a folder named `ffmpeg` in the app folder. In story text, `+` starts the next text box (a click) and `//n` breaks the line.
 A changed game scene is saved as its story file; lines left as they were are written back exactly as the game had them
 (`story_script.parse_line` / `line_script`).
 

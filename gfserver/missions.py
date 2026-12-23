@@ -145,12 +145,18 @@ def great_success_chance(state, team):
     return min(1.0, pct / 100)
 
 
+RESOURCE_CAP = 300000      # GameData$$CheckExistResourceOverMax: logistics past it are lost (the resend warns)
+
+
 def _operation_run(state, info, rng, team=None):
     great = rng.random() < great_success_chance(state, team)
     up = outfit_bonus(state, "logistics_reward_up")
+    ui = state["user_info"]
     for res in ("mp", "ammo", "mre", "part"):
         got = math.floor(int(info[res]) * (100 + up) / 100)
-        _add(state["user_info"], res, math.floor(got * GREAT_SUCCESS_RES) if great else got)
+        got = math.floor(got * GREAT_SUCCESS_RES) if great else got
+        have = int(ui.get(res) or 0)
+        _add(ui, res, max(0, min(got, RESOURCE_CAP - have)))       # never lowers a stock already past it
     pool = _ids(info.get("item_pool"))
     pool = [i for i in pool if i] if great else pool
     item = rng.choice(pool) if pool else 0

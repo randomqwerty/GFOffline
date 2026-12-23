@@ -51,6 +51,9 @@ def main():
     import custom_art
     for e in custom_art.add_entries(tree):
         print(f"{e['assetBundleName']}: new (custom art)")
+    import story_portraits
+    for e in story_portraits.add_entries(tree):
+        print(f"{e['assetBundleName']}: new (story pictures)")
     import game_assets
     for e in game_assets.add_entries(tree):
         print(f"{e['assetBundleName']}: new (game asset)")
@@ -123,6 +126,7 @@ def main():
     first = next(o for o in UnityPy.load(str(ARCHIVE / meta["file"])).objects
                  if o.type.name == "MonoBehaviour").read_typetree()
     custom_art.add_entries(first)
+    story_portraits.add_entries(first)
     game_assets.add_entries(first)
     orig = {(s, e["assetBundleName"]): e["sizeCompress"] for s in lists for e in first[s]}
     orig = {k: v for k, v in orig.items() if k[1] not in dropped}

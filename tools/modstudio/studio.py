@@ -108,6 +108,63 @@ class Base:
         return self._text
 
 
+# the game's node pictures (DeploymentSpotController's sprites in resources.assets): grey, tinted by side in game
+SPOT_SPRITES = {"hq": "老家", "heliport": "部署点", "node": "普通点", "random": "随机点", "radar": "雷达点",
+                "supply": "补给点", "rally": "集结点", "heavy": "重型机场", "repair": "Fix", "repair_supply": "FixSupply"}
+_SPOT_LOCK = threading.Lock()
+
+
+def spot_picture(kind):
+    """PNG of one of the game's node pictures, or None when the game files are not here."""
+    if kind not in SPOT_SPRITES:
+        return None
+    f = CACHE / "spots" / f"{kind}.png"
+    with _SPOT_LOCK:
+        if not f.is_file():
+            from gfserver import config
+            src = config.GAME_DIR / "GirlsFrontLine_Data" / "resources.assets"
+            if not src.is_file():
+                return None
+            import UnityPy
+            want = {v: k for k, v in SPOT_SPRITES.items()}
+            f.parent.mkdir(parents=True, exist_ok=True)
+            for o in UnityPy.load(str(src)).objects:
+                if o.type.name == "Sprite" and o.peek_name() in want:
+                    o.read().image.save(CACHE / "spots" / f"{want[o.peek_name()]}.png")
+            if not f.is_file():
+                return None
+    return f.read_bytes()
+
+
+def ffmpeg():
+    """Path of ffmpeg, or None: on this program's PATH, on the PATH saved in Windows settings (set after the
+    launcher started), or in an ffmpeg folder in the app folder (an unzipped download, bin/ffmpeg.exe inside)."""
+    import shutil
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    paths = []
+    if os.name == "nt":
+        import winreg
+        for root, key in ((winreg.HKEY_CURRENT_USER, "Environment"),
+                          (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    paths += os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).split(os.pathsep)
+            except OSError:
+                pass
+    found = shutil.which("ffmpeg", path=os.pathsep.join(p for p in paths if p))
+    if found:
+        return found
+    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    folder = SERVER / "ffmpeg"
+    for pattern in (exe, "bin/" + exe, "*/" + exe, "*/bin/" + exe):
+        hit = next(folder.glob(pattern), None)
+        if hit:
+            return str(hit)
+    return None
+
+
 BASE = None
 
 
@@ -1202,7 +1259,7 @@ class Handler(BaseHTTPRequestHandler):
                                           "scene-credits", "scene-radio"):
                 import scenes           # outside LOCK: pictures and sounds take seconds the first time
                 if route == ["scene-faces"]:
-                    return self._send(200, {"count": scenes.faces(q.get("code") or "")})
+                    return self._send(200, scenes.face_info(q.get("code") or ""))
                 if route == ["scene-face"]:
                     return self._send(200, scenes.face_picture(q.get("code") or "", int(q.get("face") or 0)), "image/png")
                 if route == ["scene-background"]:
@@ -1302,8 +1359,11 @@ class Handler(BaseHTTPRequestHandler):
                 if route == ["asset-maps"]:
                     return self._send(200, assets.maps_using(q.get("key") or "", q.get("from") or None, mod_name=q.get("mod") or None))
                 if route == ["map-picture"]:
-                    data = assets.map_picture(q.get("mod") or None, q.get("key") or "")
+                    data = assets.map_picture(q.get("mod") or None, q.get("key") or "", int(q["w"]) if (q.get("w") or "").isdigit() else None)
                     return self._send(200, data, "image/jpeg") if data else self._send(404, {"error": "no picture"})
+                if route == ["spot-picture"]:
+                    data = spot_picture(q.get("kind") or "")
+                    return self._send(200, data, "image/png") if data else self._send(404, {"error": "no picture"})
                 if route == ["own-map-backgrounds"]:
                     return self._send(200, assets.own_map_backgrounds())
                 if route == ["scene-catalog"]:
