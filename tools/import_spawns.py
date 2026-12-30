@@ -24,7 +24,9 @@ were born the same turn. Born on turn 2 or later counts as a grow on its helipor
 from, else the map's only one, else the one nearest by route (none on a tie). Born on turn 1 and seen
 before the enemy first moved counts as a start enemy where it stands. As the fog hides whether a
 heliport was free, every night heliport is blocked on every enemy turn: what was seen spawns every
-time, and turns where nothing was seen fall back to the server's heliport rule.
+time, and turns where nothing was seen fall back to the server's heliport rule. A night run won by a
+battle with no enemy ever seen above the map's own in id spawned nothing anywhere (90005-90012: won
+by beating the starting enemies), so its heliports count as free and empty-handed instead.
 
 Only mission, spot and team numbers are written, nothing about the account. Results add up in
 data/live_spawns.json, and a log already imported is skipped, so several sessions can be fed in over
@@ -140,8 +142,16 @@ def _birth_from_ids(dated, iid, latest):
     return lo if lo == hi else 0
 
 
-def _night_finish(run, seen, table_teams, heliports):
+@lru_cache(maxsize=None)
+def _table_enemies(mid):
+    return sum(1 for r in stc.table("spot") if int(r["mission_id"]) == mid and int(r.get("enemy_team_id") or 0))
+
+
+def _night_finish(run, seen, table_teams, heliports, cleared=True):
     """Counts the spawns a finished night run showed."""
+    if cleared and run.get("won_by_battle") and max(run["known"] | {0}) <= _table_enemies(run["mission"]):
+        for key in run["blocked"]:
+            seen["blocked"][key] -= 1
     dated = sorted(run["births"].items())
     helis = heliports.get(run["mission"], [])
     for iid, (team, spot, latest, moved) in run["first"].items():
@@ -154,14 +164,15 @@ def _night_finish(run, seen, table_teams, heliports):
             seen["start"][(spot, team)] = seen["start"].get((spot, team), 0) + 1
 
 
-def collect(entries, table_teams, table_allies=None, heliports=None, night=None):
+def collect(entries, table_teams, table_allies=None, heliports=None, night=None, cleared=True):
     """Counts per mission from one log: {mission: {"turns": {turn: runs}, "grow": {(spot, turn, team): n},
-    "start": {(spot, team): n}, "other": n}}. night: mission ids of night maps."""
+    "start": {(spot, team): n}, "other": n}}. night: mission ids of night maps; cleared: read night runs won
+    with no spawns as such."""
     out, run, table_allies, heliports, night = {}, None, table_allies or {}, heliports or {}, night or set()
 
     def finish():
         if run is not None and run["night"]:
-            _night_finish(run, out[run["mission"]], table_teams, heliports)
+            _night_finish(run, out[run["mission"]], table_teams, heliports, cleared)
 
     for e in entries:
         path, reply = _path(e), e.get("Response")
@@ -174,7 +185,7 @@ def collect(entries, table_teams, table_allies=None, heliports=None, night=None)
                 run = None
                 continue
             run = {"mission": mid, "turn": 1, "map": {}, "night": mid in night, "known": set(), "births": {},
-                   "first": {}, "enemy_moved": False, "enemy_phase": False}
+                   "first": {}, "enemy_moved": False, "enemy_phase": False, "blocked": []}
             seen = out.setdefault(mid, {"turns": {}, "enemy_turns": {}, "grow": {}, "start": {}, "allies": {}, "blocked": {}, "other": 0})
             seen["turns"][1] = seen["turns"].get(1, 0) + 1
             for s in _rows(reply.get("spot_act_info")):
@@ -214,6 +225,8 @@ def collect(entries, table_teams, table_allies=None, heliports=None, night=None)
                 if run["night"] or s is not None and (str(s.get("belong")) != "2" or _occupied(s)):
                     key = (sid, run["turn"])
                     seen["blocked"][key] = seen["blocked"].get(key, 0) + 1
+                    if run["night"]:
+                        run["blocked"].append(key)
         for g in _rows(reply.get("grow_enemy")):
             if path == "/Mission/startEnemyTurn":
                 key = (int(g.get("spot_id") or 0), run["turn"], int(g.get("enemy_team_id") or 0))
@@ -228,6 +241,7 @@ def collect(entries, table_teams, table_allies=None, heliports=None, night=None)
             run["map"][int(s.get("spot_id") or 0)] = s
         # every live map reply carries both keys, empty until the map ends
         if path == "/Mission/abortMission" or reply.get("mission_win_result") or reply.get("mission_lose_result"):
+            run["won_by_battle"] = bool(reply.get("mission_win_result")) and path.lower().endswith("battlefinish")
             finish()
             run = None
     finish()
@@ -243,11 +257,18 @@ def heliport_spots():
     return out
 
 
-def reread(entries, table_teams, table_allies, heliports, night):
-    """Counts to add to a log's import from before night maps were read: its counts with night
-    rules minus those without (what the old import added), maps with no change left out."""
+def reread(entries, table_teams, table_allies, heliports, night, since="night"):
+    """Counts to add to a log's import from before night maps were read (since "night"), or before won night
+    runs were read as spawning nothing ("cleared"): its counts now minus those the old import added, maps with
+    no change left out."""
     new = collect(entries, table_teams, table_allies, heliports, night)
-    old = collect(entries, table_teams, table_allies, heliports, set())
+    old = (collect(entries, table_teams, table_allies, heliports, set()) if since == "night"
+           else collect(entries, table_teams, table_allies, heliports, night, cleared=False))
+    return diff(new, old)
+
+
+def diff(new, old):
+    """collect() counts new minus old, maps with no change left out."""
     out = {}
     for mid in set(new) | set(old):
         a, b, d = new.get(mid, {}), old.get(mid, {}), {}
@@ -308,8 +329,15 @@ def main():
     table_allies = {int(r["id"]): int(r["ally_team_id"] or 0) for r in stc.table("spot")}
     heliports, night = heliport_spots(), night_missions()
     night_read = data.setdefault("night_read", [])
+    cleared_read = data.setdefault("cleared_read", [])
     for log in logs:
         digest = hashlib.sha256(Path(log).read_bytes()).hexdigest()
+        if digest in night_read and digest not in cleared_read:
+            changed = reread(read_log(log), table_teams, table_allies, heliports, night, since="cleared")
+            merge(data, changed)
+            cleared_read.append(digest)
+            print(f"{log}: won night runs read again, {len(changed)} changed")
+            continue
         if digest in night_read:
             print(f"{log}: already imported")
             continue
@@ -317,19 +345,21 @@ def main():
             changed = reread(read_log(log), table_teams, table_allies, heliports, night)
             merge(data, changed)
             night_read.append(digest)
+            cleared_read.append(digest)
             print(f"{log}: night maps read again, {len(changed)} changed")
             continue
         counts = collect(read_log(log), table_teams, table_allies, heliports, night)
         merge(data, counts)
         data["logs"].append(digest)
         night_read.append(digest)
+        cleared_read.append(digest)
         print(f"{log}: {sum(s['turns'].get(1, 0) for s in counts.values())} runs on {len(counts)} maps")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=1), "utf-8")
     for mid, m in sorted(data["missions"].items(), key=lambda kv: int(kv[0])):
-        print(f"  map {mid}: {m['turns'].get('1', 0)} runs, {len(m['grow'])} turn spawns, "
-              f"{len(m['start'])} start spawns, {len(m.get('allies', []))} starting allied forces, "
-              f"{m['other']} spawns from other causes")
+        print(f"  map {mid}: {m['turns'].get('1', 0)} runs, {len(m.get('grow', []))} turn spawns, "
+              f"{len(m.get('start', []))} start spawns, {len(m.get('allies', []))} starting allied forces, "
+              f"{m.get('other', 0)} spawns from other causes")
     print(f"wrote {out}")
 
 

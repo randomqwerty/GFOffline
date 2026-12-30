@@ -41,7 +41,7 @@ FREE_FROM = {
     "battle_buff": 7000001, "mission_win_type_config": 80000001, "building": 95000001,
     "sangvis_resolution": 800100, "battle_formula": 7000001, "battle_watch": 7000001, "battle_watch_trigger": 7000001,
     "ally_team": 95000001, "gun_in_ally": 95000001, "equip": 8001, "fairy": 8001, "squad": 8001,
-    "enemy_illustration": 7001001, "enemy_illustration_skill": 11001,
+    "enemy_illustration": 7001001, "enemy_illustration_skill": 11001, "fight_environment_skill": 950001,
 }
 # keys handed out in steps: an Enemy Index entry's sub_id is its id * 1000 + 1
 ID_STEP = {"enemy_illustration": 1000}
@@ -55,6 +55,7 @@ TEXT_FIELDS = {
     "mission": {"name": "1", "mission_describe": "2"},
     "ally_team": {"name": "1"},
     "building": {"name": "1", "des": "2"},
+    "fight_environment_skill": {"name": "1", "desc": "2"},
     "battle_skill_config": {"name": "1", "description": "2", "lvup_description": "3"},
     "equip": {"name": "1", "description": "2", "equip_introduction": "3"},
     "fairy": {"name": "1", "description": "2", "introduce": "3"},
@@ -434,6 +435,31 @@ def enemy_at(eid, level, links=1, shield_pct=0):
     return f"In battle at Lv{level}: " + " ".join(f"{k} {v}" for k, v in stats if v)
 
 
+def build_state():
+    """{"stale": a mod file is newer than the last build}: saved changes the game doesn't have yet."""
+    try:
+        built = mods.MANIFEST.stat().st_mtime
+    except OSError:
+        built = 0
+    newest = 0
+    for f in mods.MODS_DIR.rglob("*"):
+        if f.is_file() and not any(p.startswith("_adding_") for p in f.parts):
+            newest = max(newest, f.stat().st_mtime)
+    return {"stale": newest > built}
+
+
+def member_ce(eid, level, links=1, shield_pct=0):
+    """One team member's combat effectiveness, the client's formula (missions.members_strength); a team's CE
+    worked out from its members is the sum of theirs."""
+    from gfserver import missions
+    types = cached(("ce_types",), lambda: {int(k): v for k, v in world_index("enemy_character_type").items()})
+    try:
+        return missions.members_strength([{"enemy_character_type_id": int(eid), "level": int(level or 0),
+                                           "number": max(1, int(links or 1)), "def_percent": float(shield_pct or 0)}], types)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0
+
+
 def ally_contents(row, text=None, idx=None):
     """One line on what an allied force holds: its T-Dolls (and levels), other units, and the enemy team
     it is fought as. idx: a dict kept across calls for the tables it reads."""
@@ -477,7 +503,9 @@ def catalog(kind):
                 # stand-ins with no stats of their own (maxlife 0) freeze Target Practice; they aren't offered
                 if int(r.get("maxlife") or 0)]
     if kind == "team":
+        from gfserver import missions
         enemies = world_index("enemy_character_type")
+        types = {int(k): v for k, v in enemies.items()}
         members = {}
         for r in world_table("enemy_in_team"):
             members.setdefault(r["enemy_team_id"], []).append(r)
@@ -490,9 +518,12 @@ def catalog(kind):
                 e = enemies.get(str(m["enemy_character_type_id"])) or {}
                 key = f"{text_of(text, e.get('name')) or e.get('code') or m['enemy_character_type_id']} Lv{e.get('level', '?')}"
                 parts[key] = parts.get(key, 0) + 1
+            # ce: worked out from the members (the client's formula); fixed: enemy_team.effect_ext, shown in its place
+            ce, fixed = missions.members_strength(mem, types), int(r.get("effect_ext") or 0)
+            shown = f"CE {fixed:,} (fixed; from members {ce:,})" if fixed else f"CE {ce:,}"
             out.append({"id": r["id"], "leader": r["enemy_leader"],
-                        "name": text_of(text, lead.get("name")) or lead.get("code", ""),
-                        "members": len(mem), "desc": ", ".join(f"{k} ×{n}" if n > 1 else k for k, n in parts.items())})
+                        "name": text_of(text, lead.get("name")) or lead.get("code", ""), "ce": ce, "fixed_ce": fixed,
+                        "members": len(mem), "desc": shown + " · " + ", ".join(f"{k} ×{n}" if n > 1 else k for k, n in parts.items())})
         return out
     if kind == "mission":
         return [{"id": r["id"], "name": text_of(text, r["name"]), "campaign": r["campaign"], "sub": r["sub"],
@@ -530,7 +561,14 @@ def catalog(kind):
     if kind == "env_skill":
         return [{"id": r["id"], "name": text_of(text, r["name"]) or r["code"], "code": r["code"],
                  "desc": plain_text(text_of(text, r.get("desc")))}
-                for r in world_table("fight_environment_skill") if r.get("if_display")]
+                for r in world_table("fight_environment_skill") if r.get("if_display") or int(r["id"]) >= FREE_FROM["fight_environment_skill"]]
+    if kind == "env_icon":
+        # the icons game environment skills use (fight_environment_skill.code), each with an example name
+        out = {}
+        for r in world_table("fight_environment_skill"):
+            if r.get("code") and r["code"] not in out and r.get("if_display"):
+                out[r["code"]] = {"id": r["code"], "name": r["code"], "desc": text_of(text, r["name"])}
+        return list(out.values())
     if kind in ("buff", "look"):
         import skills
         found = skills.buff_givers(sys.modules[__name__]) if kind == "buff" else skills.creation_looks(sys.modules[__name__])
@@ -981,8 +1019,8 @@ def delete_entity(mod_name, kind, eid):
             for f in TEXT_FIELDS[table]:
                 mod["meta"]["text"].pop(text_key(table, f, eid), None)
             set_grant(mod, grant, eid, None)
-        elif kind in ("ally", "building"):
-            table = "ally_team" if kind == "ally" else "building"
+        elif kind in ("ally", "building", "environment"):
+            table = {"ally": "ally_team", "building": "building", "environment": "fight_environment_skill"}[kind]
             if kind == "ally":
                 mine = _owned_members(mod, eid)
                 put_rows(mod, "gun_in_ally", [], remove_keys=mine)
@@ -1047,6 +1085,8 @@ def mod_summary(name):
         "map": [{"id": m, "name": label("mission", m)} for m in _changed_maps(mod)],
         "ally": [{"id": r["id"], "name": label("ally_team", r["id"])} for r in t.get("ally_team", []) if not r.get("_delete")],
         "building": [{"id": r["id"], "name": label("building", r["id"])} for r in t.get("building", []) if not r.get("_delete")],
+        "environment": [{"id": r["id"], "name": label("fight_environment_skill", r["id"])}
+                        for r in t.get("fight_environment_skill", []) if not r.get("_delete")],
         "equip": [{"id": r["id"], "name": label("equip", r["id"])} for r in t.get("equip", []) if not r.get("_delete")],
         "fairy": [{"id": r["id"], "name": label("fairy", r["id"])} for r in t.get("fairy", []) if not r.get("_delete")],
         "hoc": [{"id": r["id"], "name": label("squad", r["id"])} for r in t.get("squad", []) if not r.get("_delete")],
@@ -1059,7 +1099,7 @@ def mod_summary(name):
              "battle_skill_config", "battle_trigger", "battle_target_select_ai", "battle_buff", "battle_action_config",
              "battle_creation", "battle_hurt_config", "battle_formula", "battle_watch", "battle_watch_trigger",
              "sangvis_resolution", "normal_activity", "mission_event", "ally_team", "gun_in_ally", "building", "equip",
-             "fairy", "squad"}
+             "fairy", "squad", "fight_environment_skill"}
     ents["row"] = [{"id": f"{tb}:{r.get(key_of(tb))}", "show": r.get(key_of(tb)),
                     "name": " · ".join(filter(None, [table_label(tb), text_of(text, (world_index(tb).get(str(r.get(key_of(tb)))) or {}).get("name")) if tb in world_tables() else ""]))}
                    for tb, rows in t.items() if tb not in owned for r in rows]
@@ -1295,7 +1335,8 @@ class Handler(BaseHTTPRequestHandler):
                 if len(route) == 2 and route[0] == "catalog":
                     return self._send(200, cached(("catalog", route[1]), lambda: catalog(route[1])))
                 if route == ["enemy-at"]:
-                    return self._send(200, {"line": enemy_at(q.get("id"), q.get("level"), q.get("links"), q.get("pct"))})
+                    return self._send(200, {"line": enemy_at(q.get("id"), q.get("level"), q.get("links"), q.get("pct")),
+                                            "ce": member_ce(q.get("id"), q.get("level"), q.get("links"), q.get("pct"))})
                 if len(route) == 3 and route[0] == "entity":
                     return self._send(200, load_entity(q.get("mod"), route[1], route[2]))
                 if len(route) == 2 and route[0] == "new":
@@ -1330,6 +1371,8 @@ class Handler(BaseHTTPRequestHandler):
                 import content
                 if route == ["text-search"]:
                     return self._send(200, content.search_text(q.get("q")))
+                if route == ["build-state"]:
+                    return self._send(200, build_state())
                 if route == ["cn-data"]:
                     return self._send(200, {"available": content.cn_available()})
                 import art
@@ -1516,6 +1559,129 @@ def clean_move_order(order, mid):
     if not first and then == "oldest":
         return {}
     return {"first": first, "then": then}
+
+
+def _node_list(got, nodes, what):
+    out = []
+    for x in got or []:
+        if not str(x).strip().isdigit() or int(x) not in nodes:
+            raise ValueError(f"{what}: node {x} is not on this map")
+        if int(x) not in out:
+            out.append(int(x))
+    return out
+
+
+def clean_reveal(rule, nodes):
+    """A map's own hidden-node rule (gfserver/missions._own_reveal) checked against its nodes; {} for none."""
+    from gfserver import missions
+    rule = rule if isinstance(rule, dict) else {}
+    if not rule.get("custom"):
+        return {}
+    out = {"how": rule.get("how") if rule.get("how") in missions.REVEAL_HOWS else "near"}
+    if rule.get("how", "near") == "near" and rule.get("radar") is False:
+        out["radar"] = False
+    if rule.get("heliports") == "neutral":
+        out["heliports"] = "neutral"
+    if rule.get("walled"):
+        out["walled"] = True
+    areas = []
+    for i, a in enumerate(rule.get("areas") or [], 1):
+        keys, shown = _node_list(a.get("keys"), nodes, f"area {i}"), _node_list(a.get("nodes"), nodes, f"area {i}")
+        if keys and shown:
+            areas.append({"keys": keys, "nodes": shown})
+    if areas:
+        out["areas"] = areas
+    never = _node_list(rule.get("never"), nodes, "never shown")
+    if never:
+        out["never"] = never
+    return out
+
+
+def clean_supply_flags(flags, nodes):
+    """A map's supply flag batches (gfserver/missions._rally_plans), each: candidate nodes, how many stand at once, the
+    turns they move on, "start": False when only events put them; [] for none. A node belongs to one batch; events name
+    batches by their place in the list, so none is left out."""
+    out, seen = [], {}
+    batches = [b for b in (flags if isinstance(flags, list) else [flags]) if isinstance(b, dict)]
+    if not any(b.get("nodes") for b in batches):
+        return []
+    for i, batch in enumerate(batches, 1):
+        if not batch.get("nodes"):
+            raise ValueError(f"supply flags batch {i} has no nodes: pick some, or remove it")
+        row = _clean_flag_batch(batch, nodes, f"supply flags batch {i}" if isinstance(flags, list) and len(flags) > 1 else "supply flags")
+        for x in row["nodes"]:
+            if x in seen:
+                raise ValueError(f"node {x} is in supply flag batches {seen[x]} and {i}: pick it in one")
+            seen[x] = i
+        out.append(row)
+    return out
+
+
+def _clean_flag_batch(flags, nodes, name):
+    picked = _node_list(flags.get("nodes"), nodes, name)
+    count = len(picked) if flags.get("all") else int(flags.get("count") or 1)      # "all": a flag on every node
+    if not 1 <= count <= len(picked):
+        raise ValueError(f"{name}: {count} at once, but only {len(picked)} nodes to put them on")
+    moves = [] if flags.get("all") else sorted({int(t) for t in flags.get("moves") or [] if str(t).strip().isdigit() and int(t) >= 2})
+    if moves and count >= len(picked):
+        raise ValueError(f"{name}: to move, they need more nodes than flags standing at once")
+    row = {"nodes": picked, "count": count, "moves": moves}
+    if flags.get("start") is False:
+        row["start"] = False        # gfserver/missions._pick_rally: only events put these flags
+    return row
+
+
+def clean_events(events, nodes, batches=0):
+    """A map's events (gfserver/missions._own_events) checked against its nodes, the enemy teams and the number of
+    supply flag batches (flag events name one)."""
+    from gfserver import missions
+    teams = {int(r["id"]) for r in world_table("enemy_team")}
+    out = []
+    for i, ev in enumerate(events if isinstance(events, list) else [], 1):
+        if not isinstance(ev, dict):
+            continue
+        when, do = ev.get("when"), ev.get("do")
+        if when not in missions.EVENT_WHENS or do not in missions.EVENT_DOS:
+            raise ValueError(f"event {i}: pick when it happens and what it does")
+        flag = do in ("flags_to", "flags_add", "flags_remove")
+        if flag and ev.get("batch") not in (None, ""):
+            if not 1 <= int(ev["batch"]) <= batches:
+                raise ValueError(f"event {i}: pick one of the Initial Supply Lines batches")
+            row = {"when": when, "do": do, "batch": int(ev["batch"])}
+        else:
+            row = {"when": when, "do": do, "nodes": _node_list(ev.get("nodes"), nodes, f"event {i}")}
+            if not row["nodes"]:
+                raise ValueError(f"event {i}: " + ("pick the batch of supply flags it changes" if flag else "pick its nodes"))
+        if when == "beaten":
+            if int(ev.get("team") or 0) not in teams:
+                raise ValueError(f"event {i}: pick the enemy team to beat")
+            row["team"] = int(ev["team"])
+        elif when in ("reach", "captured", "building"):
+            row["at"] = _node_list(ev.get("at"), nodes, f"event {i}")
+            if not row["at"]:
+                raise ValueError(f"event {i}: pick the nodes it waits for")
+        elif when in ("kills", "rescued"):
+            row["count"] = max(1, int(ev.get("count") or 1))
+        else:
+            row["turn"] = max(1, int(ev.get("turn") or 1))
+        if do in ("flags_to", "flags_add") and "nodes" in row and int(ev.get("flags") or 0) > 0:
+            row["flags"] = min(int(ev["flags"]), len(row["nodes"]))
+        if do == "side" or (do == "show" and ev.get("side") in missions.EVENT_SIDES):
+            if ev.get("side") not in missions.EVENT_SIDES:
+                raise ValueError(f"event {i}: pick the side")
+            row["side"] = ev["side"]
+        if do == "kind":
+            if int(ev.get("kind") or 0) not in missions.EVENT_KINDS:
+                raise ValueError(f"event {i}: pick what the nodes become")
+            row["kind"] = int(ev["kind"])
+        if do in ("link", "unlink") and len(row["nodes"]) < 2:
+            raise ValueError(f"event {i}: pick at least two nodes")
+        if int(ev.get("spawn") or 0) and when in ("turn", "enemy_turn") and not flag:
+            if int(ev["spawn"]) not in teams:
+                raise ValueError(f"event {i}: enemy team {ev['spawn']} not found")
+            row["spawn"] = int(ev["spawn"])
+        out.append(row)
+    return out
 
 
 def _read_map_config():

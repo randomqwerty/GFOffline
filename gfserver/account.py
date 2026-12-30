@@ -208,6 +208,19 @@ def ssoc_cap(state):
 
 def ssoc_reduce(state):
     """fairy_command_recovery_time_reduce percent from the organization departments' levels."""
+    return min(org_skill(state, SSOC_REDUCE), 99)
+
+
+def function_skill_reduce(state, name):
+    """Percent off from function skills named `name`: worn outfit sets plus organization departments
+    (Data$$GetReductionFactorByFunctonSkillType adds both)."""
+    from . import missions
+    return missions.outfit_bonus(state, name) + org_skill(state, name)
+
+
+def org_skill(state, name):
+    """Percent from the organization departments' level skills named `name` (function_skill_config.function_skill),
+    as Data$$GetReductionFactorByFunctonSkillType adds them up."""
     from . import stc
     skills = {str(r["id"]): r for r in stc.table("function_skill_config")}
     levels = {str(d.get("department_id")): int(d.get("level") or 0) for d in state.get("org_department_info") or []}
@@ -217,9 +230,9 @@ def ssoc_reduce(state):
             continue
         for sid in str(row.get("function_skill_config_id") or "").split(","):
             skill = skills.get(sid.strip())
-            if skill and skill["function_skill"] == SSOC_REDUCE:
+            if skill and skill["function_skill"] == name:
                 total += int(skill.get("arguments") or 0)
-    return min(total, 99)
+    return total
 
 
 def ssoc_period(state):

@@ -11,6 +11,7 @@ Reply formats (from the client's handlers):
 Finishing them is in missions.py (finish_operation, finish_automission).
 """
 import random
+import math
 import time
 
 from . import missions
@@ -50,11 +51,16 @@ def abort_operation(state, body, now=None):
     return [missions._operation_run(state, info, random, act.get("team_id")) for _ in range(runs)]
 
 
+def auto_combat_cost(state, cost, runs):
+    from . import account
+    return math.ceil(cost * runs * (100 - account.function_skill_reduce(state, "auto_combat_resource_reduce")) / 100)
+
+
 def start_automission(state, body, now=None):
     """{"team_ids": [..], "auto_mission_id", "number", "is_quick"}.
-    The client deducts the cost itself (Data$$GetAutoCombatResource).
-    APPROXIMATION: the save is charged the table's cost per run; the client's formula
-    (team count, effects) is not reproduced."""
+    The client deducts the cost itself and the save is charged the same (Data$$GetAutoCombatResource):
+    ceil(table cost * runs * (100 - auto_combat_resource_reduce) / 100), the reduction from the
+    organization departments' levels and worn outfit sets."""
     body = body or {}
     mid = int(body.get("auto_mission_id") or 0)
     row = missions._auto_missions().get(mid)
@@ -64,7 +70,7 @@ def start_automission(state, body, now=None):
     number = max(1, int(body.get("number") or 1))
     ui = state["user_info"]
     for res in ("mp", "ammo", "mre", "part"):
-        missions._add(ui, res, -int(row[res]) * number)
+        missions._add(ui, res, -auto_combat_cost(state, int(row[res]), number))
     now = now or int(time.time())
     acts = [a for a in state.get("auto_mission_act_info") or [] if int(a["auto_mission_id"]) != mid]
     next_id = max((int(a.get("id") or 0) for a in acts), default=0) + 1
@@ -84,7 +90,13 @@ def set_desktop_pet(state, body):
 
 
 def abort_automission(state, body):
-    """Automission/abortAutomission {"auto_mission_id"}: the run is dropped (reply "1")."""
+    """Automission/abortAutomission {"auto_mission_id"}: the run is dropped (reply "1") and its cost given back,
+    as the client adds it back itself (RequestAbortAutoMission$$SuccessJsonHandleData)."""
     mid = str((body or {}).get("auto_mission_id") or "")
+    act = next((a for a in state.get("auto_mission_act_info") or [] if str(a["auto_mission_id"]) == mid), None)
+    row = missions._auto_missions().get(int(mid)) if act and mid.isdigit() else None
+    if row:
+        for res in ("mp", "ammo", "mre", "part"):
+            missions._add(state["user_info"], res, auto_combat_cost(state, int(row[res]), int(act.get("number") or 1)))
     state["auto_mission_act_info"] = [a for a in state.get("auto_mission_act_info") or [] if str(a["auto_mission_id"]) != mid]
     return "1"

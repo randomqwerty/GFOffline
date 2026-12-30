@@ -22,7 +22,18 @@ async function api(path, body) {
   const r = await fetch("/api/" + path, opt);
   const data = await r.json();
   if (!r.ok) throw new Error(data.error || r.statusText);
+  if (body !== undefined && path !== "build-state") refreshBuildState();
   return data;
+}
+
+/** Saved changes newer than the last build: the note under Build mods says the game doesn't have them yet. */
+async function refreshBuildState() {
+  clearTimeout(refreshBuildState._t);
+  refreshBuildState._t = setTimeout(async () => {
+    const note = $("#build-stale");
+    if (!note) return;
+    try { note.classList.toggle("hidden", !(await api("build-state")).stale); } catch (e) { /* the studio still works without it */ }
+  }, 300);
 }
 
 function toast(msg, ms = 3500) {
@@ -51,6 +62,7 @@ const KINDS = {
   config: { label: "Game screen settings", one: "setting" },
   ally: { label: "Allied forces", catalog: "ally_team", one: "allied force" },
   building: { label: "Buildings", catalog: "building", one: "building" },
+  environment: { label: "Battle environment", catalog: "env_skill", one: "environment skill" },
   assets: { label: "Pictures and music", one: "picture or track" },
   row: { label: "Other game data (advanced)", one: "entry" },
 };
@@ -398,8 +410,11 @@ async function newStoryDialog() {
       S.summary = await api("mod/" + S.mod);
       renderSide();
       const issues = Object.entries(res.problems);
+      const added = res.scenes || [];
       openDialog(h("h3", {}, `Added ${res.count} story file(s)`),
-        issues.length ? h("ul", { class: "problems" }, issues.flatMap(([n, ps]) => ps.map(p => h("li", {}, `${n}: ${p}`)))) : h("p", {}, "They all match the game's stage cues."),
+        issues.length ? h("ul", { class: "problems" }, issues.flatMap(([n, ps]) => ps.map(p => h("li", {}, `${n}: ${p}`)))) : h("p", {}, "No problems found."),
+        added.length ? h("p", {}, "New scenes (open one to choose the map it plays on): ",
+          ...added.map(s => h("button", { class: "small", onclick: () => { $("#dialog").classList.add("hidden"); openEntity("story", s.id); } }, s.title))) : null,
         h("div", { class: "row" }, h("button", { onclick: () => $("#dialog").classList.add("hidden") }, "Close")));
     } catch (err) { toast(err.message, 8000); }
   });
@@ -414,7 +429,7 @@ async function newStoryDialog() {
       const name = await pickDialog("story", "Pick one of the game's story scenes");
       if (name !== null) showEditor(await api(`newdesign/story?from=${encodeURIComponent(name)}`));
     } }, "Change one of the game's scenes…")),
-    field("Or add story files you already have", input, "Text files named like the game's, such as -14-1-1.txt (for example a translation)."),
+    field("Or add story files you already have", input, "Any name. A file named like one of the game's, such as -14-1-1.txt, replaces it (for example a translation); any other becomes a new scene of this mod."),
     h("div", { class: "row" }, h("button", { onclick: () => close() }, "Cancel")));
 }
 
@@ -515,7 +530,7 @@ async function newEntityDialog(kind) {
     showEditor(d);
   };
   const fromTemplate = h("button", { class: "primary", onclick: async () => { const id = await pickDialog(k.catalog, `Copy which ${k.one}?`); if (id !== null) go(id); } }, `Copy an existing ${k.one}…`);
-  const original = ["unit", "equip", "fairy", "hoc", "sangvis", "enemy", "team", "map", "skill", "ally", "building"].includes(kind)
+  const original = ["unit", "equip", "fairy", "hoc", "sangvis", "enemy", "team", "map", "skill", "ally", "building", "environment"].includes(kind)
     ? h("div", { class: "row" }, h("button", { onclick: async () => {
         const id = await pickDialog(k.catalog, `Change which ${k.one}?`);
         if (id !== null) { close(); openEntity(kind, id); }
@@ -653,7 +668,7 @@ function renderEditor() {
   if (!e) { root.replaceChildren(h("div", { class: "empty" }, "Nothing open")); return; }
   if (e.render) { const y = window.scrollY; root.replaceChildren(e.render()); window.scrollTo(0, y); return; }   // a page of its own (mapconfig.js)
   const editors = { unit: dollEditor, equip: equipEditor, fairy: fairyEditor, hoc: hocEditor, sangvis: sangvisEditor, enemy: enemyEditor, team: teamEditor, map: window.mapEditor,
-                    skill: window.skillEditor, row: rowEditor, story: window.sceneEditor, event: eventEditor, text: textEditor, config: configEditor, ally: allyEditor, building: buildingEditor };
+                    skill: window.skillEditor, row: rowEditor, story: window.sceneEditor, event: eventEditor, text: textEditor, config: configEditor, ally: allyEditor, building: buildingEditor, environment: envEditor };
   const y = window.scrollY;
   root.replaceChildren(editorHead(e), editors[e.kind](e));
   window.scrollTo(0, y);
@@ -1243,7 +1258,8 @@ function teamEditor(e) {
     field("Leader (shown on the map)", leader),
     field("Movement AI", selectInput(e, "ai", aiChoices, { text: true, onChange: renderEditor })),
     ai.param ? field(ai.param, textInput(e, "ai_param", { placeholder: e.ai === "patrol" ? "e.g. 8000002,8000003,8000006" : "e.g. 2" })) : null,
-    field("Fixed combat effectiveness", numberInput(e, "fixed_ce"), "Added to the team's shown CE (0 = none)."),
+    field("Fixed combat effectiveness", numberInput(e, "fixed_ce", { onChange: () => showTeamCe(e) }),
+      "Shown in game in place of the CE worked out from the members (0 = none). The battle itself always uses the members' stats."),
     field("Warning tags", h("div", { class: "row" }, ...Object.entries(L.team_tags).map(([v, label]) => {
       const cb = h("input", { type: "checkbox" });
       cb.checked = e.tags.includes(Number(v));
@@ -1269,9 +1285,20 @@ function teamEditor(e) {
       e.members.push({ id: null, enemy: Number(id), x: 13, y: 4, level: 100, links: 5, shield_pct: 0, wave: 0, advance: true });
       dirty(); renderEditor();
     } }, "+ Add enemy")),
+    h("div", { id: "team-ce", class: "small" }),
     battlefield(e), h("div", { class: "tablewrap" }, memberTable(e)),
     h("p", { class: "muted small" }, "Drag the dots to place enemies. The squares on the left are the 9 Griffin positions; dashed lines show where enemies of range 2 and 3 reach the front column. Links multiply HP; wave 2+ arrives later. When targets tie, the enemy listed first is chosen.")));
   return wrap;
+}
+
+/** The team's CE: each member's (memberTable fills m._ce), their sum, and what the game shows with a fixed CE. */
+function showTeamCe(e) {
+  const box = $("#team-ce");
+  if (!box) return;
+  const total = e.members.reduce((t, m) => t + (m._ce || 0), 0), rec = Number(e.fixed_ce || 0);
+  box.replaceChildren(h("div", {}, h("strong", {}, `Combat effectiveness ${total.toLocaleString()}`),
+    h("span", { class: "muted" }, " (the members' CE added up, at their levels here; level corrections on a map add to it)"),
+    rec > 0 ? h("div", {}, `The game shows CE ${rec.toLocaleString()} instead (fixed).`) : null));
 }
 
 function memberTable(e) {
@@ -1285,7 +1312,10 @@ function memberTable(e) {
       nameSpan.textContent = r ? r.name : "";
       about.textContent = r && r.desc ? "Original: " + r.desc : "";
     });
-    const showFinal = () => api(`enemy-at?id=${m.enemy}&level=${m.level}&links=${m.links}&pct=${m.shield_pct || 0}`).then(r => { final.textContent = r.line; }).catch(() => {});
+    const showFinal = () => api(`enemy-at?id=${m.enemy}&level=${m.level}&links=${m.links}&pct=${m.shield_pct || 0}`).then(r => {
+      final.textContent = r.line + (r.ce ? ` · CE ${r.ce.toLocaleString()}` : "");
+      Object.defineProperty(m, "_ce", { value: r.ce || 0, writable: true, configurable: true, enumerable: false }); showTeamCe(e);
+    }).catch(() => {});
     showFinal();
     const enemyCell = h("div", {}, h("div", { class: "row" }, h("button", { class: "small", onclick: async () => {
       const id = await pickDialog("enemy", "Change enemy"); if (id !== null) { m.enemy = Number(id); dirty(); renderEditor(); } } }, String(m.enemy)), nameSpan), final, about);
@@ -1429,6 +1459,7 @@ async function init() {
   if (adv) adv.addEventListener("change", () => { S.advanced = adv.checked; renderSide(); if (S.ent) renderEditor(); });
   window.addEventListener("beforeunload", ev => { if (S.dirty) { ev.preventDefault(); ev.returnValue = ""; } });
   await loadMods();
+  refreshBuildState();
   if (new URLSearchParams(location.search).get("page") === "accounts") openAccounts();   // the launcher's Edit accounts
 }
 
@@ -1493,6 +1524,36 @@ function allyEditor(e) {
       if (id !== null) { e.members.push({ gun: Number(id), level: 100, position: 0 }); dirty(); draw(); } } }, "+ T-Doll")));
   wrap.append(card("", h("p", { class: "muted small" }, "Put it on a map from the map's Layout tab (a node's Mechanics), or make it appear with an allied force spawn.")));
   return wrap;
+}
+
+/** A battle environment skill (fight_environment_skill): its battle skill runs on your side in every battle of the
+ * maps that list it (a map's Settings, Battlefield card), as the game's Armor Loss or The Damned. */
+function envEditor(e) {
+  const desc = h("textarea", { rows: 3 });
+  desc.value = e.desc || "";
+  desc.addEventListener("input", () => { e.desc = desc.value; dirty(); });
+  const skill = h("span", { class: "ref" }), icon = h("span", { class: "ref" }, e.icon || "none");
+  const showSkill = async () => {
+    const r = (await catalog("skill")).find(x => String(x.id) === String(e.skill));
+    skill.textContent = e.skill ? `${r && r.name ? r.name : "Skill"} (${e.skill})` : "none";
+  };
+  showSkill();
+  if (e.shown === undefined) e.shown = true;
+  return h("div", {},
+    card("Environment skill", h("div", { class: "fields" },
+      field("Name", textInput(e, "name")),
+      field("Description", desc, "Shown under the map's name before a battle."),
+      field("Icon", h("div", { class: "row" }, icon, h("button", { class: "small", onclick: async () => {
+        const id = await pickDialog("env_icon", "Use the icon of which effect?");
+        if (id !== null) { e.icon = id; icon.textContent = id; dirty(); }
+      } }, "Pick…"))),
+      field("Battle skill", h("div", { class: "row" }, skill, h("button", { class: "small", onclick: async () => {
+        const id = await pickDialog("skill", "Which battle skill?");
+        if (id !== null) { e.skill = Number(id); dirty(); showSkill(); }
+      } }, "Pick…")), "Cast by your side at the start of each battle: aim it at your own units to weaken them, or at enemies. " +
+        "Make one under Skills (or Skills from Claude)."),
+      checkbox(e, "shown", "Show it with the map's name"))),
+    card("", h("p", { class: "muted small" }, "Add it to a map from the map's Settings tab (Battlefield, Environment skills).")));
 }
 
 function buildingEditor(e) {

@@ -15,8 +15,9 @@ A scene (mods/<mod>/scenes/<key>.json) is {"title", "plays": [{"map": <mission i
              correct = the right answer's number); branch: shown only after answer n of the last choice (null = always)
 Effects and marks are {"id": key, "value": ...} (or just the key); "other" with "tag" holds any tag not listed.
 Values: text, or for "params" kinds {"pairs": [[name, value], ...], "end": bool}, for "nested" {"pairs": [...]}.
-A line read from a game file also has "raw": its original {"chars", "cues", "text", "sep"}; a part whose fields
-are unchanged is written back exactly as it was (some of the game's lines use a full-width ：). A line the game wrote without "||" is {"locked": text} and kept.
+A line read from a game file also has "sep" (":" or the full-width "：" some use) and "pieces" (_map): what is left
+alone is written back exactly as the game had it, typos, spacing and tag order included. A line the game wrote
+without "||" is {"locked": text} and kept.
 
 A script line is "<characters>||<stage cues>:<text>" (AVGController.DecodeLine):
   characters  "Code(face)<Speaker>name</Speaker><marks>;Code(face)<marks>": the one with <Speaker> is lit;
@@ -29,6 +30,7 @@ A script line is "<characters>||<stage cues>:<text>" (AVGController.DecodeLine):
 A pause ({"pause": 1}) is written as "+", a line break ({"br": 1}) as "//n".
 Labels and descriptions come from the game's own use of each tag, not from its code.
 """
+import json
 import re
 
 # key: (tag, label, kind, group, what it does). kind: "" no value, "opt" an optional value, "timing" optional
@@ -155,9 +157,10 @@ def file_stem(mod_dir_name, key):
 
 
 def _plain(s):
-    """User text made safe for the script: no tags, no line breaks or ':' splits of its own."""
+    """User text made safe for the script: no tags, no line breaks or ':' splits of its own. A lone ">" opens
+    nothing and stays (the game's own ">>" prompts)."""
     s = str(s or "").replace("\r", "")
-    return s.replace("<", "＜").replace(">", "＞").replace("+", "＋").replace("\n", "//n")
+    return s.replace("<", "＜").replace("+", "＋").replace("\n", "//n")
 
 
 def _value(v):
@@ -265,8 +268,8 @@ def _merge(runs):
             continue
         if "t" in r and not r.get("t"):
             continue
-        fmt = lambda x: (_size(x.get("size")), str(x.get("color") or "").upper())      # bold/italic aren't written
-        if "t" in r and out and "t" in out[-1] and fmt(out[-1]) == fmt(r):
+        fmt = lambda x: (_size(x.get("size")), str(x.get("color") or ""), bool(x.get("b")), bool(x.get("i")))
+        if "t" in r and out and "t" in out[-1] and fmt(out[-1]) == fmt(r) and not r.get("cut"):
             out[-1] = dict(out[-1], t=out[-1]["t"] + r["t"])
         else:
             out.append(r)
@@ -306,10 +309,12 @@ def text_of(runs):
         t = _plain(r.get("t"))
         if not t:
             continue
-        c = str(r.get("color") or "").upper()
+        c = str(r.get("color") or "")
         c, n = (c if COLOR.fullmatch(c) else None), _size(r.get("size"))
-        if (c or n) and not used:
+        if (c or n or r.get("b") or r.get("i")) and not used:
             used = True
+            t = f"<i>{t}</i>" if r.get("i") else t
+            t = f"<b>{t}</b>" if r.get("b") else t
             t = f"<size={n}>{t}</size>" if n else t
             t = f"<color={c}>{t}</color>" if c else t
         cur.append(t)
@@ -320,7 +325,7 @@ def text_of(runs):
 def text_parts(line):
     """The line's text per click, with its text effects and the player's choices."""
     parts = text_of(line.get("text"))
-    parts[0] += "".join(_to_tag(e, TEXT_EFFECTS) for e in line.get("effects") or []
+    parts[-1] += "".join(_to_tag(e, TEXT_EFFECTS) for e in line.get("effects") or []
                         if (e if isinstance(e, str) else (e or {}).get("id")) in TEXT_EFFECTS)
     style = line.get("choice_style") if line.get("choice_style") in CHOICES else "c"
     parts[-1] += "".join(f"<{style}>{str(c).replace(chr(13), '').replace(chr(10), '+')}" for c in line.get("choices") or [])
@@ -329,23 +334,31 @@ def text_parts(line):
 
 def characters(line):
     stage = [s for s in (line.get("stage") or []) if s and s.get("code")]
-    name = NAME_BAD.sub("", str(line.get("name") or "")).strip()
+    name = NAME_BAD.sub("", str(line.get("name") or ""))       # as written: the game's "<Speaker> M500</Speaker>"
     speaking = int(line.get("speaking", -1) if line.get("speaking") is not None else -1)
     if not stage:
-        return f"()<Speaker>{name}</Speaker>"
+        # narration is a bare "()": with an empty <Speaker> the last stage stayed up (the user, in game)
+        return f"()<Speaker>{name}</Speaker>" if name else "()"
+    # someone off stage (or nobody) speaks: nobody is lit. The game writes it on the last picture, after an empty
+    # <Speaker> on the first (2,838 lines; 7 among the cues)
+    ids = lambda xs: {x if isinstance(x, str) else (x or {}).get("id") for x in xs or []}
+    dim = _off_stage(line) and "all_dark" not in ids(line.get("effects")) \
+        and not any("dark" in ids(s.get("marks")) for s in stage)
     parts = []
     for i, s in enumerate(stage):
         code = CODE_BAD.sub("", str(s["code"]))
-        p = f"{code}({max(0, int(s.get('face') or 0))})"
+        pieces = []
         if i == speaking or (speaking not in range(len(stage)) and i == 0):
-            p += f"<Speaker>{name}</Speaker>"
+            pieces.append(f"<Speaker>{name}</Speaker>")
             if i == speaking and line.get("radio"):
-                p += "<通讯框>"
+                pieces.append("<通讯框>")
             shake = line.get("shake")
             if i == speaking and shake:
-                p += "<Shake>" if shake is True else f"<Shake>{_value(shake)}</Shake>"
-        p += "".join(_to_tag(m, MARKS) for m in s.get("marks") or [])
-        parts.append(p)
+                pieces.append("<Shake>" if shake is True else f"<Shake>{_value(shake)}</Shake>")
+        pieces += [x for x in (_to_tag(m, MARKS) for m in s.get("marks") or []) if x]
+        if dim and i == len(stage) - 1:
+            pieces.append("<同时置暗>")
+        parts.append(f"{code}({max(0, int(s.get('face') or 0))})" + "".join(pieces))
     return ";".join(parts)
 
 
@@ -356,6 +369,7 @@ def _off_stage(line):
 
 
 def cues(line, backgrounds, auto=True):
+    pieces = []
     out = ""
     if line.get("branch") not in (None, ""):
         out += f"<分支>{int(line['branch'])}</分支>"
@@ -372,55 +386,230 @@ def cues(line, backgrounds, auto=True):
     if line.get("sound"):
         out += f"<SE1>{CODE_BAD.sub('', str(line['sound']))}</SE1>"
     effects = [e for e in line.get("effects") or [] if (e if isinstance(e, str) else (e or {}).get("id")) not in TEXT_EFFECTS]
-    out += "".join(_to_tag(e, EFFECTS) for e in effects)
-    if auto and _off_stage(line) and "<同时置暗>" not in out:
-        out += "<同时置暗>"      # someone off stage (or nobody) speaks: nobody is lit
+    pieces = re.findall(r"<[^<>]+>[^<>]*</[^<>]+>|<[^<>]+>", out) + [x for x in (_to_tag(e, EFFECTS) for e in effects) if x]
+    out = "".join(pieces)
     return out
 
 
+# ---------------------------------------------------------------------------- the original's own pieces
+# A line read from a file keeps, for each part (characters, cues, text), its pieces: tags, words, "+", "//n", ";".
+# Each is tied to the piece the writer makes for the same field ("gen", the writer's pieces when it was read), or to
+# none (the writer leaves it out: a stray space, a typo). A writer piece the original didn't have is tied to "".
+# Writing, the pieces the user left alone come out exactly as the original had them, in its order; changed ones
+# take the writer's form in their place; new ones go after the piece before them.
+
+PIECE = re.compile(r"<[^<>]*>|//n|[+;；]")
+ELEMENT = re.compile(r"<([^<>/=]+)>(?:[^<>]|<(?!/?\1>)[^<>]*>)*?</\1>|<[^<>]*>")    # cues: a tag, its value, its end
+
+
+def _pieces(s, whole=False):
+    out, pos = [], 0
+    for m in (ELEMENT if whole else PIECE).finditer(s):
+        if m.start() > pos:
+            out.append(s[pos:m.start()])
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(s):
+        out.append(s[pos:])
+    return out
+
+
+def _key(t):
+    return re.sub(r"\s+", "", t).lower().replace("；", ";")
+
+
+def _kind(t):
+    m = re.match(r"<\s*(/?)\s*([^<>/=\s]*)", t)
+    if m:
+        return "<" + m.group(1) + m.group(2).lower()
+    return t if t in ("+", "//n", ";", "；") else "text"
+
+
+def _map(raw, gen, whole=False):
+    """{"gen": the writer's pieces, "map": [[gen index or -1, original piece or ""], ...] in the original's order}."""
+    import difflib
+    r, g = _pieces(raw, whole), _pieces(gen, whole)
+    rk, gk = [_key(x) for x in r], [_key(x) for x in g]
+    owner, used = [-1] * len(r), set()
+    for a, b, n in difflib.SequenceMatcher(None, rk, gk, autojunk=False).get_matching_blocks():
+        for k in range(n):
+            owner[a + k] = b + k
+            used.add(b + k)
+    for test in (lambda i, j: gk[j] == rk[i], lambda i, j: _kind(g[j]) == _kind(r[i])):     # moved, then retyped
+        for i in range(len(r)):
+            if owner[i] < 0 and r[i].strip():
+                j = next((j for j in range(len(g)) if j not in used and test(i, j)), None)
+                if j is not None:
+                    owner[i] = j
+                    used.add(j)
+    for key in set(rk):                 # the same piece twice: first to first (the game reads the first <BGM> and so on)
+        at = [i for i in range(len(r)) if rk[i] == key and owner[i] >= 0 and gk[owner[i]] == key]
+        for i, j in zip(at, sorted(owner[i] for i in at)):
+            owner[i] = j
+    out = [[owner[i], r[i]] for i in range(len(r))]
+    for j in range(len(g)):
+        if j in used:
+            continue
+        at = next((k + 1 for k in range(len(out) - 1, -1, -1) if 0 <= out[k][0] < j), 0)
+        out.insert(at, [j, ""])         # the writer's piece the original didn't have: left out while unchanged
+        used.add(j)
+    return {"gen": g, "map": out} | ({"whole": 1} if whole else {})
+
+
+def _opcodes(old, new):
+    """difflib's opcodes, after taking off the common start and end (so a repeated tag keeps its place)."""
+    import difflib
+    p = 0
+    while p < min(len(old), len(new)) and old[p] == new[p]:
+        p += 1
+    e = 0
+    while e < min(len(old), len(new)) - p and old[-1 - e] == new[-1 - e]:
+        e += 1
+    out = [("equal", 0, p, 0, p)] if p else []
+    for op, a1, a2, b1, b2 in difflib.SequenceMatcher(None, old[p:len(old) - e], new[p:len(new) - e],
+                                                      autojunk=False).get_opcodes():
+        out.append((op, a1 + p, a2 + p, b1 + p, b2 + p))
+    if e:
+        out.append(("equal", len(old) - e, len(old), len(new) - e, len(new)))
+    return out
+
+
+def _apply(store, s, fill=False):
+    """The writer's text s, with the original's pieces wherever the writer's are unchanged. fill: the writer's
+    pieces the original didn't have are written too (a stretch the original ran on, now split)."""
+    if not isinstance(store, dict):
+        return s
+    if isinstance(store.get("slots"), list):            # characters: picture by picture
+        new = _slots(s)
+        if len(new) != len(store["slots"]) or not store["slots"]:
+            return s
+        return "".join(_apply(st, "".join(n), fill) for st, n in zip(store["slots"], new))
+    if not isinstance(store.get("gen"), list) or not isinstance(store.get("map"), list):
+        return s
+    old, new = [str(x) for x in store["gen"]], _pieces(s, bool(store.get("whole")))
+    put, after = {}, {}                 # old index -> new piece (None: the original's); old index -> new pieces after it
+    last = -1
+    for op, a1, a2, b1, b2 in _opcodes(old, new):
+        if op == "equal":
+            for k in range(a2 - a1):
+                put[a1 + k] = None
+            last = a2 - 1
+            continue
+        olds = list(range(a1, a2))
+        for b in range(b1, b2):
+            a = next((a for a in olds if _kind(old[a]) == _kind(new[b])), None)
+            if a is not None:
+                olds = olds[olds.index(a) + 1:]
+                put[a] = new[b]
+                last = a
+            else:
+                after.setdefault(last, []).append(new[b])
+    m = [(int(j), str(piece)) for j, piece in store["map"]]
+    kept = [j in put if j >= 0 else None for j, _ in m]
+
+    def near(k, step):
+        k += step
+        while 0 <= k < len(m) and kept[k] is None:
+            k += step
+        return kept[k] if 0 <= k < len(m) else None
+    out = list(after.get(-1, []))
+    for k, (j, piece) in enumerate(m):
+        if j < 0:
+            # the original's own extra (a stray space, a typo): gone with the pieces around it
+            sides = (near(k, -1), near(k, 1))
+            if True in sides or sides == (None, None):
+                out.append(piece)
+            continue
+        if j in put:
+            out.append((old[j] if fill and not piece else piece) if put[j] is None else put[j])
+        out += after.pop(j, [])
+    for k in sorted(set(after) - {-1}):
+        out += after[k]
+    return "".join(out)
+
+
+def _slots(s):
+    """Pieces of a characters part, picture by picture (each with the ";" before it)."""
+    out = [[]]
+    for x in _pieces(s):
+        if x in (";", "；"):
+            out.append([])
+        out[-1].append(x)
+    return out
+
+
+def _map_chars(raw, gen):
+    r, g = _slots(raw), _slots(gen)
+    if len(r) != len(g):
+        return _map(raw, gen)
+    return {"slots": [_map("".join(a), "".join(b)) for a, b in zip(r, g)]}
+
+
 def line_script(line, backgrounds):
-    """A line's script line, in a list. Parts of a game line left as they were stay exact."""
+    """A line's script line, in a list. What the user left alone stays exactly as the original had it."""
     if line.get("locked") is not None:
         return [str(line["locked"])]
-    raw = line.get("raw") or {}
-    was = parse_line(f"{raw['chars']}||{raw['cues']}{raw.get('sep', ':')}{raw['text']}", backgrounds) if raw else None
-    head = characters(line)
-    if was and (line.get("fixed_chars") is not None or ("stage" in was and characters(was) == head)):
-        head = raw["chars"]
-    cue = cues(line, backgrounds)
-    if was and cues(was, backgrounds, False) == cues(line, backgrounds, False):
-        cue = raw["cues"] + ("<同时置暗>" if head != raw["chars"] and _off_stage(line) and "<同时置暗>" not in raw["cues"] else "")
-    parts = text_parts(line)
-    if was and text_parts(was) == parts:
-        parts = [raw["text"]]
-    sep = raw.get("sep", ":") if raw and len(parts) == 1 and parts[0] == raw["text"] else ":"
-    return [f"{head}||{cue}{sep}{'+'.join(parts)}"]
+    keep = line.get("pieces") if isinstance(line.get("pieces"), dict) else {}
+    fx = [json.dumps(x, sort_keys=True) for x in line.get("effects") or []]
+
+    def chars_ok(c):
+        got = parse_chars(c)
+        return got is not None and characters({**line, **got}) == characters(line)
+
+    def cues_ok(c):
+        got = parse_cues(c, backgrounds)
+        return all(got[k] == line.get(k) for k in ("background", "music", "sound", "branch", "correct")) \
+            and [json.dumps(x, sort_keys=True) for x in got["effects"]] == fx[:len(got["effects"])]
+
+    def text_ok(t):
+        got = parse_text(t)
+        runs = lambda rs: [{k: v for k, v in r.items() if k != "cut"} for r in rs or []]
+        n = len(got["effects"])
+        return runs(got["text"]) == runs(line.get("text")) \
+            and [json.dumps(x, sort_keys=True) for x in got["effects"]] == (fx[len(fx) - n:] if n else [])
+
+    def kept(store, s, ok):
+        """The original's pieces where they still say what the fields say; else the writer's own."""
+        if not store:
+            return s
+        for fill in (False, True):
+            c = _apply(store, s, fill)
+            if ok(c):
+                return c
+        return s
+    head = str(line["fixed_chars"]) if line.get("fixed_chars") is not None \
+        else kept(keep.get("chars"), characters(line), chars_ok)
+    cue = kept(keep.get("cues"), cues(line, backgrounds), cues_ok)
+    text = kept(keep.get("text"), "+".join(text_parts(line)), text_ok)
+    sep = line.get("sep") if line.get("sep") in (":", "：") else ":"
+    return [f"{head}||{cue}{sep}{text}"]
 
 
-CLEAR = "()||:"
-DOTS_CLEAR, DOTS_OPEN = "()||<黑点1>:", "<黑点2>"
+def stage_warnings(scene):
+    """Lines whose pictures the game may not draw. AVGController.PicInfoDistribution swaps pictures between one and
+    two on stage only through a character they share: two place by left/right, so a lone one stays in the middle; one
+    is placed only on an empty stage or over a middle picture. The game's files clear the stage first (a narration
+    line, or the dotted / black transitions). Nothing is added for the user (they asked for no unasked lines)."""
+    out, before = [], None
+    for n, line in enumerate(scene.get("lines") or [], 1):
+        if line.get("locked") is not None:
+            before = None
+            continue
+        now = [s["code"] for s in (line.get("stage") or []) if s and s.get("code")]
+        if before and now and len(before) != len(now) and not set(before) & set(now):
+            who = " and ".join(now)
+            out.append(f"Line {n}: {who} may not appear, coming on straight after {' and '.join(before)} with nobody in "
+                       f"common. Put a narration line (nobody on stage) or a screen transition before it.")
+        before = now
+    return out
 
 
 def script_lines(scene, backgrounds):
     """The scene as script lines (str)."""
-    out, before = [], None
+    out = []
     for n, line in enumerate(scene.get("lines") or [], 1):
-        now = [s["code"] for s in (line.get("stage") or []) if s and s.get("code")]
-        dots = False
-        if before and now and len(before) != len(now) and not set(before) & set(now) and not line.get("raw"):
-            # AVGController.PicInfoDistribution swaps pictures between one and two on stage only through a
-            # character they share. Two place by left/right, so an empty line first clears a lone one. One
-            # is placed only on an empty stage or over a middle picture, so the fading pair must be gone:
-            # the game's files close with the dotted transition there (an empty line plays without a click)
-            dots = len(now) < len(before)
-            out.append(DOTS_CLEAR if dots else CLEAR)
-        before = now
         try:
-            got = line_script(line, backgrounds)
-            if dots and got and DOTS_OPEN not in got[0].split(":", 1)[0]:
-                head, sep, cues = got[0].partition("||")
-                got[0] = head + sep + DOTS_OPEN + cues
-            out += got
+            out += line_script(line, backgrounds)
         except SceneError as e:
             raise SceneError(f"line {n}: {e}")
     if not out:
@@ -440,6 +629,7 @@ def parse_chars(chars):
     out = {"stage": [], "speaking": -1, "name": "", "radio": False, "shake": False}
     parts = chars.split(";")
     for part in parts:
+        whole = part
         sp = SPEAKER.search(part)
         if sp:
             out["name"] = sp.group(1)
@@ -448,6 +638,9 @@ def parse_chars(chars):
         if not m:
             return None
         code, face, rest = m.group(1).strip(), m.group(2), m.group(3)
+        if (code and face == "") or (not code and face != "") \
+                or (sp and any(SPEAKER.search(q) for q in parts if q is not whole)):
+            return None         # "Name()" (a name, no picture), "(0)", two speakers: kept as written (parse_line)
         if not code:
             if rest.strip() or len(parts) > 1:
                 return None
@@ -521,9 +714,14 @@ def parse_text(text):
                         n = int(val)
                         r["size"] = next((s for s, v in SIZES.items() if v == n), n)
                     else:
-                        r["color"] = val.upper()
+                        r["color"] = val
+                last = runs[-1] if runs else {}
+                if opened[0] and stack and "t" in last and all(last.get(k) == r.get(k) for k in ("b", "i", "size", "color")):
+                    r["cut"] = 1            # its own stretch, though formatted like the one before (kept apart)
+                opened[0] = False
                 runs.append(r)
 
+    opened = [False]
     for m in re.finditer(r"<[^<>]*>", text):
         emit(text[pos:m.start()])
         pos = m.end()
@@ -533,6 +731,7 @@ def parse_text(text):
                                        or (name == "size" and (tm.group(3) or "").isdigit())
                                        or (name == "color" and COLOR.fullmatch(tm.group(3) or ""))):
             stack.append((name, tm.group(3)))
+            opened[0] = True
             continue
         if tm and tm.group(1) and tm.group(3) is None and stack and stack[-1][0] == name:
             stack.pop()
@@ -578,7 +777,7 @@ def check_line(line, backgrounds):
 
 
 def parse_line(line, backgrounds):
-    """A line of a game story file as a scene line (with "raw")."""
+    """A line of a game story file as a scene line (with "sep" and "pieces")."""
     bar = line.find("||")
     seps = [i for i in (line.find(":", bar), line.find("：", bar)) if i >= 0] if bar >= 0 else []
     if not seps:
@@ -587,16 +786,21 @@ def parse_line(line, backgrounds):
     chars, cue, text = line[:bar], line[bar + 2:cut], line[cut + 1:]
     if ":" in chars:
         return {"locked": line}
-    out = {"raw": {"chars": chars, "cues": cue, "text": text, "sep": line[cut]}}
+    out = {"sep": line[cut]}
     c = parse_chars(chars)
     if c is None:
-        out.update(stage=[], speaking=-1, name=(SPEAKER.search(chars) or [None, ""])[1], radio=False, shake=False, fixed_chars=chars)
+        bare = re.match(r"^\s*([^()<>;]+)\(\)", chars)
+        name = (SPEAKER.search(chars) or [None, bare.group(1).strip() if bare else ""])[1]
+        out.update(stage=[], speaking=-1, name=name, radio=False, shake=False, fixed_chars=chars)
     else:
         out.update(c)
     out.update(parse_cues(cue, backgrounds))
     t = parse_text(text)
     out["effects"] += t.pop("effects")
     out.update(t)
+    out["pieces"] = {"cues": _map(cue, cues(out, backgrounds), True), "text": _map(text, "+".join(text_parts(out)))}
+    if out.get("fixed_chars") is None:
+        out["pieces"]["chars"] = _map_chars(chars, characters(out))
     return out
 
 

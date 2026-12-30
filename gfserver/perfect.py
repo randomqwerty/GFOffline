@@ -23,6 +23,7 @@ echelons, presets, logistics and adjutants are dropped (clear()), and then:
   echelon 1      only M4A1 as leader, since the game needs one doll there
   Armors         the sample's, with their crew moved to this account's copy of the same doll or Coalition unit
                  (crew points at unit record ids, which differ here: a crew member that isn't there hangs the fight)
+  Coalition chips the sample's (one of each released chip), fitted to this account's copy of the unit that had it
 """
 import time
 from datetime import datetime
@@ -31,8 +32,8 @@ from . import factory, missions, mods, quests, stc, workshop
 
 MOD_OFFSET = 20000
 REGULAR_EQUIP, EXCLUSIVE_EQUIP = 5, 1
-VERSION = 9       # saves made by an older fill() are made again (Store.load_player), except those in UPGRADES
-UPGRADES = {6: ("crew", "expired", "plain"), 7: ("expired", "plain"), 8: ("plain",)}   # {old VERSION: what upgrade() still has to do}
+VERSION = 10      # saves made by an older fill() are made again (Store.load_player), except those in UPGRADES
+UPGRADES = {6: ("crew", "expired", "plain", "chips"), 7: ("expired", "plain", "chips"), 8: ("plain", "chips"), 9: ("chips",)}   # {old VERSION: what upgrade() still has to do}
 LEADER = 55       # M4A1
 DROPPED = {"gun_with_user_info": [], "equip_with_user_info": {}, "fairy_with_user_info": {}, "gun_preset_info": [],
            "sangvis_with_user_info": [], "sangvis_team_with_user_info": [], "sangvis_chip_with_user_info": [],
@@ -184,6 +185,29 @@ def crew(state, sample_units):
     return state
 
 
+def chips(state, sample_chips, sample_units):
+    """The sample's Coalition chips (sangvis_chip_with_user_info rows, one per chip id), each fitted to this account's
+    first copy of the unit it was on (sangvis_with_user_id and chip_slot, and the unit's chip<slot>, as
+    Sangvis/equipChip keeps them), else unfitted."""
+    first = {}
+    for r in state.get("sangvis_with_user_info") or []:
+        first.setdefault(str(r["sangvis_id"]), r)
+    have = {str(c["chip_id"]) for c in state.get("sangvis_chip_with_user_info") or []}
+    rows = state.setdefault("sangvis_chip_with_user_info", [])
+    uid = str(state["user_info"].get("user_id", ""))
+    for c in sample_chips or []:
+        if str(c.get("chip_id")) in have:
+            continue
+        row = dict(c, user_id=uid, sangvis_with_user_id="0", chip_slot="0")
+        unit = first.get(sample_units.get(("2", str(c.get("sangvis_with_user_id"))), ""))
+        slot = str(c.get("chip_slot") or "0")
+        if unit is not None and f"chip{slot}" in unit and str(unit.get(f"chip{slot}") or "0") == "0":
+            row.update(sangvis_with_user_id=str(unit["id"]), chip_slot=slot)
+            unit[f"chip{slot}"] = str(c["chip_id"])
+        rows.append(row)
+    return state
+
+
 def upgrade(state, sample):
     """Bring a save made by an older fill() up to VERSION without making it again, where UPGRADES says how."""
     steps = UPGRADES.get(state.get("_perfect")) or ()
@@ -193,12 +217,15 @@ def upgrade(state, sample):
         expired(state)
     if "plain" in steps:
         _plain(state, _dolls())
+    if "chips" in steps:
+        chips(state, sample.get("sangvis_chip_with_user_info"), _units(sample))
     state["_perfect"] = VERSION
     return state
 
 
 def fill(state):
     sample_units = _units(state)
+    sample_chips = [dict(c) for c in state.get("sangvis_chip_with_user_info") or []]
     clear(state)
     uid = str(state["user_info"].get("user_id", ""))
     guns = state["gun_with_user_info"]
@@ -256,6 +283,7 @@ def fill(state):
                 keys[key.strip()] = str(max(int(keys.get(key.strip()) or 0), int(n or 1)))
 
     crew(state, sample_units)
+    chips(state, sample_chips, sample_units)
     _items(state)
     expired(state)
     _gifts(state)

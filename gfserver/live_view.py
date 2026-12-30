@@ -117,6 +117,19 @@ def _enemy_picture(team):
     return {"kind": "enemy", "code": code, "skin": 0} if code else None
 
 
+def _force_picture(a, enemy):
+    """A force's picture: its first doll's (gun_in_ally's gun and skin), as the game draws it (Scarecrow's clone 3000601
+    is the doll Scarecrow_shadow; its enemy team 1486, only its battle stats, leads with a Honkai Gakuen chibi), else
+    its enemy team's."""
+    guns = a.get("guns") or _ints(missions._ally_teams().get(int(a["ally_team_id"]), {}).get("guns"))
+    for gid in guns:
+        row = missions._gun_in_ally().get(int(gid), {})
+        code = str(factory.guns().get(int(row.get("gun_id") or 0), {}).get("code") or "")
+        if code:
+            return {"kind": "gun", "code": code, "skin": int(row.get("skin") or 0)}
+    return _enemy_picture(enemy)
+
+
 def _vehicle(state, m, vid):
     v = next((u for u in _units(state.get("vehicle_with_user_info")) if str(u.get("id")) == str(vid)), {})
     rows = {int(r["id"]): r for r in stc.table("vehicle")}
@@ -170,7 +183,7 @@ def map_view():
     for iid, a in (m.get("allies") or {}).items():
         enemy = a.get("enemy", missions._ally_teams().get(a["ally_team_id"], {}).get("enemy_team_id"))
         forces.setdefault(int(a["spot"]), []).append({"force": int(a["ally_team_id"]), "side": "allied" if int(a["belong"]) == 1 else "other",
-                                                       "enemy_team": int(enemy or 0), "picture": _enemy_picture(enemy)})
+                                                       "enemy_team": int(enemy or 0), "picture": _force_picture(a, enemy)})
     nodes = []
     for r in missions._spots_by_mission().get(mid, []):
         sid = int(r["id"])

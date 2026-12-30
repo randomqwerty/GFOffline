@@ -1033,13 +1033,16 @@ def game_save(mod_name, d):
         return res
 
 
-LINE_KEYS = ("effects", "choices", "choice_style", "branch", "correct")
+LINE_KEYS = ("effects", "choices", "choice_style", "branch", "correct", "fixed_chars", "pieces", "sep")
 
 
 def _clean(d):
     """The stored form of a scene, checked against what the game has."""
     lines = []
     for n, l in enumerate(d.get("lines") or [], 1):
+        if isinstance(l, dict) and l.get("locked") is not None:
+            lines.append({"locked": str(l["locked"])})      # a line the game can't split, kept as written
+            continue
         stage = [{"code": str(s["code"]), "face": max(0, int(s.get("face") or 0)), "marks": list(s.get("marks") or [])}
                  for s in (l.get("stage") or []) if s and s.get("code")]
         for s in stage:
@@ -1055,7 +1058,7 @@ def _clean(d):
         speaking = int(l.get("speaking") if l.get("speaking") is not None else -1)
         shake = l.get("shake")
         line = {"stage": stage, "speaking": speaking if speaking in range(len(stage)) else -1,
-                "name": str(l.get("name") or "").strip(), "radio": bool(l.get("radio")),
+                "name": str(l.get("name") or ""), "radio": bool(l.get("radio")),
                 "shake": shake if isinstance(shake, str) and shake else bool(shake),
                 "background": bg, "music": music if music is None else str(music), "sound": snd,
                 "text": [r for r in l.get("text") or [] if isinstance(r, dict)]}
@@ -1110,7 +1113,7 @@ def from_text(text):
             continue
         problems += [f"Line {len(lines) + 1}: {p}" for p in ss.check_line(raw, bgs)]
         lines.append(ss.parse_line(raw, bgs))
-    return {"lines": lines, "problems": problems}
+    return {"lines": lines, "problems": problems + ss.stage_warnings({"lines": lines})}
 
 
 def export(d, how="text", notes=True):
@@ -1201,6 +1204,7 @@ def save(mod_name, kind, d):
         _sync_rows(mod_name, mod, scenes)
         w.save_mod(mod_name, mod)
         res = w.check_mod(mod_name)
+        res["problems"] = ss.stage_warnings(sc) + res["problems"]
         res["id"] = key
         return res
 

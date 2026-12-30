@@ -29,10 +29,10 @@ Reply formats (from the client's handlers):
   Dorm/giftToGun       {"gun_with_user_id", "gun_exp", "skin_add_favor"}
                              {"item_id", "gun_with_user_id", "num", "new"}  RequestGiveGiftToGun
 Battle damage is saved (missions.battle_finish), so repairs restore it. The highest life seen
-for a unit is kept in the save's "_max_life" (stripped from Index/index): the gun formula
-(factory.gun_life) covers dolls up to level 100, and Coalition units have no formula here.
-APPROXIMATION: repair costs and the enhancement exp of fodder are not in the client data; the
-client deducts its own repair cost, and fodder exp uses the tables below.
+for a unit is kept in the save's "_max_life" (stripped from Index/index): the formulas cover dolls up to level 100
+(factory.gun_life) and Coalition units (mods.sangvis_life).
+The client works out and deducts repair costs itself. APPROXIMATION: the enhancement exp of fodder is not in the
+client data; it uses the tables below.
 """
 import math
 import random
@@ -89,6 +89,10 @@ def max_life(state, kind, unit):
     if kind == "gun" and int(unit["gun_id"]) in guns():
         best = max(best, gun_life(int(unit["gun_id"]), min(100, int(unit.get("gun_level") or 1)),
                                   int(unit.get("number") or 1)))
+    if kind == "sangvis":
+        from . import mods
+        if int(unit.get("sangvis_id") or 0) in mods._sangvis():
+            best = max(best, mods.sangvis_life(int(unit["sangvis_id"]), unit))
     return best
 
 
@@ -242,7 +246,10 @@ def new_equip(state, equip_id, rng=random):
     eqs = state.setdefault("equip_with_user_info", {})
     row = {"id": _new_id(eqs), "user_id": str(state["user_info"].get("user_id", "")), "gun_with_user_id": "0",
            "equip_id": str(equip_id), "equip_exp": "0", "equip_level": "0"}
-    row.update({k: str(rng.randint(0, 10000)) for k in STAT_KEYS})     # calibration, per 10000
+    # calibration, per 10000, for the stats the equip has; the rest 0 (recorded: 86 battle drops, equip 5 with
+    # pow / hit / rate rolled and the others 0)
+    own = equips().get(int(equip_id), {})
+    row.update({k: str(rng.randint(0, 10000)) if str(own.get(k) or "").strip() else "0" for k in STAT_KEYS})
     row.update({"adjust_count": "0", "is_locked": "0", "last_adjust": "0"})
     return _put(state, "equip_with_user_info", row)
 
@@ -575,9 +582,14 @@ def retire_sangvis(state, body):
     return "1"
 
 
+def _fairy_skill(f):
+    row = next((r for r in stc.table("fairy") if str(r["id"]) == str(f.get("fairy_id"))), {})
+    return int(str(row.get("skill_id") or 0).split(",")[0] or 0)
+
+
 def fairy_skill_upgrade(state, body):
     """Like Gun/skillUpgrade; a timed one is finished by Gun/finishUpgrade (upgrade_act_info)."""
-    from .inventory import TRAINING_SECONDS_PER_LEVEL
+    from .inventory import train_seconds
     body = body or {}
     f = _find(state.get("fairy_with_user_info"), body.get("fairy_with_user_id") or 0)
     if f is None:
@@ -590,7 +602,8 @@ def fairy_skill_upgrade(state, body):
     acts = [a for a in state.get("upgrade_act_info") or [] if int(a["upgrade_slot"]) != slot]
     acts.append({"upgrade_slot": slot, "gun_with_user_id": 0, "sangvis_with_user_id": 0,
                  "fairy_with_user_id": str(f["id"]), "skill": 1, "to_level": to_level,
-                 "end_time": int(time.time()) + TRAINING_SECONDS_PER_LEVEL})
+                 "end_time": int(time.time()) + train_seconds(state, _fairy_skill(f), int(f.get("skill_lv") or 1) + 1,
+                                                              mission_first=True)})
     state["upgrade_act_info"] = acts
     return "1"
 

@@ -86,6 +86,7 @@ def team_gun(state, body):
         g = _gun(state, gid) if gid else None
         if g is not None:
             _join(state, g, team, loc)
+    _dolls_in(state, team)
     return "1"
 
 
@@ -117,6 +118,9 @@ def exchange_team(state, body):
     for f in _values(state.get("fairy_with_user_info") or {}):
         if str(f.get("team_id")) in swap:
             f["team_id"] = swap[str(f["team_id"])]
+    for t in _sangvis_teams(state):      # a Coalition echelon swaps too
+        if str(t.get("team_id")) in swap:
+            t["team_id"] = swap[str(t["team_id"])]
     return "1"
 
 
@@ -134,6 +138,7 @@ def quick_team(state, body):
         g = _gun(state, (e or {}).get("gun_with_user_id") or 0)
         if g is not None:
             _join(state, g, team, loc, int(e.get("position") or 0) or None)
+    _dolls_in(state, team)
     for eq in body.get("equips") or []:
         gun_equip(state, eq)
     return "1"
@@ -207,6 +212,24 @@ def _sangvis_team(state, team):
     return row
 
 
+def _dolls_in(state, team):
+    """Dolls now fill this echelon: it is no longer a Coalition one. The client sends only teamGun for that
+    switch, and a Coalition roster left under the echelon made it Coalition again at the next login (player report)."""
+    if any(str(g["team_id"]) == str(team) for g in _guns(state)):
+        state["sangvis_team_with_user_info"] = [t for t in _sangvis_teams(state) if str(t["team_id"]) != str(team)]
+
+
+def settle_echelons(state):
+    """An echelon number holding both dolls and Coalition units keeps the dolls (servers before 1.0.6 left the Coalition
+    roster when dolls were put in, and the client showed the old Coalition echelon at every login: player report; the other
+    way round the client empties the dolls first, so dolls are always the newer choice). Returns the echelons fixed."""
+    dolls = {str(g["team_id"]) for g in _guns(state)} - {"0"}
+    fixed = sorted((str(t["team_id"]) for t in _sangvis_teams(state) if str(t["team_id"]) in dolls), key=int)
+    if fixed:
+        state["sangvis_team_with_user_info"] = [t for t in _sangvis_teams(state) if str(t["team_id"]) not in fixed]
+    return fixed
+
+
 def team_sangvis(state, body):
     body = body or {}
     team = str(body.get("team_id") or 0)
@@ -224,7 +247,14 @@ def team_sangvis(state, body):
             for v in (other.get("info") or {}).values():
                 if str(v.get("sangvis_with_user_id")) in members:
                     v["sangvis_with_user_id"], v["position"] = "0", "0"
+    if not members:     # emptied: no Coalition echelon left under this number
+        state["sangvis_team_with_user_info"] = [t for t in _sangvis_teams(state) if str(t["team_id"]) != team]
+        return "1"
     _sangvis_team(state, team)["info"] = info
+    if members:     # a Coalition echelon holds no dolls (the client empties them first, teamGun all 0: ch13e, recorded)
+        for g in _guns(state):
+            if str(g["team_id"]) == team:
+                _leave_team(g)
     return "1"
 
 

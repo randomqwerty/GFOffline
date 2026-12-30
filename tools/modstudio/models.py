@@ -926,6 +926,20 @@ def building_row(design, base_row):
     return row
 
 
+# ---------------------------------------------------------------------------- battle environment skills
+
+def env_design(row, texts):
+    """A fight_environment_skill row: an effect on every battle of the maps that list it (mission.fight_environment_group).
+    Its battle skill group is cast by the player's side (the game's own: 706 Armor Loss, 716 The Damned)."""
+    return {"id": row["id"], "name": texts.get("name", ""), "desc": texts.get("desc", ""), "icon": row.get("code") or "",
+            "skill": int(row.get("skill_group") or 0), "shown": bool(row.get("if_display"))}
+
+
+def env_row(design, base_row):
+    return dict(base_row, id=int(design["id"]), code=str(design.get("icon") or base_row.get("code") or ""),
+                skill_group=str(int(design.get("skill") or 0) or ""), if_display=1 if design.get("shown", True) else 0)
+
+
 # ---------------------------------------------------------------------------- fairies
 
 FAIRY_STATS = {"pow": "Damage %", "hit": "Accuracy %", "dodge": "Evasion %", "armor": "Armor %",

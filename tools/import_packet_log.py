@@ -3,7 +3,9 @@
   python tools/import_packet_log.py <packet.log> [--force]
 
 The log is JSON objects back to back ({"timestamp","ID","URL","Request","Response"}, with
-decrypted Request/Response), as written by the gf_alarm packet logger.
+decrypted Request/Response), as written by the gf_alarm packet logger. Some it left encrypted (a request's
+outdatacode, a "#" response): read_log decrypts those with the session's sign (gfserver/crypto.py), from the
+log's own login reply, else from the login of another log read with it (SIGN_LOGS) that started that session.
 
 For every game endpoint (/<Module>/<action>) with a JSON response, the most complete
 (largest) response is anonymized and written to data/responses/<Module>/<action>.json,
@@ -24,6 +26,7 @@ Existing files are kept unless --force.
 import json
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +38,78 @@ CLEAR = {"/Friend/dormInfo": ["in_mydorm_list"], "/Index/home": ["index_getmaill
 
 
 def read_log(path):
+    out = _parse(path)
+    _decrypt(out, path)
+    return out
+
+
+def _signs(entries):
+    return [str(e["Response"]["sign"]) for e in entries if isinstance(e.get("Response"), dict) and "sign" in e["Response"]]
+
+
+def _plain(blob, signs):
+    """The JSON a request's outdatacode or a "#" response holds, or None."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from gfserver import crypto
+    for sign in signs:
+        for dec in (crypto.decode_gzip, crypto.decode) if blob.startswith("#") else (crypto.decode,):
+            try:
+                text = dec(blob, sign, check_expiry=False)
+            except Exception:       # a wrong key gives bytes that aren't gzip or utf-8
+                text = None
+            if text:
+                text = text.decode("utf-8", "replace") if isinstance(text, bytes) else text
+                try:
+                    return json.loads(text)
+                except ValueError:
+                    continue
+    return None
+
+
+def _decrypt(entries, path):
+    """Requests and responses the logger left encrypted, decrypted in place where a known sign opens them."""
+    todo = []
+    for e in entries:
+        req, resp = e.get("Request"), e.get("Response")
+        if isinstance(req, str) and "outdatacode=" in req:
+            m = re.search(r"outdatacode=([^&]+)", req)
+            todo.append((e, "Request", urllib.parse.unquote(m.group(1))))
+        if isinstance(resp, str) and resp.strip().startswith("#"):
+            todo.append((e, "Response", resp.strip()))
+    if not todo:
+        return
+    signs, others = _signs(entries), None
+    for e, key, blob in todo:
+        got = _plain(blob, signs)
+        if got is None:
+            if others is None:      # the session began in another log read with this one
+                others = [s for s in _other_signs(path) if s not in signs]
+            got = _plain(blob, others)
+            if got is not None:
+                signs = signs + others
+        if got is not None:
+            e[key] = got
+
+
+SIGN_LOGS = []      # the other logs read in this run (tools/import_maps.py sets it): their logins' signs
+_LOG_SIGNS = {}
+
+
+def _other_signs(path):
+    """The signs of SIGN_LOGS but path (each log read once)."""
+    out = []
+    for f in SIGN_LOGS:
+        f = Path(f).resolve()
+        if f == Path(path).resolve():
+            continue
+        if f not in _LOG_SIGNS:
+            _LOG_SIGNS[f] = _signs(_parse(f)) if f.is_file() else []
+        out += [s for s in _LOG_SIGNS[f] if s not in out]
+    return out
+
+
+def _parse(path):
     raw = Path(path).read_bytes().decode("utf-8", "replace")
     dec, i, out = json.JSONDecoder(), 0, []
     while i < len(raw):

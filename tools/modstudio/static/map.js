@@ -3,7 +3,8 @@
 
 const SPOT_TYPES = { 1: "Command Post (HQ)", 2: "Node", 3: "Heliport", 7: "Heavy heliport", 5: "Supply point",
                      6: "Rally point", 8: "Repair point" };
-const BELONGS = { 1: "Griffin", 2: "Enemy", 3: "Neutral", 0: "Other" };
+const BELONGS = { 1: "Griffin", 2: "Enemy", 3: "Neutral", 0: "Other", 99: "Hidden (shown later)", 100: "Out of play (shown later)" };
+const isHidden = (s) => [99, 100].includes(Number(s.belong));
 // whose side an allied force fights on (gfserver/missions.py: 1 friendly, 2 enemy, 0 third party)
 const FORCE_SIDES = { 1: "With you (Griffin)", 2: "With the enemy", 0: "Third party (fights everyone)" };
 
@@ -29,6 +30,9 @@ const MAP_CODES = { 1: "village", 2: "road", 4: "forest", 5: "city", 6: "snowlan
 const GOALS = [[2, "Capture the enemy Command Post (or the win nodes)"], [1, "Reach the win nodes"],
                [3, "Destroy every enemy, or take the Command Post"], [4, "Destroy the boss team"], [11, "Survive a number of turns"],
                [7, "Rescue hostages"], [5, "Score points until the turn limit (ranking map)"]];
+// spot.access_type "<1 only | 0 not>|<unit codes>;;;", as the game's maps have it: 11480 "1|10" (Mobile Armor only),
+// 560007 "0|304,305,10" (no Mobile Armor, nor allied forces with vehicles); codes: 10 vehicles, 304 / 305 allied ones
+const NODE_ACCESS = { "": "Any unit", "1|10;;;": "Mobile Armor only", "0|304,305,10;;;": "No Mobile Armor" };
 const SCORE_SPOTS = { 1: "Command Post", 2: "Node", 3: "Heliport", 7: "Heavy heliport", 5: "Supply point", 6: "Rally point" };
 
 const NS = "http://www.w3.org/2000/svg";
@@ -37,6 +41,7 @@ const ids = (v) => String(v ?? "").split(",").map(s => s.trim()).filter(s => /^\
 
 window.mapEditor = function (e) {
   S.mapTab ||= "settings";
+  if (S.mapTab === "hidden" || S.mapTab === "events") { S.layoutSide = S.mapTab; S.mapTab = "layout"; }
   if (!e._free) { e._free = []; api("free/spot?n=300").then(list => { e._free = list; }); }
   const tabs = h("div", { class: "tabs" }, [["settings", "Settings"], ["layout", "Layout"], ["spawns", "Enemy spawns"], ["order", "Enemy move order"]]
     .map(([k, label]) => h("button", { class: S.mapTab === k ? "on" : "", onclick: () => { S.mapTab = k; renderEditor(); } }, label)));
@@ -87,18 +92,31 @@ function settingsTab(e) {
   const icons = { "": "Automatic (the boss's own, else a question mark)" };
   (S.L.mission_icons || []).forEach(n => { icons[n] = n; });
   wrap.append(card("Mission list icon", h("div", { class: "fields" },
-    picked.has(4) ? null : field("Boss team", teamSlot(e, "boss_team"), "The icon needs a boss team. Its leader decides the picture, so maps with the same leader share one icon."),
+    picked.has(4) ? null : field("Boss team", teamSlot(e, "boss_team"), "Its leader decides the picture, so maps with the same leader share one icon. Left empty, Build mods picks one of the map's enemy teams, a boss first."),
     field("Icon", selectInput(e, "icon", icons, { text: true }), "The picture on this map's button in the mission list. A leader that already has its own icon keeps it."))));
+
+  if (!e.in_base) wrap.append(clearRewardCard(e));
 
   wrap.append(card("Defeat", h("div", { class: "fields" },
     field("Turn limit", numberInput(e, "turn_limit", { min: 0 }), "0 = no limit. The map is also lost when no echelon is left or every Griffin Command Post falls."))));
 
   const lim = e.limits;
+  // the game's limit_sangvis / limit_squad / limit_vehicle: -1 none allowed, 0 any number, N up to N
+  // (recorded: no HOC or vehicle came onto any of 955 map starts at -1; Crimson Twins' vehicle maps are 0)
+  const limitInput = (obj, key) => {
+    const n = h("input", { type: "number", min: 1, step: 1 });
+    const how = h("select", {}, h("option", { value: "-1" }, "Not allowed"), h("option", { value: "0" }, "Any number"), h("option", { value: "n" }, "Up to"));
+    const show = () => { how.value = obj[key] < 0 ? "-1" : obj[key] === 0 ? "0" : "n"; n.value = obj[key] > 0 ? obj[key] : 1; n.style.display = obj[key] > 0 ? "" : "none"; };
+    how.addEventListener("change", () => { obj[key] = how.value === "n" ? Math.max(1, parseInt(n.value, 10) || 1) : parseInt(how.value, 10); show(); dirty(); });
+    n.addEventListener("input", () => { obj[key] = Math.max(1, parseInt(n.value, 10) || 1); dirty(); });
+    show();
+    return h("span", {}, how, " ", n);
+  };
   wrap.append(card("Deployment limits", h("div", { class: "fields" },
     field("T-Doll echelons", numberInput(lim, "echelons", { min: 0 }), "0 = no limit."),
-    field("Coalition echelons", numberInput(lim, "coalition", { min: -1 }), "-1 = no limit, 0 = none."),
-    field("HOC teams", numberInput(lim, "hoc", { min: -1 }), "-1 = no limit, 0 = none."),
-    field("Vehicle teams", numberInput(lim, "vehicles", { min: -1 }), "-1 = no limit, 0 = none."),
+    field("Coalition echelons", limitInput(lim, "coalition")),
+    field("HOC teams", limitInput(lim, "hoc")),
+    field("Vehicle teams", limitInput(lim, "vehicles"), "Armored units such as the Armored Assault vehicles."),
     field("Friend support echelons", numberInput(lim, "support", { min: 0 })))));
 
   wrap.append(battlefieldCard(e));
@@ -186,6 +204,15 @@ function scoreCard(e, goals) {
       pts("ma_repair", "Vehicle repaired")),
     h("h4", {}, "Points at the end, for each node held"),
     h("div", { class: "fields" }, ...spotRows),
+    h("h4", {}, "Supply line"),
+    (() => {
+      const o = { v: (sc.line || []).join(", ") };
+      return h("div", { class: "fields" },
+        field("Points for each turn it stands", textInput(o, "v", { placeholder: "e.g. 5000, 15000, 30000", onChange: () => {
+          sc.line = o.v.split(/[ ,]+/).map(Number).filter(n => n > 0); } }),
+          "Paid at the start of each of your turns the line has stood through the enemy turn: the first number the first time, the next the second and so on; nothing after the last. A broken line starts again. Empty: 5000, 15000, 30000, 50000, 70000, 90000."),
+        h("p", { class: "muted small" }, "With more than one supply flag on the map, every flag joined to a Command Post is a line of its own, paying its own points and counting its own turns. A flag that moves keeps its line's count if its new node is joined by the next turn."));
+    })(),
     h("h4", {}, "Points for map mechanics"),
     pointsList(sc, "skills", "map_skill", "Each use of a map skill", "Map skills come from nodes, buildings and items on the map (a bridge blown up, a radar taken)."),
     pointsList(sc, "buffs", "map_effect", "Each map effect still on the map at the end"),
@@ -231,9 +258,20 @@ function alliesList(sc) {
   return field("Each allied force still alive at the end", box);
 }
 
+/** An enemy team's CE as the game shows it (its fixed value, else the one worked out from its members), red when
+ * above the map's recommended CE. */
+async function teamCe(id) {
+  const t = (await catalog("team")).find(r => String(r.id) === String(id));
+  if (!t) return null;
+  const v = t.fixed_ce || t.ce, rec = Number((S.ent && S.ent.difficulty) || 0);
+  return h("span", { class: "small", style: rec && v > rec ? "color: var(--enemy)" : "", title: t.fixed_ce ? `Fixed CE; from its members: ${t.ce.toLocaleString()}` : "Worked out from its members" },
+    ` CE ${v.toLocaleString()}${t.fixed_ce ? " (fixed)" : ""}`);
+}
+
 function teamSlot(obj, key) {
   const name = h("span", { class: "ref" });
-  const show = async () => { const id = obj[key]; if (!id) { name.textContent = "none"; return; } const n = await lookupNames("team", [id]); name.textContent = `${n[id] || ""} · team ${id}`; };
+  const show = async () => { const id = obj[key]; if (!id) { name.textContent = "none"; return; } const n = await lookupNames("team", [id]);
+    name.replaceChildren(`${n[id] || ""} · team ${id}`); const ce = await teamCe(id); if (ce && obj[key] === id) name.append(ce); };
   show();
   return h("div", { class: "row" }, name,
     h("button", { class: "small", onclick: async () => { const id = await pickDialog("team", "Pick an enemy team"); if (id !== null) { obj[key] = Number(id); dirty(); show(); } } }, "Pick…"),
@@ -279,14 +317,34 @@ function toggleLink(e, a, b, twoWay) {
   dirty();
 }
 
-function frameBox(e) {
-  const m = String(e.frame || "").split(";")[0].match(/^(\d+),(\d+)\|(-?\d+),(-?\d+)\|(-?\d+),(-?\d+)$/);
-  return m ? { x0: +m[5] - m[3] / 2, x1: +m[5] + m[3] / 2, y0: +m[6] - m[4] / 2, y1: +m[6] + m[4] / 2 } : null;
+// ---- layers: a node's map_num; each layer has its own part of map_information (e.frame) and map_res_name
+// (e.background), ";"-separated. The game shows one layer at a time; the player can switch to a layer once they
+// hold a node or have a unit on it (DeploymentUIController.CheckLayer), and units cross by portals or links.
+const layerOf = (s) => Number(s.map_num) || 0;
+const layerCount = (e) => Math.max(String(e.frame || "").split(";").length, String(e.background || "").split(";").length,
+  ...e.spots.map(s => layerOf(s) + 1), 1);
+const curLayer = (e) => Math.min(Number(e._layer) || 0, layerCount(e) - 1);
+const onLayer = (e) => e.spots.filter(s => layerOf(s) === curLayer(e));
+const frameLayer = (e) => String(e.frame || "").split(";")[curLayer(e)] || "";
+/** This layer's background name (the last one given when the list is shorter: the game repeats it). */
+const layerBg = (e) => { const b = String(e.background || "").split(";"); return b[Math.min(curLayer(e), b.length - 1)] || ""; };
+function setLayerBg(e, key) {
+  const b = String(e.background || "").split(";"), n = layerCount(e);
+  while (b.length < n) b.push(b[b.length - 1] || "");
+  b[curLayer(e)] = key;
+  e.background = b.join(";");
 }
 
-/** The first layer of map_information as numbers: picture size, visible size, offset (the visible area's centre). */
+function frameBox(e) {
+  const m = frameLayer(e).match(/^(\d+),(\d+)\|(-?\d+),(-?\d+)\|(-?\d+),(-?\d+)$/);
+  // some game maps store a negative visible size (e.g. -3373): the box is the same either way
+  const w = Math.abs(m ? +m[3] : 0), h = Math.abs(m ? +m[4] : 0);
+  return m ? { x0: +m[5] - w / 2, x1: +m[5] + w / 2, y0: +m[6] - h / 2, y1: +m[6] + h / 2 } : null;
+}
+
+/** This layer's map_information as numbers: picture size, visible size, offset (the visible area's centre). */
 function frameParts(e) {
-  const n = String(e.frame || "").split(";")[0].split("|").map(p => p.split(",").map(Number));
+  const n = frameLayer(e).split("|").map(p => p.split(",").map(Number));
   const ok = (a) => Array.isArray(a) && a.length === 2 && a.every(Number.isFinite);
   const area = ok(n[0]) ? n[0] : null;
   return { area, view: ok(n[1]) ? n[1] : area, off: ok(n[2]) ? n[2] : [0, 0] };
@@ -297,15 +355,17 @@ function setFrame(e, f) {
   const r = (a) => a.map(Math.round).join(",");
   const area = f.area || f.view;
   if (!area) return;
-  layers[0] = [r(area), r(f.view || area), r(f.off || [0, 0])].join("|");
+  while (layers.length < layerCount(e)) layers.push(layers[layers.length - 1]);
+  layers[curLayer(e)] = [r(area), r(f.view || area), r(f.off || [0, 0])].join("|");
   e.frame = layers.join(";");
   dirty();
 }
 
 /** Visible area around all nodes, with room for a node and its units at the edges. */
 function nodesFrame(e) {
-  if (!e.spots.length) return null;
-  const xs = e.spots.map(s => s.coordinator_x), ys = e.spots.map(s => s.coordinator_y), m = 300;
+  const sp = onLayer(e);
+  if (!sp.length) return null;
+  const xs = sp.map(s => s.coordinator_x), ys = sp.map(s => s.coordinator_y), m = 300;
   const x0 = Math.min(...xs) - m, x1 = Math.max(...xs) + m, y0 = Math.min(...ys) - m, y1 = Math.max(...ys) + m;
   return { view: [x1 - x0, y1 - y0], off: [(x0 + x1) / 2, (y0 + y1) / 2] };
 }
@@ -336,7 +396,7 @@ function pictureCard(e, redraw) {
 
 function fitBox(e) {
   let b = frameBox(e);
-  for (const s of e.spots) {
+  for (const s of onLayer(e)) {
     if (!b) b = { x0: s.coordinator_x, x1: s.coordinator_x, y0: s.coordinator_y, y1: s.coordinator_y };
     b = { x0: Math.min(b.x0, s.coordinator_x - 150), x1: Math.max(b.x1, s.coordinator_x + 150),
           y0: Math.min(b.y0, s.coordinator_y - 150), y1: Math.max(b.y1, s.coordinator_y + 150) };
@@ -398,6 +458,7 @@ function crowded(e) {
   const out = [];
   for (let i = 0; i < e.spots.length; i++) for (let j = i + 1; j < e.spots.length; j++) {
     const a = e.spots[i], b = e.spots[j];
+    if (layerOf(a) !== layerOf(b)) continue;
     if (Math.hypot(a.coordinator_x - b.coordinator_x, a.coordinator_y - b.coordinator_y) < NODE_GAP) out.push([a, b]);
   }
   return out;
@@ -405,8 +466,9 @@ function crowded(e) {
 
 /** The move (dx, dy) nearest the wanted one, on the grid, that keeps the moved nodes NODE_GAP from all others. */
 function freeMove(e, moving, dx, dy) {
-  const still = e.spots.filter(s => !moving.has(String(s.id)));
   const at = [...moving].map(id => spotById(e, id)).filter(Boolean);
+  const layer = at.length ? layerOf(at[0]) : curLayer(e);
+  const still = e.spots.filter(s => !moving.has(String(s.id)) && layerOf(s) === layer);
   const ok = (mx, my) => at.every(m => still.every(o => Math.hypot(m.coordinator_x + mx - o.coordinator_x, m.coordinator_y + my - o.coordinator_y) >= NODE_GAP));
   if (!S.mapApart || ok(dx, dy)) return [dx, dy];
   const step = S.mapGrid || 50;
@@ -427,13 +489,14 @@ function spreadOut(e) {
   let near = Infinity;
   for (let i = 0; i < e.spots.length; i++) for (let j = i + 1; j < e.spots.length; j++) {
     const a = e.spots[i], b = e.spots[j];
+    if (layerOf(a) !== layerOf(b)) continue;
     const d = Math.hypot(a.coordinator_x - b.coordinator_x, a.coordinator_y - b.coordinator_y);
     if (d > 0) near = Math.min(near, d);
   }
   if (!isFinite(near) || near >= NODE_GAP) return toast("No nodes overlap");
   // in steps of 0.05, until the layout on the grid keeps every pair apart
   const g = S.mapGrid || 1;
-  const fits = (f) => e.spots.every((a, i) => e.spots.every((b, j) => j <= i || (a.coordinator_x === b.coordinator_x && a.coordinator_y === b.coordinator_y)
+  const fits = (f) => e.spots.every((a, i) => e.spots.every((b, j) => j <= i || layerOf(a) !== layerOf(b) || (a.coordinator_x === b.coordinator_x && a.coordinator_y === b.coordinator_y)
     || Math.hypot(Math.round(a.coordinator_x * f / g) * g - Math.round(b.coordinator_x * f / g) * g,
                   Math.round(a.coordinator_y * f / g) * g - Math.round(b.coordinator_y * f / g) * g) >= NODE_GAP));
   let f = Math.ceil(NODE_GAP / near * 20) / 20;
@@ -455,7 +518,7 @@ function spreadOut(e) {
 
 /** Snap the picked nodes to the grid, keeping them where they are as closely as possible. */
 function alignNodes(e) {
-  const pick = (S.mapMulti || []).length ? S.mapMulti : S.mapSel ? [String(S.mapSel)] : e.spots.map(sp => String(sp.id));
+  const pick = (S.mapMulti || []).length ? S.mapMulti : S.mapSel ? [String(S.mapSel)] : onLayer(e).map(sp => String(sp.id));
   if (!S.mapGrid) return toast("Pick a grid size first");
   pushUndo(e);
   for (const id of pick) { const sp = spotById(e, id); if (sp) { sp.coordinator_x = snap(sp.coordinator_x); sp.coordinator_y = snap(sp.coordinator_y); } }
@@ -481,7 +544,7 @@ function layoutTab(e) {
     if (at) { v.cx = at[0] + (v.cx - at[0]) * r; v.cy = at[1] + (v.cy - at[1]) * r; }
     v.w = w; draw();
   };
-  const tools = h("div", { class: "map-tools" },
+  const tools = h("div", { class: "map-tools" }, layerTools(e),
     [["move", "Move / select"], ["link2", "Link (two-way)"], ["link1", "Link (one-way)"], ["add", "Add node"], ["del", "Delete node"], ["frame", "Visible area"]]
       .map(([k, label]) => h("button", { class: "small" + (S.mapTool === k ? " on" : ""), onclick: () => { S.mapTool = k; S.linkFrom = null; renderEditor(); } }, label)),
     h("span", { class: "spacer" }),
@@ -493,8 +556,8 @@ function layoutTab(e) {
       sel.value = String(S.mapGrid); sel.addEventListener("change", () => { S.mapGrid = Number(sel.value); draw(); }); return sel; })(),
     h("button", { class: "small", title: "Put the picked nodes (or all, with none picked) on the grid", onclick: () => alignNodes(e) }, "Align"),
     h("label", { class: "check small" }, (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapPics; cb.addEventListener("change", () => { S.mapPics = cb.checked; draw(); }); return cb; })(), " Pictures"),
-    h("label", { class: "check small", title: e.background ? "The map's background under the nodes, stretched to the picture size (Visible area's first pair) and centred as the game draws it" : "Pick a background under Map picture (right) first" },
-      (() => { const cb = h("input", { type: "checkbox", disabled: !e.background }); cb.checked = S.mapBg; cb.addEventListener("change", () => { S.mapBg = cb.checked; draw(); }); return cb; })(), " Background"),
+    h("label", { class: "check small", title: layerBg(e) ? "The map's background under the nodes, stretched to the picture size (Visible area's first pair) and centred as the game draws it" : "Pick a background under Map picture (right) first" },
+      (() => { const cb = h("input", { type: "checkbox", disabled: !layerBg(e) }); cb.checked = S.mapBg; cb.addEventListener("change", () => { S.mapBg = cb.checked; draw(); }); return cb; })(), " Background"),
     h("label", { class: "check small", title: "The game's own node pictures, coloured by side, instead of plain shapes" },
       (() => { const cb = h("input", { type: "checkbox" }); cb.checked = S.mapSpots; cb.addEventListener("change", () => { S.mapSpots = cb.checked; draw(); }); return cb; })(), " Game nodes"),
     h("label", { class: "check small", title: "Nodes at the size they have in game, whatever the zoom" },
@@ -505,14 +568,17 @@ function layoutTab(e) {
     h("button", { class: "small", title: "Zoom in", onclick: () => zoom(1 / 1.3) }, "+"),
     h("button", { class: "small", title: "Zoom out", onclick: () => zoom(1.3) }, "−"),
     h("button", { class: "small", title: "Fit the whole map", onclick: () => { e._view = null; renderEditor(); } }, "Fit"));
-  const hint = h("div", { class: "muted small", style: "padding:0 8px 6px" }, {
+  const hint = S.mapPick ? h("div", { class: "small", style: "padding:0 8px 6px;color:var(--third)" },
+    `Picking nodes for "${S.mapPick.label}": click nodes on the map to add or take them out (ringed)${layerCount(e) > 1 ? "; switch layers above to pick on another" : ""}. `,
+    h("button", { class: "small", onclick: () => { S.mapPick = null; renderEditor(); } }, "Done picking"))
+    : h("div", { class: "muted small", style: "padding:0 8px 6px" }, {
     move: "Drag nodes to move them (they snap to the grid when let go, and with Keep nodes apart, off other nodes), drag empty space or right-drag anywhere to pan, scroll to zoom at the cursor. Click a node to edit it or type its position; shift-click to pick several (to copy or move them together). Nodes that overlap in game get a red ring.",
     link2: "Click two nodes to link or unlink them.", link1: "Click the node units leave from, then the one they can reach.",
     add: "Click an empty spot to add a node.", del: "Click a node to remove it.",
     frame: "Drag a box over the part of the map the player can scroll over (the dashed box)." }[S.mapTool]);
   const legend = h("div", { class: "legend" }, h("span", { style: "color:var(--griffin)" }, "Griffin"), h("span", { style: "color:var(--enemy)" }, "Enemy"),
     h("span", { style: "color:var(--neutral)" }, "Neutral"), h("span", { style: "color:var(--third)" }, "win node (ring)"),
-    h("span", { class: "muted" }, "■ HQ  ◆ heliport  ● node  · red dot = enemy team · blue dot = allied force · ⌂ = building · ✚ = hostage · ↻ = spawn point · dashed = one-way"));
+    h("span", { class: "muted" }, "■ HQ  ◆ heliport  ● node  · red dot = enemy team · blue dot = allied force · ⌂ = building · ✚ = hostage · A / ⊘ = Mobile Armor only / none · ↻ = spawn point · arrows = one-way · purple = portal (⇲ to another layer)"));
   const where = h("span", { class: "muted small" });
   // one redraw per frame while dragging, panning or zooming
   let queued = false;
@@ -526,6 +592,13 @@ function layoutTab(e) {
     if (ev.button === 2) { pan = { x: ev.clientX, y: ev.clientY, cx: e._view.cx, cy: e._view.cy }; svg.setPointerCapture(ev.pointerId); return; }
     const id = ev.target.closest("[data-spot]")?.dataset.spot;
     const tool = S.mapTool;
+    if (S.mapPick && id) {
+      // picking nodes for a list in the side panel (hidden areas, events, supply flags)
+      const p = S.mapPick, list = (p.obj[p.key] ||= []).map(Number), n = Number(id), at = list.indexOf(n);
+      if (at >= 0) list.splice(at, 1); else if (p.allow(spotById(e, id))) list.push(n);
+      p.obj[p.key] = list; dirty(); p.onChange && p.onChange(); draw(); renderPanel();
+      return;
+    }
     if (tool === "frame") { box = toXY(ev).map(snap); svg.setPointerCapture(ev.pointerId); return; }
     if (tool === "add" && !id) {
       pushUndo(e);
@@ -538,7 +611,8 @@ function layoutTab(e) {
         e.spots.pop(); x += mx; y += my;
       }
       e.spots.push({ id: nid, mission_id: e.id, type: 2, belong: 3, coordinator_x: x, coordinator_y: y, route: "", map_route: "",
-                     curve_control: "", map_type: 2, map_code: "road", random_get: "0", durability: "0", enemy_team_id: 0, win: false });
+                     curve_control: "", map_type: 2, map_code: "road", random_get: "0", durability: "0", enemy_team_id: 0, win: false,
+                     map_num: curLayer(e) });
       S.mapSel = nid; dirty(); renderEditor();
       return;
     }
@@ -621,7 +695,12 @@ function layoutTab(e) {
     if (box) { box = null; renderPanel(); }
     drag = null; pan = null;
   });
-  const renderPanel = () => panel.replaceChildren(nodePanel(e, draw), pictureCard(e, draw));
+  S.layoutSide ||= "node";
+  const sides = h("div", { class: "tabs" }, [["node", "Nodes"], ["hidden", "Hidden nodes"], ["events", "Events"], ["flags", "Initial Supply Lines"]]
+    .map(([k, label]) => h("button", { class: S.layoutSide === k ? "on" : "", onclick: () => { S.layoutSide = k; S.mapPick = null; renderEditor(); } }, label)));
+  const renderPanel = () => panel.replaceChildren(sides, ...({
+    node: () => [nodePanel(e, draw), pictureCard(e, draw)], hidden: () => [hiddenTab(e)],
+    events: () => [eventsTab(e)], flags: () => [supplyFlagsCard(e)] }[S.layoutSide] || (() => []))());
   // an edit in the node panel can be undone too
   panel.addEventListener("pointerdown", () => pushUndo(e), true);
   panel.addEventListener("keydown", () => pushUndo(e), true);
@@ -659,13 +738,13 @@ function drawMap(e, svg) {
     }
     svg.append(defs);
   }
-  const area = S.mapBg && e.background ? frameArea(e) : null;
+  const area = S.mapBg && layerBg(e) ? frameArea(e) : null;
   if (area) {
     // the game's "map" image: sized to the picture size, centred on 0,0; mirrored copies past its edges, shown
     // in full as in game; only what lies outside the visible area is dimmed
     const [W, H] = area, id = svg.dataset.bg ||= "map-bg-" + Math.random().toString(36).slice(2);
     const g = sv("g", { "pointer-events": "none" });
-    g.append(sv("image", { id, href: mapPicUrl(e.background), x: -W / 2, y: -H / 2, width: W, height: H, preserveAspectRatio: "none" }));
+    g.append(sv("image", { id, href: mapPicUrl(layerBg(e)), x: -W / 2, y: -H / 2, width: W, height: H, preserveAspectRatio: "none" }));
     for (const i of [-1, 0, 1]) for (const j of [-1, 0, 1])
       if (i || j) g.append(sv("use", { href: "#" + id, transform: `matrix(${i ? -1 : 1} 0 0 ${j ? -1 : 1} ${i * W} ${j * H})` }));
     const vb = frameBox(e);
@@ -697,40 +776,64 @@ function drawMap(e, svg) {
   const fb = frameBox(e);
   if (fb) svg.append(sv("rect", { x: fb.x0, y: -fb.y1, width: fb.x1 - fb.x0, height: fb.y1 - fb.y0, fill: "none",
                                   stroke: "currentColor", "stroke-opacity": .25, "stroke-dasharray": `${20 * k} ${14 * k}`, "stroke-width": 4 * k }));
-  const done = new Set();
-  for (const s of e.spots) {
+  // links as the game draws them (DeploymentPathController; gflmaps' colours): two-way a solid light grey line,
+  // one-way groups of three chevrons pointing the way it goes, grey to or from a hidden node; over the background,
+  // with a dark shadow under them (the game's shadows) so they show on any map picture
+  const done = new Set(), links = sv("g", { "pointer-events": "none", "stroke-linecap": "butt" });
+  const lw = Math.max(30, 16 * k), shadow = { stroke: "#000", "stroke-opacity": .55 };
+  const here = onLayer(e);
+  for (const s of here) {
     for (const t of ids(s.route)) {
       const o = spotById(e, t);
-      if (!o) continue;
+      if (!o || layerOf(o) !== layerOf(s)) continue;     // a link to another layer: listed on the node
       const key = [s.id, o.id].sort().join("-");
       const twoWay = ids(o.route).includes(String(s.id));
       if (twoWay && done.has(key)) continue;
       done.add(key);
       const cv = (curves(s)[String(o.id)] || "0,0").split(",").map(Number);
       const curved = cv.length === 2 && (cv[0] || cv[1]);
-      const line = sv("path", { d: curved ? `M${s.coordinator_x},${-s.coordinator_y} Q${cv[0]},${-cv[1]} ${o.coordinator_x},${-o.coordinator_y}`
-                                          : `M${s.coordinator_x},${-s.coordinator_y} L${o.coordinator_x},${-o.coordinator_y}`,
-                                fill: "none", stroke: "currentColor", "stroke-opacity": .45, "stroke-width": 9 * k });
-      if (!twoWay) {
-        line.setAttribute("stroke-dasharray", `${26 * k} ${16 * k}`);
-        const ax = s.coordinator_x + (o.coordinator_x - s.coordinator_x) * .7, ay = s.coordinator_y + (o.coordinator_y - s.coordinator_y) * .7;
-        const ang = Math.atan2(-(o.coordinator_y - s.coordinator_y), o.coordinator_x - s.coordinator_x);
-        const p = (d, a) => `${ax + d * Math.cos(ang + a)},${-ay + d * Math.sin(ang + a)}`;
-        svg.append(sv("polygon", { points: `${p(30 * k, 0)} ${p(30 * k, 2.5)} ${p(30 * k, -2.5)}`, fill: "currentColor", "fill-opacity": .6 }));
+      const [x0, y0, x2, y2] = [s.coordinator_x, -s.coordinator_y, o.coordinator_x, -o.coordinator_y].map(Number);
+      const col = isHidden(s) || isHidden(o) ? "#898989" : "#cecece";
+      if (twoWay) {
+        const d = curved ? `M${x0},${y0} Q${cv[0]},${-cv[1]} ${x2},${y2}` : `M${x0},${y0} L${x2},${y2}`;
+        links.append(sv("path", { d, fill: "none", ...shadow, "stroke-width": lw + 14 * k }));
+        links.append(sv("path", { d, fill: "none", stroke: col, "stroke-width": lw }));
+        continue;
       }
-      svg.prepend(line);
+      // point and direction along the link at t (straight or the curve's quadratic)
+      const at = (u) => curved
+        ? [(1 - u) ** 2 * x0 + 2 * (1 - u) * u * cv[0] + u * u * x2, (1 - u) ** 2 * y0 + 2 * (1 - u) * u * -cv[1] + u * u * y2]
+        : [x0 + (x2 - x0) * u, y0 + (y2 - y0) * u];
+      // chevrons between the two nodes' pictures, in groups of three (the game's), centred on the free stretch
+      const len = Math.hypot(x2 - x0, y2 - y0), step = Math.max(40, 20 * k), head = step, cw = lw * .8;
+      const gap = Math.min(len * .3, 110), free = len - 2 * gap;
+      const n = Math.max(3, Math.floor(free / step)), from = (gap + (free - (n - 1) * step) / 2) / len, arrows = [];
+      for (let i = 0; i < n; i++) {
+        if (i % 4 === 3) continue;
+        const u = from + i * step / len, [ax, ay] = at(u), [bx, by] = at(Math.min(1, u + .01));
+        const ang = Math.atan2(by - ay, bx - ax) + Math.PI;
+        arrows.push(`M${ax + head * Math.cos(ang + Math.PI / 4)},${ay + head * Math.sin(ang + Math.PI / 4)} L${ax},${ay} ` +
+                    `L${ax + head * Math.cos(ang - Math.PI / 4)},${ay + head * Math.sin(ang - Math.PI / 4)}`);
+      }
+      const d = arrows.join(" ");
+      links.append(sv("path", { d, fill: "none", ...shadow, "stroke-width": cw + 10 * k, "stroke-linejoin": "miter" }));
+      links.append(sv("path", { d, fill: "none", stroke: col, "stroke-width": cw, "stroke-linejoin": "miter" }));
     }
   }
+  svg.append(links);
+  drawPortals(e, svg, here, k);
   const color = { 1: "var(--griffin)", 2: "var(--enemy)", 3: "var(--neutral)" };
-  for (const pair of crowded(e)) for (const s of pair)
+  for (const pair of crowded(e)) for (const s of pair) if (layerOf(s) === curLayer(e))
     svg.append(sv("circle", { cx: s.coordinator_x, cy: -s.coordinator_y, r: NODE_GAP / 2, fill: "none", stroke: "var(--enemy)",
                               "stroke-width": 8 * k, "stroke-dasharray": `${18 * k} ${12 * k}`, "pointer-events": "none" }));
   const zk = k;
-  for (const s of e.spots) {
+  for (const s of here) {
     const k = S.mapGame ? NODE_R / 46 : zk;           // in-game node size: a node's size on the map
     const g = sv("g", { "data-spot": s.id, style: "cursor:pointer" });
     const x = s.coordinator_x, y = -s.coordinator_y, c = color[s.belong] || "var(--muted)";
     const sel = String(S.mapSel) === String(s.id) || String(S.linkFrom) === String(s.id) || (S.mapMulti || []).includes(String(s.id));
+    if (S.mapPick && (S.mapPick.obj[S.mapPick.key] || []).map(String).includes(String(s.id)))
+      g.append(sv("circle", { cx: x, cy: y, r: 92 * k, fill: "none", stroke: "var(--third)", "stroke-width": 16 * k, "stroke-dasharray": `${22 * k} ${12 * k}` }));
     if (s.win) g.append(sv("circle", { cx: x, cy: y, r: 74 * k, fill: "none", stroke: "var(--third)", "stroke-width": 12 * k }));
     let shape;
     if (s.type === 1) shape = sv("rect", { x: x - 52 * k, y: y - 52 * k, width: 104 * k, height: 104 * k, rx: 10 * k });
@@ -744,8 +847,9 @@ function drawMap(e, svg) {
       shape.setAttribute("fill-opacity", 0);                  // still there to click; outlined when picked
       if (!sel) shape.setAttribute("stroke-opacity", 0);
       g.append(sv("image", { href: `/api/spot-picture?kind=${kind}`, x: x - side / 2, y: y - side / 2, width: side, height: side,
-        filter: `url(#spot-tint-${BELONGS[s.belong] ? s.belong : 0})`, "pointer-events": "none", onerror: "this.remove()" }));
+        filter: `url(#spot-tint-${[1, 2, 3].includes(Number(s.belong)) ? s.belong : 0})`, "pointer-events": "none", onerror: "this.remove()" }));
     }
+    if (isHidden(s)) { g.setAttribute("opacity", 0.45); shape.setAttribute("stroke-dasharray", `${14 * k} ${10 * k}`); }
     g.append(shape);
     const letter = S.mapSpots ? "" : { 1: "HQ", 3: "H", 7: "HH", 5: "S", 6: "R", 8: "+" }[s.type] || (String(s.random_get) === "1" ? "?" : "");
     if (letter) { const t = sv("text", { x, y: y + 16 * k, "text-anchor": "middle", "font-size": 44 * k, fill: "#fff", "pointer-events": "none", "font-weight": 700 }); t.textContent = letter; g.append(t); }
@@ -754,6 +858,10 @@ function drawMap(e, svg) {
     const mark = (txt, dx, col) => { const t = sv("text", { x: x + dx * k, y: y + 64 * k, "text-anchor": "middle", "font-size": 40 * k, fill: col, "pointer-events": "none", "font-weight": 700 }); t.textContent = txt; g.append(t); };
     if (Number(s.building_id)) mark("⌂", 56, "var(--third)");
     if (Number(String(s.hostage_info || "").split(",")[0])) mark("✚", -56, "var(--griffin)");
+    const gate = String(s.access_type || "").startsWith("1|") ? ["A", "var(--griffin)"]        // Mobile Armor only
+      : String(s.access_type || "").startsWith("0|") ? ["⊘", "var(--enemy)"] : null;            // no Mobile Armor
+    if (gate) { const t = sv("text", { x, y: y - 50 * k, "text-anchor": "middle", "font-size": 40 * k, fill: gate[1], "pointer-events": "none", "font-weight": 700 });
+      t.textContent = gate[0]; g.append(t); }
     if (S.mapPics) {
       const pic = (kind, id, px, py, size) => g.append(sv("image", { href: `/api/picture?kind=${kind}&id=${id}`, x: px - size / 2, y: py - size, width: size, height: size,
         "pointer-events": "none", preserveAspectRatio: "xMidYMax meet", onerror: "this.remove()" }));
@@ -768,6 +876,10 @@ function drawMap(e, svg) {
                                "stroke-width": 8 * k, "stroke-linejoin": "round", "paint-order": "stroke", "font-weight": 600, "pointer-events": "none" });
     label.textContent = s.id;
     g.append(label);
+    const away = (portalOf(s)?.to || []).map(t => spotById(e, t)).filter(o => o && layerOf(o) !== layerOf(s));
+    if (away.length) { const t = sv("text", { x: x + 70 * k, y: y + 20 * k, "font-size": 40 * k, fill: PORTAL_COLOR, stroke: "#000", "stroke-width": 6 * k,
+      "paint-order": "stroke", "font-weight": 700, "pointer-events": "none" });
+      t.textContent = "⇲" + [...new Set(away.map(o => layerOf(o) + 1))].join(","); g.append(t); }
     svg.append(g);
   }
 }
@@ -794,6 +906,8 @@ function nodePanel(e, redraw) {
     field("Position (x, y)", h("div", { class: "row" }, numberInput(s, "coordinator_x", { onChange: redraw }), numberInput(s, "coordinator_y", { onChange: redraw })),
       "Map units; y grows upward. The grid lines are numbered."),
     field("Held by", selectInput(s, "belong", BELONGS, { onChange: redraw })),
+    field("Who can enter", selectInput(s, "access_type", NODE_ACCESS, { text: true, onChange: redraw, other: () => "As the game set it" }),
+      "The game itself keeps the other units off."),
     field("Enemy team standing here", h("div", { class: "row" }, enemyName,
       h("button", { class: "small", onclick: async () => { const id = await pickDialog("team", "Enemy team on this node"); if (id !== null) { s.enemy_team_id = Number(id); dirty(); showEnemy(); redraw(); } } }, "Pick…"),
       h("button", { class: "small", onclick: () => s.enemy_team_id && openEntity("team", s.enemy_team_id) }, "Open"),
@@ -802,7 +916,15 @@ function nodePanel(e, redraw) {
     checkbox(rnd, "v", "Random node (event)", { onChange: () => { s.random_get = rnd.v ? "1" : "0"; redraw(); } }),
     checkbox(radar, "v", "Radar node", { onChange: () => { s.special_eft = radar.v ? 1 : 0; } }),
     field("Battle background", selectInput(s, "map_type", MAP_TYPES, { onChange: () => { if (MAP_CODES[s.map_type]) s.map_code = MAP_CODES[s.map_type]; } }))),
-    h("p", { class: "muted small" }, ids(s.route).length ? `Links to ${ids(s.route).join(", ")}` : "No links yet: use a Link tool."),
+    layerCount(e) > 1 ? field("Layer", (() => {
+      const sel = h("select", {}, ...Array.from({ length: layerCount(e) }, (_, i) => h("option", { value: i }, `Layer ${i + 1}`)));
+      sel.value = String(layerOf(s));
+      sel.addEventListener("change", () => { s.map_num = Number(sel.value); e._layer = s.map_num; dirty(); renderEditor(); });
+      return sel;
+    })(), "Moves the node to another layer (its links stay: a link between layers is a way across).") : null,
+    h("p", { class: "muted small" }, ids(s.route).length ? `Links to ${ids(s.route).map(t => {
+      const o = spotById(e, t); return o && layerOf(o) !== layerOf(s) ? `${t} (layer ${layerOf(o) + 1})` : t; }).join(", ")}` : "No links yet: use a Link tool."),
+    portalCard(e, s, redraw),
     nodeMechanics(e, s, redraw));
 }
 
@@ -826,6 +948,212 @@ function refSlot(obj, key, kind, title, onChange) {
 }
 
 /** Mechanics a node can carry (buildings, allied forces, hostages, ...); the server plays them (gfserver/missions.py). */
+/** The toolbar's layer picker: which layer the map shows, add a layer, take away an empty last one. */
+// The first-clear reward, mailed once (map_rules "clear_reward"; gfserver/mods.clear_prizes makes its prize row)
+const CLEAR_RES = [["mp", "Manpower"], ["ammo", "Ammo"], ["mre", "Rations"], ["part", "Parts"], ["core", "Cores"], ["gem", "Gems"]];
+
+function clearRewardCard(e) {
+  const r = (e.clear_reward ||= {});
+  r.items ||= [];
+  const box = h("div");
+  const draw = () => box.replaceChildren(
+    h("div", { class: "fields" }, ...CLEAR_RES.map(([k, label]) => field(label, numberInput(r, k, { min: 0 })))),
+    h("div", { class: "fields one" },
+      field("T-Doll", h("div", { class: "row" }, refSlot(r, "gun_id", "gun", "T-Doll given on the first clear"),
+        r.gun_id ? h("button", { class: "small", onclick: () => { r.gun_id = 0; dirty(); draw(); } }, "None") : null)),
+      field("Items", h("div", {}, ...r.items.map((it, i) => h("div", { class: "row" },
+        refSlot(it, "id", "item", "Item given on the first clear"),
+        Object.assign(numberInput(it, "count", { min: 1 }), { title: "How many", style: "width:6em" }),
+        h("button", { class: "small", title: "Take this item out", onclick: () => { r.items.splice(i, 1); dirty(); draw(); } }, "\u2715"))),
+        h("button", { class: "small", onclick: () => { r.items.push({ id: 0, count: 1 }); dirty(); draw(); } }, "+ Item")))));
+  draw();
+  return card("Clear reward", h("p", { class: "muted small" }, "Sent to the mailbox the first time the map is cleared. Leave it all at 0 for no reward."), box);
+}
+
+function layerTools(e) {
+  const n = layerCount(e), cur = curLayer(e);
+  const sel = h("select", { class: "small", title: "The layer shown. The game shows one at a time; the player switches to a layer once they hold a node or have a unit on it." },
+    ...Array.from({ length: n }, (_, i) => h("option", { value: i }, `Layer ${i + 1} (${e.spots.filter(s => layerOf(s) === i).length} nodes)`)));
+  sel.value = String(cur);
+  sel.addEventListener("change", () => {
+    e._layer = Number(sel.value); e._view = null; S.mapMulti = []; S.linkFrom = null;
+    if (!S.mapPick) S.mapSel = null;        // picking nodes for a list: the node being edited stays open
+    renderEditor();
+  });
+  const add = h("button", { class: "small", title: "A new layer with its own background and visible area (copied from this one to start)", onclick: () => {
+    const f = String(e.frame || "").split(";"), b = String(e.background || "").split(";");
+    while (f.length < n) f.push(f[f.length - 1]);
+    while (b.length < n) b.push(b[b.length - 1]);
+    f.push(f[cur] || ""); b.push(b[cur] || "");
+    e.frame = f.join(";"); e.background = b.join(";"); e._layer = n; e._view = null; S.mapSel = null;
+    dirty(); renderEditor(); toast(`Layer ${n + 1} added: add nodes to it, then portals or links to reach it.`);
+  } }, "+ Layer");
+  const last = n - 1, empty = n > 1 && !e.spots.some(s => layerOf(s) === last);
+  const del = empty ? h("button", { class: "small", title: `Take away layer ${n} (it has no nodes)`, onclick: () => {
+    e.frame = String(e.frame || "").split(";").slice(0, last).join(";");
+    const b = String(e.background || "").split(";"); if (b.length > last) e.background = b.slice(0, last).join(";");
+    e._layer = Math.min(cur, last - 1); e._view = null; dirty(); renderEditor();
+  } }, "Remove layer") : null;
+  return h("span", { class: "row", style: "gap:4px" }, sel, add, del);
+}
+
+// Portals: a node's auto_teleport "<to,...>|<map marker>|<sides>:<from,...>" (gfserver/missions._portals). A unit
+// that stops on the node is sent on to one of <to> (a free one, at random): holes, conveyors, lifts. Sides by belong:
+// 1 your echelons and friendly forces, 2 the enemy's, 0 neutral forces. With a map marker it works only while that
+// marker is on the node; <from> (any when 0) the nodes a unit must come from. A lift building on it: once only.
+const PORTAL_COLOR = "#c77dff", PORTAL_OPEN = new Set();     // nodes ticked as portals with no exit picked yet
+const PORTAL_SIDES = { 1: "Your echelons and friendly forces", 2: "Enemies (and forces on their side)", 0: "Neutral forces" };
+
+function portalOf(s) {
+  const parts = String(s.auto_teleport || "").split("|");
+  if (parts.length < 2) return null;
+  const nums = (t) => String(t || "").split(",").map(Number).filter(n => n > 0);
+  const [sides, froms] = (parts.length > 2 ? parts[2] : "1").split(":");
+  const sd = String(sides || "").split(",").filter(x => /^\d+$/.test(x.trim())).map(Number);
+  return { to: nums(parts[0]), needs: Number(parts[1]) || 0, sides: sd.length ? sd : [1], from: nums(froms) };
+}
+
+function writePortal(s, p) {
+  s.auto_teleport = p && p.to.length ? `${p.to.join(",")}|${p.needs || ""}|${(p.sides.length ? p.sides : [1]).join(",")}:${p.from.join(",") || 0}` : "";
+}
+
+// The node's look in game (spot_effect: mission_effect_config ids). The game's teleporters have 1008,1009,1010 on
+// the way in and 1011,1009,1012 on the way out (10825, 10960-10963, 11471-11474); 1000168 a gate (11653-11755);
+// 1015-1018 arrows on Vortex of Secrets' holes and lifts; 1000054-1000057 conveyor arrows (10640, 10823-10841).
+const PORTAL_EXIT_LOOK = "1011,1009,1012";
+// (pairs: an object would put the number-like keys first)
+const PORTAL_LOOKS = [["1008,1009,1010", "Teleporter (its exits get the way-out look)"], ["1000168", "Glowing gate"],
+  ["1018", "Arrow down (a hole)"], ["1017", "Arrow up"], ["1016", "Arrow left"], ["1015", "Arrow right"],
+  ["1000057", "Conveyor arrows 1"], ["1000056", "Conveyor arrows 2"], ["1000055", "Conveyor arrows 3"], ["1000054", "Conveyor arrows 4"], ["", "None"]];
+const isPortalLook = (v) => PORTAL_LOOKS.some(([k]) => k === String(v || ""));
+const PORTAL_LOOK = "1008,1009,1010";
+
+function portalLooks(e) {
+  // the teleporters' exits show the way-out look; a node that is no longer one loses it
+  const exits = new Set();
+  for (const s of e.spots) {
+    const p = portalOf(s);
+    if (p && String(s.spot_effect || "") === PORTAL_LOOK) p.to.forEach(t => exits.add(String(t)));
+  }
+  for (const s of e.spots) {
+    const look = String(s.spot_effect || "");
+    if (exits.has(String(s.id)) && !portalOf(s) && !look) s.spot_effect = PORTAL_EXIT_LOOK;
+    else if (look === PORTAL_EXIT_LOOK && (!exits.has(String(s.id)) || portalOf(s))) s.spot_effect = portalOf(s) ? PORTAL_LOOK : "";
+  }
+}
+
+// the portal being edited stays one object while its text is unchanged, so "Pick on map" adds to the shown lists
+const PORTAL_EDITS = new WeakMap();
+function portalEdit(s) {
+  const text = String(s.auto_teleport || ""), had = PORTAL_EDITS.get(s);
+  if (had && had.text === text) return had.p;
+  const p = portalOf(s) || { to: [], needs: 0, sides: [1], from: [] };
+  PORTAL_EDITS.set(s, { text, p });
+  return p;
+}
+
+function lookSelect(s, onChange) {
+  const cur = String(s.spot_effect || "");
+  const sel = h("select", {}, ...PORTAL_LOOKS.map(([v, label]) => h("option", { value: v }, label)),
+    isPortalLook(cur) ? null : h("option", { value: cur }, `Kept from the game map (${cur})`));
+  sel.value = cur;
+  sel.addEventListener("change", () => { s.spot_effect = sel.value; onChange(); });
+  return sel;
+}
+
+function portalCard(e, s, redraw) {
+  const p = portalEdit(s);
+  const on = { v: !!portalOf(s) || PORTAL_OPEN.has(String(s.id)) };
+  // the way back: each place it leads to has a portal back here, for the same sides
+  // (kept on p, so a later "Pick on map" adds the way back to new exits too)
+  if (p._back === undefined) p._back = p.to.length > 0 && p.to.every(t => ((spotById(e, t) && portalOf(spotById(e, t))) || { to: [] }).to.includes(Number(s.id)));
+  if (!p._was) p._was = [...p.to];
+  const syncBack = () => {
+    for (const t of p._was.filter(t => !p.to.includes(t))) {      // an exit taken out loses its way back
+      const o = spotById(e, t), q = o && portalOf(o);
+      if (!q || !q.to.includes(Number(s.id))) continue;
+      q.to = q.to.filter(x => x !== Number(s.id));
+      writePortal(o, q);
+      if (!q.to.length && isPortalLook(o.spot_effect)) o.spot_effect = "";
+    }
+    p._was = [...p.to];
+    for (const t of p.to) {
+      const o = spotById(e, t); if (!o) continue;
+      const q = portalOf(o) || { to: [], needs: 0, sides: [...p.sides], from: [] };
+      const i = q.to.indexOf(Number(s.id));
+      if (p._back && i < 0) q.to.push(Number(s.id));
+      if (!p._back && i >= 0) q.to.splice(i, 1);
+      writePortal(o, q);
+      if (!q.to.length && isPortalLook(o.spot_effect)) o.spot_effect = "";
+      if (p._back && !o.spot_effect) o.spot_effect = s.spot_effect === PORTAL_LOOK ? PORTAL_LOOK : String(s.spot_effect || "");
+    }
+  };
+  const save = () => {
+    writePortal(s, on.v ? p : null);
+    PORTAL_EDITS.set(s, { text: String(s.auto_teleport || ""), p });
+    if (on.v && p._back) syncBack();             // new exits get their way back too
+    else p._was = [...p.to];
+    portalLooks(e); dirty(); redraw();
+  };
+  const setBack = () => { syncBack(); portalLooks(e); dirty(); redraw(); };
+  const sides = h("div", {}, ...Object.entries(PORTAL_SIDES).map(([k, label]) => {
+    const c = { v: p.sides.includes(Number(k)) };
+    return checkbox(c, "v", label, { onChange: () => {
+      p.sides = c.v ? [...new Set([...p.sides, Number(k)])].sort() : p.sides.filter(x => x !== Number(k)); save(); } });
+  }));
+  const list = (key, empty, label) => {
+    const box = nodesList(e, p, key, sp => String(sp.id) !== String(s.id), empty, label, save);
+    box.addEventListener("change", () => setTimeout(save));
+    box.addEventListener("click", ev => ev.target.title === "Take this node out" && setTimeout(save));
+    return box;
+  };
+  return h("details", { class: "card inner", open: on.v }, h("summary", {}, on.v ? "Portal ✓" : "Portal"),
+    h("p", { class: "muted small" }, "A unit that stops on this node is sent on to another node, on this layer or another: a hole to fall down, a conveyor, a lift. " +
+      "With several places, it goes to a free one at random. A lift building on this node lets it be used once."),
+    h("div", { class: "fields one" },
+      checkbox(on, "v", "This node is a portal", { onChange: () => {
+        if (on.v) { PORTAL_OPEN.add(String(s.id)); if (!s.spot_effect) s.spot_effect = PORTAL_LOOK; }
+        else { PORTAL_OPEN.delete(String(s.id)); if (isPortalLook(s.spot_effect)) s.spot_effect = ""; }
+        save(); renderEditor(); } }),
+      on.v ? field("Look in game", lookSelect(s, () => { portalLooks(e); dirty(); redraw(); }),
+        "The picture the game shows on this node.") : null,
+      on.v ? field("Sends units to", list("to", "pick where it leads", `portal ${s.id}'s exits`),
+        "On another layer: the player can switch to that layer once a unit lands there.") : null,
+      on.v ? field("Who it sends", sides, "Units of the other sides stop here as on any node.") : null,
+      on.v && p.to.length ? checkbox(p, "_back", "Way back too (a portal on each of those nodes back to this one)", { onChange: setBack }) : null,
+      on.v ? field("Only units coming from", list("from", "any node", `nodes to come from for portal ${s.id}`),
+        "Optional: it sends only units that step on from these nodes (not with a map marker below).") : null,
+      on.v ? field("Works only while this map marker is on it", refSlot(p, "needs", "map_marker", "Map marker the portal needs", save),
+        "Optional: a skill or building that puts the marker here opens the way; with none it is always open.") : null));
+}
+
+/** Portals on the shown layer: a dashed purple ring, and a dashed purple arrow to each exit on the same layer. */
+function drawPortals(e, svg, here, k) {
+  const g = sv("g", { "pointer-events": "none", fill: "none", stroke: PORTAL_COLOR });
+  for (const s of here) {
+    const p = portalOf(s);
+    if (!p) continue;
+    const [x0, y0] = [Number(s.coordinator_x), -Number(s.coordinator_y)];
+    g.append(sv("circle", { cx: x0, cy: y0, r: 80 * (S.mapGame ? NODE_R / 46 : k), "stroke-width": 10 * k, "stroke-dasharray": `${16 * k} ${10 * k}` }));
+    for (const t of p.to) {
+      const o = spotById(e, t);
+      if (!o || layerOf(o) !== layerOf(s)) continue;
+      const [x2, y2] = [Number(o.coordinator_x), -Number(o.coordinator_y)];
+      const len = Math.hypot(x2 - x0, y2 - y0) || 1, bend = Math.min(len * .25, 300);
+      const cx = (x0 + x2) / 2 - (y2 - y0) / len * bend, cy = (y0 + y2) / 2 + (x2 - x0) / len * bend;
+      // stop short of the exit's picture; the head along the curve there
+      const u = Math.max(.5, 1 - 110 / len);
+      const ex = (1 - u) ** 2 * x0 + 2 * (1 - u) * u * cx + u * u * x2, ey = (1 - u) ** 2 * y0 + 2 * (1 - u) * u * cy + u * u * y2;
+      const ang = Math.atan2(2 * (1 - u) * (cy - y0) + 2 * u * (y2 - cy), 2 * (1 - u) * (cx - x0) + 2 * u * (x2 - cx));
+      const hd = Math.max(40, 22 * k);
+      g.append(sv("path", { d: `M${x0},${y0} Q${cx},${cy} ${ex},${ey}`, "stroke-width": 12 * k, "stroke-dasharray": `${30 * k} ${18 * k}` }));
+      g.append(sv("path", { d: `M${ex + hd * Math.cos(ang + 2.6)},${ey + hd * Math.sin(ang + 2.6)} L${ex},${ey} L${ex + hd * Math.cos(ang - 2.6)},${ey + hd * Math.sin(ang - 2.6)}`,
+        "stroke-width": 12 * k, "stroke-linejoin": "miter" }));
+    }
+  }
+  svg.append(g);
+}
+
 function nodeMechanics(e, s, redraw) {
   const heli = isHeliport(s);
   const cycle = String(s.active_cycle || "").split(",").map(Number);
@@ -982,9 +1310,9 @@ function spawnsTab(e, embedded = false) {
   draw();
   const special = e.spawns.map((r, i) => [r, i]).filter(([r]) => !isPlain(r));
   return (embedded ? (...kids) => h("div", {}, ...kids) : (...kids) => card("Enemy spawns", ...kids))(
-    embedded ? null : h("p", { class: "muted small" }, "Enemies that start on the map are set on the nodes (Layout tab). This table adds more: click a square to choose which teams can appear on that heliport on that turn, and how likely. ",
+    embedded ? null : h("p", { class: "muted small" }, "Enemies that start on the map are set on the nodes (Nodes panel). This table adds more: click a square to choose which teams can appear on that heliport on that turn, and how likely. ",
       "Enemies appear at the start of the enemy turn, on an empty heliport the enemy holds."),
-    cols.length ? h("div", { class: "tablewrap" }, table) : h("p", { class: "muted" }, "This map has no heliports yet (Layout tab)."),
+    cols.length ? h("div", { class: "tablewrap" }, table) : h("p", { class: "muted" }, "This map has no heliports yet (Nodes panel)."),
     shape.open ? h("div", { class: "row" },
       h("button", { class: "small", onclick: () => { e._spawnRows = shape.rows + 1; renderEditor(); } }, "+ Turn row"),
       shape.rows > 1 ? h("button", { class: "small", onclick: () => { e._spawnRows = shape.rows - 1; const c = spawnCells(e, shape); writeCells(e, c, { rows: shape.rows - 1, open: true }); renderEditor(); } }, "− Turn row") : null,
@@ -1021,7 +1349,9 @@ function spawnChances(x, names) {
   const sum = x.teams.reduce((a, t) => a + Math.max(0, t.weight), 0) || 1;
   return h("div", { class: "chances" }, ...x.teams.map(t => {
     const pct = Math.round(x.chance * Math.max(0, t.weight) / sum * 10) / 10;
-    return h("div", {}, h("span", {}, names[t.team] || `Team ${t.team}`), h("span", { class: "muted small" }, ` ${t.team} · ${pct}%`));
+    const row = h("div", {}, h("span", {}, names[t.team] || `Team ${t.team}`), h("span", { class: "muted small" }, ` ${t.team} · ${pct}%`));
+    teamCe(t.team).then(ce => ce && row.append(ce));
+    return row;
   }), x.teams.length ? null : h("div", { class: "muted small" }, "no team"));
 }
 
@@ -1372,7 +1702,7 @@ function mapPicUrl(key, w) {
 
 /** The first layer's picture size (map_information's first pair): the game stretches the background to it. */
 function frameArea(e) {
-  const m = String(e.frame || "").split(";")[0].match(/^(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\|/);
+  const m = frameLayer(e).match(/^(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)\|/);
   return m ? [+m[1], +m[2]] : null;
 }
 
@@ -1380,10 +1710,11 @@ function frameArea(e) {
     one takes its picture size from a map that uses it (the whole frame when the map has none), so it is stretched
     as on that map. */
 function mapBackgroundInput(e, changed) {
-  const input = textInput(e, "background", { onChange: () => { thumb.src = e.background ? mapPicUrl(e.background, 240) : ""; } });
+  const bg = { v: layerBg(e) };
+  const input = textInput(bg, "v", { onChange: () => { setLayerBg(e, bg.v); thumb.src = bg.v ? mapPicUrl(bg.v, 240) : ""; } });
   const list = h("datalist", { id: "map-backgrounds" });
   input.setAttribute("list", "map-backgrounds");
-  const thumb = h("img", { class: "map-bg-thumb", alt: "", src: e.background ? mapPicUrl(e.background, 240) : "" });
+  const thumb = h("img", { class: "map-bg-thumb", alt: "", src: bg.v ? mapPicUrl(bg.v, 240) : "" });
   thumb.onerror = () => thumb.classList.add("hidden");
   thumb.onload = () => thumb.classList.remove("hidden");
   const items = Promise.all([api("own-map-backgrounds"), api("assets/map_bg")]).then(([own, game]) => {
@@ -1400,16 +1731,17 @@ function mapBackgroundInput(e, changed) {
     });
     if (!got) return;
     const key = got.item.id;
-    e.background = input.value = key;
+    setLayerBg(e, bg.v = input.value = key);
     thumb.src = mapPicUrl(key, 240);
     let maps = [];
     try { maps = await api(`asset-maps?key=${encodeURIComponent(key)}&mod=${encodeURIComponent(S.mod || "")}`); } catch (err) { maps = []; }
     const m = maps[0];
     if (m) {
       const layers = String(e.frame || "").split(";");
-      const cur = layers[0].split("|");
+      while (layers.length < layerCount(e)) layers.push(layers[layers.length - 1]);
+      const cur = layers[curLayer(e)].split("|");
       const area = `${m.area[0]},${m.area[1]}`;
-      layers[0] = cur.length >= 3 ? [area, ...cur.slice(1)].join("|")
+      layers[curLayer(e)] = cur.length >= 3 ? [area, ...cur.slice(1)].join("|")
         : [area, m.view ? `${m.view[0]},${m.view[1]}` : area, m.view ? `${m.view[2]},${m.view[3]}` : "0,0"].join("|");
       e.frame = layers.join(";");
       toast(`Picture size set to ${m.area[0]} × ${m.area[1]}, as on ${m.name}.`);
@@ -1418,4 +1750,194 @@ function mapBackgroundInput(e, changed) {
     if (changed) changed();
   } }, "Pick…");
   return h("div", {}, h("div", { class: "row" }, input, pick), list, thumb);
+}
+
+// ------------------------------------------------------------------ hidden nodes and events (gfserver/missions._own_reveal / _own_events)
+
+const nodeLabels = (e) => Object.fromEntries(e.spots.map(s => [String(s.id), `${s.id} · ${SPOT_TYPES[s.type] || "Node"} (${BELONGS[s.belong] || ""})` +
+  (layerCount(e) > 1 ? ` · layer ${layerOf(s) + 1}` : "")]));
+
+/** A list of node ids kept in obj[key], with a picker offering the nodes `allow` passes. */
+// supply flags stand only on regular nodes (type 2) that keep their kind (designs._check_flag_nodes); game maps and
+// their copies keep the game's flags on rally points
+function flagNodes(e) {
+  return new Set((Array.isArray(e.supply_flags) ? e.supply_flags : []).flatMap(b => (b.nodes || []).map(Number)));
+}
+function flagNodeOk(e, sp) {
+  return !!sp && (e.in_base || e.copy || Number(sp.type) === 2)
+    && !(e.events || []).some(ev => ev.do === "kind" && (ev.nodes || []).map(Number).includes(Number(sp.id)));
+}
+function nodesList(e, obj, key, allow = () => true, empty = "none yet", label = "this list", onChange = null) {
+  const box = h("div");
+  const labels = nodeLabels(e);
+  const draw = () => {
+    obj[key] = (obj[key] || []).map(Number);
+    const list = obj[key];
+    const add = h("select", {}, h("option", { value: "" }, "+ Add a node…"),
+      ...e.spots.filter(s => allow(s) && !list.includes(Number(s.id))).map(s => h("option", { value: s.id }, labels[s.id])));
+    add.addEventListener("change", () => { if (add.value) { list.push(Number(add.value)); dirty(); draw(); } });
+    box.replaceChildren(h("div", { class: "row" }, ...list.map((id, i) => h("span", { class: "pill" }, labels[id] || `node ${id} (not on the map)`,
+      h("button", { class: "small", title: "Take this node out", onclick: () => { list.splice(i, 1); dirty(); draw(); } }, "✕"))),
+      list.length ? null : h("span", { class: "muted small" }, empty)), h("div", { class: "row" }, add,
+      S.mapTab === "layout" ? (S.mapPick && S.mapPick.obj === obj && S.mapPick.key === key
+        ? h("button", { class: "small on", onclick: () => { S.mapPick = null; renderEditor(); } }, "Done picking")
+        : h("button", { class: "small", title: "Click nodes on the map to add or take them out", onclick: () => { S.mapPick = { obj, key, allow, label, onChange }; renderEditor(); } }, "Pick on map")) : null));
+  };
+  draw();
+  return box;
+}
+
+const REVEAL_HOW = { near: "Stepping onto a node shows the hidden nodes next to it",
+  group: "Stepping next to a hidden node shows every hidden node joined to it",
+  events: "Only the areas below and the Events panel show them" };
+
+function hiddenTab(e) {
+  e.reveal ||= { custom: false };
+  const r = e.reveal, wrap = h("div");
+  r.how ||= "near";
+  r.heliports ||= "enemy";
+  const hidden = e.spots.filter(isHidden);
+  const radar = { v: r.radar !== false };
+  wrap.append(card("Hidden nodes",
+    h("p", { class: "muted small" }, `${hidden.length} hidden node${hidden.length === 1 ? "" : "s"} on this map. A node is hidden when its Held by (Nodes panel) is Hidden or Out of play: ` +
+      "the player doesn't see it, and no enemy steps onto it, until something shows it."),
+    (e.server_rules || {}).reveal ? h("p", { class: "doc" }, "The server already has rules of its own for this game map's hidden nodes, rebuilt from the live game. " +
+      "A rule set here replaces them.") : null,
+    checkbox(r, "custom", "This map has its own rule for them", { onChange: renderEditor }),
+    r.custom ? null : h("p", { class: "muted small" }, "Without one, stepping onto a node shows the hidden nodes next to it, a radar node shows the whole hidden group it touches, " +
+      "and Command Posts and heliports that appear are the enemy's."),
+    r.custom ? h("div", { class: "fields" },
+      field("How they appear", selectInput(r, "how", REVEAL_HOW, { text: true, onChange: renderEditor })),
+      r.how === "near" ? h("div", {}, checkbox(radar, "v", "A radar node shows the whole hidden group it touches", { onChange: () => { r.radar = radar.v; } })) : null,
+      field("Command Posts and heliports that appear are", selectInput(r, "heliports", { enemy: "The enemy's", neutral: "Neutral" }, { text: true })),
+      h("div", {}, checkbox(r, "walled", "Hidden nodes block enemies until shown (unticked, enemies walk through them)"))) : null));
+  if (!r.custom) return wrap;
+  r.areas ||= [];
+  const areas = h("div");
+  const drawAreas = () => areas.replaceChildren(...r.areas.map((a, i) => h("div", { class: "card inner" },
+    h("div", { class: "row" }, h("strong", {}, `Area ${i + 1}`), h("button", { class: "small danger", onclick: () => { r.areas.splice(i, 1); dirty(); drawAreas(); } }, "Remove")),
+    field("Stepping onto", nodesList(e, a, "keys", () => true, "pick the nodes that open it", "nodes that open the area")),
+    field("shows these nodes", nodesList(e, a, "nodes", isHidden, "pick hidden nodes", "hidden nodes the area shows")))),
+    h("button", { class: "small", onclick: () => { r.areas.push({ keys: [], nodes: [] }); dirty(); drawAreas(); } }, "+ Area"));
+  drawAreas();
+  wrap.append(card("Areas", h("p", { class: "muted small" }, "Hidden nodes that appear together when a unit steps onto one of the key nodes, wherever they are."), areas));
+  wrap.append(card("Never shown", h("p", { class: "muted small" }, "Hidden nodes no step ever shows (an event still can). They don't stop the nodes around them being surrounded."),
+    nodesList(e, r, "never", isHidden, "none yet", "nodes never shown")));
+  return wrap;
+}
+
+/** Initial supply lines (map_rules "supply_flags", gfserver/missions._rally_plans): batches of nodes, each putting its
+ * flags on all of its nodes or some at random, picked one batch after another. */
+function supplyFlagsCard(e) {
+  if (!Array.isArray(e.supply_flags)) e.supply_flags = e.supply_flags && (e.supply_flags.nodes || []).length ? [e.supply_flags] : [];
+  const batches = e.supply_flags;
+  const box = h("div");
+  const redraw = () => { dirty(); box.replaceWith(supplyFlagsCard(e)); };
+  const taken = (i) => new Set(batches.flatMap((b, j) => j === i ? [] : (b.nodes || []).map(Number)));
+  const batchCard = (f, i) => {
+    f.nodes ||= []; f.moves ||= [];
+    const turns = { v: f.moves.join(", ") };
+    // all of the nodes, or some of them at random (count: how many stand at once)
+    if (f.all === undefined) f.all = !!f.nodes.length && Number(f.count || 1) >= f.nodes.length && !f.moves.length;
+    const mode = { v: f.all ? "all" : "some" };
+    // flags go only on regular nodes that no event changes the kind of (the save refuses others)
+    const bad = f.nodes.filter(id => !flagNodeOk(e, spotById(e, id)));
+    return h("div", { class: "card inner" },
+      h("div", { class: "row" }, h("strong", {}, batches.length > 1 ? `Batch ${i + 1}` : "Flags"),
+        h("button", { class: "small danger", onclick: () => { batches.splice(i, 1); redraw(); } }, "Remove")),
+      h("div", { class: "fields" },
+        field("Flag nodes", (() => {
+          // a node picked in one batch leaves the other batches' lists
+          const list = nodesList(e, f, "nodes", sp => !taken(i).has(Number(sp.id)) && flagNodeOk(e, sp), "none yet", batches.length > 1 ? `flag nodes, batch ${i + 1}` : "flag nodes");
+          const again = () => setTimeout(() => box.isConnected && box.replaceWith(supplyFlagsCard(e)));
+          list.addEventListener("change", ev => ev.target.tagName === "SELECT" && again());
+          list.addEventListener("click", ev => ev.target.title === "Take this node out" && again());
+          return list;
+        })()),
+        field("Flags", selectInput(mode, "v", { all: "On every one of these nodes", some: "On some of them, picked at random" },
+          { text: true, onChange: () => { f.all = mode.v === "all"; if (f.all) f.moves = []; redraw(); } })),
+        (() => { const st = { v: f.start !== false };
+          return checkbox(st, "v", "There when the battle starts (else only an event puts them there)", { onChange: () => {
+            if (st.v) delete f.start; else f.start = false; dirty(); } }); })(),
+        bad.length ? h("div", { class: "doc" }, `Flags can only be on regular nodes that no event changes the kind of. Take these out: ${bad.join(", ")}.`) : null,
+        mode.v === "some" ? field("How many flags", numberInput(f, "count", { min: 1 }), "How many of these nodes have a flag at the same time.") : null,
+        mode.v === "some" ? field("They move on turns", textInput(turns, "v", { placeholder: "e.g. 6, 11", onChange: () => {
+          f.moves = turns.v.split(/[ ,]+/).map(Number).filter(n => n >= 2); } }),
+          "Optional. At the start of those turns each one moves to another node of this batch, one it hasn't been on if it can.") : null));
+  };
+  box.append(card("Initial Supply Lines", h("p", { class: "muted small" },
+      "A supply line runs from a Command Post to a rally point (a supply flag). Rally point nodes set on the map always count. " +
+      "Here, pick the nodes that have a flag, in batches: each batch puts flags on all of its nodes, or on some of them at random " +
+      "(for example one of the north nodes and one of the south ones). A node belongs to one batch. " +
+      "Events (the Events panel) move a batch's flags, put them there or take them away, under any condition."),
+    ...batches.map(batchCard),
+    h("button", { class: "small", onclick: () => { batches.push({ nodes: [], count: 1, moves: [] }); redraw(); } }, "+ Batch")));
+  return box;
+}
+
+const EVENT_WHEN = { turn: "At the start of your turn", enemy_turn: "At the end of the enemy's turn", beaten: "When an enemy team is first beaten",
+                     kills: "When enough enemies are killed", reach: "When one of your units steps onto a node",
+                     captured: "When nodes are captured", building: "When a building is used", rescued: "When enough hostages are rescued" };
+const EVENT_DO = { show: "Hidden nodes appear", close: "Nodes go out of play", side: "Nodes change side", heliport: "Nodes become enemy heliports",
+                   kind: "Nodes change kind", link: "A path opens through the nodes", unlink: "Links between the nodes close",
+                   flags_to: "A batch's supply flags move", flags_add: "A batch's supply flags are put up", flags_remove: "A batch's supply flags are taken away" };
+const EVENT_AT = { reach: "Nodes to step onto (any one)", captured: "Nodes to capture (all of them)", building: "Nodes with the building (any one)" };
+const EVENT_SIDE = { ours: "Griffin", enemy: "Enemy", neutral: "Neutral" };
+const flagEvent = (ev) => String(ev.do || "").startsWith("flags_");
+// a flag event saved before batches names nodes (and a count) instead of a batch
+const oldFlags = (ev) => (ev.batch === undefined || ev.batch === "") && (ev.nodes || []).length > 0;
+
+function eventsTab(e) {
+  e.events ||= [];
+  const list = h("div");
+  const draw = () => list.replaceChildren(...e.events.map((ev, i) => {
+    ev.when ||= "turn"; ev.do ||= "show";
+    if (flagEvent(ev)) delete ev.spawn;
+    if (ev.do === "kind") ev.kind ||= 2;
+    const redraw = () => { dirty(); draw(); };
+    return h("div", { class: "card inner" },
+      h("div", { class: "row" }, h("strong", {}, `Event ${i + 1}`),
+        h("button", { class: "small danger", onclick: () => { e.events.splice(i, 1); dirty(); draw(); } }, "Remove")),
+      h("div", { class: "fields" },
+        field("When", selectInput(ev, "when", EVENT_WHEN, { text: true, onChange: redraw })),
+        ev.when === "beaten" ? field("Enemy team", teamSlot(ev, "team"))
+          : ev.when === "kills" ? field("Enemies killed in all", numberInput(ev, "count", { min: 1 }), "By anyone: your units, friends and allied forces.")
+          : ev.when === "rescued" ? field("Hostages rescued", numberInput(ev, "count", { min: 1 }))
+          : EVENT_AT[ev.when] ? null
+          : field("Turn", numberInput(ev, "turn", { min: 1 })),
+        field("What happens", selectInput(ev, "do", EVENT_DO, { text: true, onChange: () => {
+          if (flagEvent(ev) && (ev.batch === undefined || ev.batch === "")) { ev.nodes = []; delete ev.flags; ev.batch = "1"; }
+          redraw(); } })),
+        flagEvent(ev) && !oldFlags(ev) ? field("Which supply flags", (() => {
+          const batches = Array.isArray(e.supply_flags) ? e.supply_flags : [];
+          const opts = Object.fromEntries(batches.map((b, j) => [String(j + 1), `Batch ${j + 1}: ${(b.nodes || []).join(", ") || "no nodes yet"}`]));
+          if (!batches.length) return h("span", { class: "muted small" }, "Make a batch under Initial Supply Lines first.");
+          if (!opts[String(ev.batch)]) ev.batch = 1;
+          ev.batch = String(ev.batch);
+          return selectInput(ev, "batch", opts, { text: true });
+        })(), { flags_to: "Its flags move to others of its nodes (ones they haven't been on first).",
+                flags_add: "Its flags are put on its nodes as the batch says (every node, or so many at random).",
+                flags_remove: "Its flags are taken away." }[ev.do]) : null,
+        flagEvent(ev) && oldFlags(ev) && (ev.do === "flags_to" || ev.do === "flags_add") ? field("How many flags", numberInput(ev, "flags", { min: 0 }),
+          ev.do === "flags_to" ? "0: as many as stand now. They go on nodes picked at random." : "0: one on each node. Otherwise they go on nodes picked at random.") : null,
+        ev.do === "side" ? field("They go to", selectInput(ev, "side", EVENT_SIDE, { text: true })) : null,
+        ev.do === "kind" ? field("They become", selectInput(ev, "kind", SPOT_TYPES)) : null,
+        ev.do === "show" ? field("They appear as", selectInput(ev, "side", { "": "By kind (Command Posts and heliports the enemy's, the rest neutral)", ...EVENT_SIDE }, { text: true })) : null,
+        (ev.when === "turn" || ev.when === "enemy_turn") && !flagEvent(ev) ? field("Enemy team put on each of them", teamSlot(ev, "spawn"), "Optional. Only on nodes nobody stands on.") : null),
+      EVENT_AT[ev.when] ? field(EVENT_AT[ev.when], nodesList(e, ev, "at", ev.when === "building" ? sp => Number(sp.building_id) > 0 : () => true,
+        "none yet", `Event ${i + 1}: ${EVENT_AT[ev.when].toLowerCase()}`)) : null,
+      flagEvent(ev) && !oldFlags(ev) ? null
+        : field(EVENT_AT[ev.when] ? "Nodes it changes" : "Nodes", nodesList(e, ev, "nodes", ev.do === "show" ? isHidden : ev.do === "kind" ? sp => !flagNodes(e).has(Number(sp.id)) : () => true, "none yet", `Event ${i + 1}`),
+          ev.do === "kind" ? "Supply flag nodes can't change kind." : undefined),
+      flagEvent(ev) && oldFlags(ev) ? h("p", { class: "muted small" }, "Saved before batches: it names nodes. ",
+        h("button", { class: "small", onclick: () => { ev.nodes = []; delete ev.flags; ev.batch = "1"; redraw(); } }, "Use a batch instead")) : null,
+      ev.do && ev.do.startsWith("flags_") ? h("p", { class: "muted small" },
+        "Flag changes show at the start of your next turn (at once for “At the start of your turn”); the game only takes them then.") : null,
+      ev.do === "close" ? h("p", { class: "muted small" }, "A node one of your units stands on stays in play.") : null,
+      ev.do === "link" ? h("p", { class: "muted small" }, "Pick the nodes in order: each one is joined to the next, both ways. The new lines are drawn on the map from the start.") : null,
+      ev.do === "unlink" ? h("p", { class: "muted small" }, "Every link between two of the picked nodes closes, both ways.") : null);
+  }), h("button", { class: "small", onclick: () => { e.events.push({ when: "turn", turn: 2, do: "show", nodes: [] }); dirty(); draw(); } }, "+ Event"));
+  draw();
+  return card("Events", h("p", { class: "muted small" }, "Changes to the map at a set moment. Each event happens once a battle."),
+    (e.server_rules || {}).events ? h("p", { class: "doc" }, "The server already changes this game map at set turns or kills, rebuilt from the live game; events set here happen as well.") : null, list);
 }

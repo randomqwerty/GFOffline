@@ -71,9 +71,34 @@ def combine_gun(state, body):
     return "1"
 
 
-# APPROXIMATION: the client computes training time itself (SkillTrainingEndTime); the
-# server only needs an end_time. One hour per level keeps timed training plausible.
-TRAINING_SECONDS_PER_LEVEL = 3600
+# Timed training is one level: the client shows it ending at now + the next level's skill_up_time, less the
+# skill_time_reduce percent, rounded up (ResearchSkillTrainingController$$SkillTrainingEndTime,
+# BattleSkillCfg$$get_trainTime). A skill with no row takes what most skills take at that level.
+TRAINING_SECONDS_PER_LEVEL = 3600      # a level no skill row has
+
+
+@lru_cache(maxsize=1)
+def _skill_rows():
+    rows = {}
+    for table in ("mission_skill_config", "battle_skill_config"):
+        for r in stc.table(table):
+            rows.setdefault(table, {})[int(r["id"])] = int(r.get("skill_up_time") or 0)
+    by_level = {}
+    for r in stc.table("battle_skill_config"):
+        by_level.setdefault(int(r["level"]), []).append(int(r.get("skill_up_time") or 0))
+    usual = {lv: max(set(v), key=v.count) for lv, v in by_level.items()}
+    return rows, usual
+
+
+def train_seconds(state, skill_id, level, mission_first=False):
+    """Seconds to train skill `skill_id` up to `level` (rows are skill id * 100 + level)."""
+    from . import account
+    rows, usual = _skill_rows()
+    order = ("mission_skill_config", "battle_skill_config")
+    key = int(skill_id or 0) * 100 + int(level)
+    base = next((rows[t][key] for t in (order if mission_first else order[::-1]) if key in rows.get(t, {})),
+                usual.get(int(level), TRAINING_SECONDS_PER_LEVEL))
+    return math.ceil(base * (100 - account.function_skill_reduce(state, "skill_time_reduce")) / 100)
 
 
 def _skill_owner(state, act):
@@ -99,7 +124,7 @@ def skill_upgrade(state, body):
     acts = [a for a in state.get("upgrade_act_info") or [] if int(a["upgrade_slot"]) != slot]
     acts.append({"upgrade_slot": slot, "gun_with_user_id": str(gun["id"]), "sangvis_with_user_id": 0,
                  "fairy_with_user_id": 0, "skill": skill, "to_level": to_level,
-                 "end_time": int(time.time()) + TRAINING_SECONDS_PER_LEVEL * max(1, to_level - cur)})
+                 "end_time": int(time.time()) + train_seconds(state, guns().get(int(gun["gun_id"]), {}).get(f"skill{skill}"), cur + 1)})
     state["upgrade_act_info"] = acts
     return "1"
 
@@ -141,7 +166,9 @@ def finish_upgrade(state, body):
 #       (FeedController$$RequestEatGunHandle adds them, removes the food and takes the capsules off itself)
 #   A food doll is worth x / (x + M / 2) of each stat (GF.Battle.Gun$$get_feedPow: x its enhancement plus
 #   base value, M from game_config gun_grow_M, "pow,rate,hit,dodge"), the sum times gun_grow_N, rounded down.
-#   APPROXIMATION: a capsule (item 9) is one point of each stat; FeedValueCompute's share-out is not reproduced.
+#   A capsule (item 9) is one point of each stat (FeedController$$FeedValueCompute). Capsule points a full stat
+#   wastes, past game_config capsule_overflow_threthod, go one at a time to the first stat not yet full in the
+#   order pow, dodge, hit, rate.
 FEED_BASE = {"pow": 16, "rate": 45, "hit": 5, "dodge": 5}
 
 
@@ -175,12 +202,19 @@ def eat_gun(state, body):
     eaten = [g for g in guns_owned if str(g["id"]) in food]
     capsules = squads._spend(state, "9", int(body.get("item9_num") or 0))
     limits = gun_enhancement(int(gun["gun_id"]), int(gun.get("gun_level") or 1))
-    gained = {}
+    gained, wasted = {}, 0
     for stat, m in grow_m.items():
-        points = math.floor(grow_n * sum(_feed_value(g, stat, m) for g in eaten)) + capsules
-        have = int(gun.get(stat) or 0)
-        gained[stat] = max(0, min(points, limits[stat] - have))
-        gun[stat] = str(have + gained[stat])
+        room = max(0, limits[stat] - int(gun.get(stat) or 0))
+        food_points = min(room, math.floor(grow_n * sum(_feed_value(g, stat, m) for g in eaten)))
+        wasted += max(0, capsules - (room - food_points))
+        gained[stat] = min(room, food_points + capsules)
+    for _ in range(wasted - int(cfg.get("capsule_overflow_threthod") or 10)):
+        stat = next((x for x in ("pow", "dodge", "hit", "rate") if gained[x] < limits[x] - int(gun.get(x) or 0)), None)
+        if stat is None:
+            break
+        gained[stat] += 1
+    for stat in grow_m:
+        gun[stat] = str(int(gun.get(stat) or 0) + gained[stat])
     state["gun_with_user_info"] = [g for g in guns_owned if str(g["id"]) not in food]
     # the client sets the doll's stats to these (FeedController.RequestEatGunHandle), so they are the new totals
     return {stat: int(gun[stat]) for stat in grow_m}

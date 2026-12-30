@@ -231,6 +231,9 @@ def _index_reply(req, store, acct):
         log.info("your save: first maps of permanent events opened: %s", opened)
     if mod_save.unworn_missing(state):
         log.info("your save: equipment slots naming equipment you no longer have emptied")
+    fixed = formation.settle_echelons(state)
+    if fixed:
+        log.info("your save: echelons %s keep their dolls (an old Coalition roster under them removed)", ", ".join(fixed))
     store.save_player(req.uid, state)
     # "_" keys are the server's own bookkeeping (e.g. "_mission"), not client data.
     reply = {k: v for k, v in state.items() if not k.startswith("_")}

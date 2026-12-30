@@ -31,7 +31,7 @@ import time
 from functools import lru_cache
 
 from . import stc
-from .inventory import TRAINING_SECONDS_PER_LEVEL, _remove_keyed
+from .inventory import _remove_keyed, train_seconds
 from .workshop import STAT_KEYS, _find, _talents, equips
 
 MAX_MOD = 3
@@ -207,6 +207,14 @@ def sangvis_resolution(state, body):
     return "1"
 
 
+SANGVIS_SKILL_FIELDS = {1: "skill1", 2: "skill2", 3: "skill3", 4: "skill_advance"}
+
+
+def _sangvis_skill(unit, skill):
+    row = next((r for r in stc.table("sangvis") if str(r["id"]) == str(unit.get("sangvis_id"))), {})
+    return int(str(row.get(SANGVIS_SKILL_FIELDS.get(int(skill), "")) or 0).split(",")[0] or 0)
+
+
 def sangvis_skill_upgrade(state, body):
     body = body or {}
     s = _unit(state, "sangvis", body)
@@ -221,7 +229,7 @@ def sangvis_skill_upgrade(state, body):
     cur = int(s.get(f"skill{skill}") or 1)
     acts.append({"upgrade_slot": slot, "gun_with_user_id": 0, "sangvis_with_user_id": str(s["id"]),
                  "fairy_with_user_id": 0, "skill": skill, "to_level": to_level,
-                 "end_time": int(time.time()) + TRAINING_SECONDS_PER_LEVEL * max(1, to_level - cur)})
+                 "end_time": int(time.time()) + train_seconds(state, _sangvis_skill(s, skill), cur + 1)})
     state["upgrade_act_info"] = acts
     return "1"
 
@@ -346,8 +354,14 @@ def _squad(state, sid):
     return next((q for q in squads if str(q["id"]) == str(sid)), None)
 
 
+def _squad_skill(q, skill):
+    row = next((r for r in stc.table("squad") if str(r["id"]) == str(q.get("squad_id"))), {})
+    return int(str(row.get(f"skill{int(skill)}") or 0).split(",")[0] or 0)
+
+
 def squad_up_skill(state, body):
-    from .inventory import TRAINING_SECONDS_PER_LEVEL
+    """Squad/upSkill: a timed one ends after every level's training time from the current one to to_level
+    (Data$$GetSquadSkillRangeTrainTimeAndCost adds each level's BattleSkillCfg trainTime)."""
     body = body or {}
     q = _squad(state, body.get("squad_with_user_id") or 0)
     if q is None:
@@ -360,7 +374,8 @@ def squad_up_skill(state, body):
         return {"squad_skill_slot": slot}
     acts = [a for a in state.get("squad_skill_act_info") or [] if int(a["squad_skill_slot"]) != slot]
     acts.append({"squad_with_user_id": str(q["id"]), "squad_skill_slot": slot, "skill": skill, "to_level": to_level,
-                 "end_time": int(time.time()) + TRAINING_SECONDS_PER_LEVEL * max(1, to_level - int(q.get(key) or 1))})
+                 "end_time": int(time.time()) + sum(train_seconds(state, _squad_skill(q, skill), lv)
+                                                    for lv in range(int(q.get(key) or 1) + 1, to_level + 1))})
     state["squad_skill_act_info"] = acts
     return {"squad_skill_slot": slot}
 

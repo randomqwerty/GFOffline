@@ -50,7 +50,7 @@ def gun_rec(gun_id, level=1, number=1):
     (doc/stc-guide/01), times the links (player report)."""
     g = guns()[gun_id]
     t = _type_info(g["type"])
-    per = (5 + (min(100, level) - 1) * 0.05) * t["basic_attribute_rec"] * float(g["ratio_rec"] or 0) / 100
+    per = (5 + (level - 1) * 0.05) * t["basic_attribute_rec"] * float(g["ratio_rec"] or 0) / 100
     return math.ceil(round(per, 6)) * number
 
 

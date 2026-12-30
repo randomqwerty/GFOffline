@@ -102,15 +102,36 @@ def write_story(mod_name, name, text):
 
 
 def import_story(mod_name, files):
-    """Text files people already have: [{"name", "text"}]. Nothing is stored if a name doesn't match a story of the game."""
+    """Text files people already have: [{"name", "text"}]. One named like a story of the game replaces it; any other
+    becomes a new scene of the mod (scenes.py), titled by its file name. Nothing is stored if one can't be read."""
+    import scenes
+    game, new = [], []
     for item in files:
-        _check_name(item.get("name"))
-    out = {}
-    for item in files:
-        problems = write_story(mod_name, item["name"], item.get("text") or "")
+        name, text = str(item.get("name") or ""), str(item.get("text") or "").lstrip("\ufeff")
+        if STORY_NAME.fullmatch(name) and name.lower() in originals():
+            game.append((name, text))
+            continue
+        stem = re.sub(r"\.txt$", "", name, flags=re.I).strip() or "Story"
+        got = scenes.from_text(text)
+        if not any(l.get("locked") is None for l in got["lines"]):
+            raise ValueError(f"{name}: there are no story lines in it (who is on stage || effects : text)")
+        try:
+            scenes._clean({"title": stem, "plays": [], "lines": got["lines"]})
+        except ValueError as e:
+            raise ValueError(f"{name}: {e}")
+        new.append((name, stem, got))
+    out, added = {}, []
+    for name, text in game:
+        problems = write_story(mod_name, name, text)
         if problems:
-            out[item["name"]] = problems
-    return {"count": len(files), "problems": out}
+            out[name] = problems
+    for name, stem, got in new:
+        res = scenes.save(mod_name, "story", {"id": "", "title": stem, "plays": [], "lines": got["lines"]})
+        added.append({"id": res["id"], "title": stem})
+        problems = list(dict.fromkeys(got["problems"] + [p for p in res.get("problems") or [] if p.startswith("Line ")]))
+        if problems:
+            out[name] = problems
+    return {"count": len(files), "problems": out, "scenes": added}
 
 
 # ---------------------------------------------------------------------------- event listings

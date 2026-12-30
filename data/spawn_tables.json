@@ -4882,7 +4882,7 @@
   },
   "11118": {
    "_name": "Waterfall",
-   "_source": "Ranking guide (LS Visual Guide.jpeg labels, the CN table's three regions; grid A-M = stc x -3600 + 600n, rows 1-9 = y 3600 - 600(n-1)). Left = columns A-E, left of F (confirmed by the user) (D1, C9, and A4/A5/A7/B3 once they are heliports); middle = right of F, row 6 and below (I7, I9, K7, M6); upper right = right of F, above row 6 (H3, H5, J1, J3, J5, L3, L4, L5, M2, K3). Teams of a band are equally likely; the last band runs on past the guide's turn 5. A4/A5/A7/B3/K3 turning into heliports with 6549265 when enemy turn 3 ends (the user's footage) is missions.TURN_SPOT_TRANS. Turn bands are map turns (confirmed).",
+   "_source": "Ranking guide (LS Visual Guide.jpeg labels, the CN table's three regions; grid A-M = stc x -3600 + 600n, rows 1-9 = y 3600 - 600(n-1)). Left = columns A-E, left of F (confirmed by the user) (D1, C9, A4/A5/A7/B3 once they are heliports, and our starting C3/C4/C5/D3/D5 once the enemy holds them: recorded, ls ranking, C3/C4/C5 spawned ID63-67 on turns 4-5); middle = right of F, row 6 and below (I7, I9, K7, M6), and H3 / H5 (recorded: ls ranking, 7 spawns of ID53/55/56/57 on them, turns 2-5); upper right = right of F, above row 6 (J1, J3, J5, L3, L4, L5, M2, K3). Teams of a band are equally likely; the last band runs on past the guide's turn 5. A4/A5/A7/B3/K3 turning into heliports with 6549265 when enemy turn 3 ends (the user's footage) is missions.TURN_SPOT_TRANS. Turn bands are map turns (confirmed).",
    "spawns": [
     {
      "spot": 66764,
@@ -5325,34 +5325,6 @@
      "_region": "middle"
     },
     {
-     "spot": 66758,
-     "teams": [
-      {
-       "team": 6549242
-      },
-      {
-       "team": 6549241
-      }
-     ],
-     "from_turn": 1,
-     "_region": "upper right",
-     "to_turn": 1
-    },
-    {
-     "spot": 66739,
-     "teams": [
-      {
-       "team": 6549242
-      },
-      {
-       "team": 6549241
-      }
-     ],
-     "from_turn": 1,
-     "_region": "upper right",
-     "to_turn": 1
-    },
-    {
      "spot": 66773,
      "teams": [
       {
@@ -5465,34 +5437,6 @@
      "to_turn": 1
     },
     {
-     "spot": 66758,
-     "teams": [
-      {
-       "team": 6549243
-      },
-      {
-       "team": 6549244
-      }
-     ],
-     "from_turn": 2,
-     "_region": "upper right",
-     "to_turn": 3
-    },
-    {
-     "spot": 66739,
-     "teams": [
-      {
-       "team": 6549243
-      },
-      {
-       "team": 6549244
-      }
-     ],
-     "from_turn": 2,
-     "_region": "upper right",
-     "to_turn": 3
-    },
-    {
      "spot": 66773,
      "teams": [
       {
@@ -5603,38 +5547,6 @@
      "from_turn": 2,
      "_region": "upper right",
      "to_turn": 3
-    },
-    {
-     "spot": 66758,
-     "teams": [
-      {
-       "team": 6549245
-      },
-      {
-       "team": 6549246
-      },
-      {
-       "team": 6549247
-      }
-     ],
-     "from_turn": 4,
-     "_region": "upper right"
-    },
-    {
-     "spot": 66739,
-     "teams": [
-      {
-       "team": 6549245
-      },
-      {
-       "team": 6549246
-      },
-      {
-       "team": 6549247
-      }
-     ],
-     "from_turn": 4,
-     "_region": "upper right"
     },
     {
      "spot": 66773,
@@ -5763,6 +5675,314 @@
      ],
      "from_turn": 4,
      "_region": "upper right"
+    },
+    {
+     "spot": 66758,
+     "teams": [
+      {
+       "team": 6549251
+      },
+      {
+       "team": 6549252
+      }
+     ],
+     "from_turn": 1,
+     "_region": "middle",
+     "to_turn": 1
+    },
+    {
+     "spot": 66758,
+     "teams": [
+      {
+       "team": 6549254
+      },
+      {
+       "team": 6549253
+      }
+     ],
+     "from_turn": 2,
+     "_region": "middle",
+     "to_turn": 3
+    },
+    {
+     "spot": 66758,
+     "teams": [
+      {
+       "team": 6549255
+      },
+      {
+       "team": 6549256
+      },
+      {
+       "team": 6549257
+      }
+     ],
+     "from_turn": 4,
+     "_region": "middle"
+    },
+    {
+     "spot": 66739,
+     "teams": [
+      {
+       "team": 6549251
+      },
+      {
+       "team": 6549252
+      }
+     ],
+     "from_turn": 1,
+     "_region": "middle",
+     "to_turn": 1
+    },
+    {
+     "spot": 66739,
+     "teams": [
+      {
+       "team": 6549254
+      },
+      {
+       "team": 6549253
+      }
+     ],
+     "from_turn": 2,
+     "_region": "middle",
+     "to_turn": 3
+    },
+    {
+     "spot": 66739,
+     "teams": [
+      {
+       "team": 6549255
+      },
+      {
+       "team": 6549256
+      },
+      {
+       "team": 6549257
+      }
+     ],
+     "from_turn": 4,
+     "_region": "middle"
+    },
+    {
+     "spot": 66752,
+     "teams": [
+      {
+       "team": 6549262
+      },
+      {
+       "team": 6549261
+      }
+     ],
+     "from_turn": 1,
+     "_region": "left",
+     "to_turn": 2
+    },
+    {
+     "spot": 66752,
+     "teams": [
+      {
+       "team": 6549264
+      },
+      {
+       "team": 6549263
+      }
+     ],
+     "from_turn": 3,
+     "_region": "left",
+     "to_turn": 4
+    },
+    {
+     "spot": 66752,
+     "teams": [
+      {
+       "team": 6549265
+      },
+      {
+       "team": 6549266
+      },
+      {
+       "team": 6549267
+      }
+     ],
+     "from_turn": 5,
+     "_region": "left"
+    },
+    {
+     "spot": 66753,
+     "teams": [
+      {
+       "team": 6549262
+      },
+      {
+       "team": 6549261
+      }
+     ],
+     "from_turn": 1,
+     "_region": "left",
+     "to_turn": 2
+    },
+    {
+     "spot": 66753,
+     "teams": [
+      {
+       "team": 6549264
+      },
+      {
+       "team": 6549263
+      }
+     ],
+     "from_turn": 3,
+     "_region": "left",
+     "to_turn": 4
+    },
+    {
+     "spot": 66753,
+     "teams": [
+      {
+       "team": 6549265
+      },
+      {
+       "team": 6549266
+      },
+      {
+       "team": 6549267
+      }
+     ],
+     "from_turn": 5,
+     "_region": "left"
+    },
+    {
+     "spot": 66754,
+     "teams": [
+      {
+       "team": 6549262
+      },
+      {
+       "team": 6549261
+      }
+     ],
+     "from_turn": 1,
+     "_region": "left",
+     "to_turn": 2
+    },
+    {
+     "spot": 66754,
+     "teams": [
+      {
+       "team": 6549264
+      },
+      {
+       "team": 6549263
+      }
+     ],
+     "from_turn": 3,
+     "_region": "left",
+     "to_turn": 4
+    },
+    {
+     "spot": 66754,
+     "teams": [
+      {
+       "team": 6549265
+      },
+      {
+       "team": 6549266
+      },
+      {
+       "team": 6549267
+      }
+     ],
+     "from_turn": 5,
+     "_region": "left"
+    },
+    {
+     "spot": 66751,
+     "teams": [
+      {
+       "team": 6549262
+      },
+      {
+       "team": 6549261
+      }
+     ],
+     "from_turn": 1,
+     "_region": "left",
+     "to_turn": 2
+    },
+    {
+     "spot": 66751,
+     "teams": [
+      {
+       "team": 6549264
+      },
+      {
+       "team": 6549263
+      }
+     ],
+     "from_turn": 3,
+     "_region": "left",
+     "to_turn": 4
+    },
+    {
+     "spot": 66751,
+     "teams": [
+      {
+       "team": 6549265
+      },
+      {
+       "team": 6549266
+      },
+      {
+       "team": 6549267
+      }
+     ],
+     "from_turn": 5,
+     "_region": "left"
+    },
+    {
+     "spot": 66749,
+     "teams": [
+      {
+       "team": 6549262
+      },
+      {
+       "team": 6549261
+      }
+     ],
+     "from_turn": 1,
+     "_region": "left",
+     "to_turn": 2
+    },
+    {
+     "spot": 66749,
+     "teams": [
+      {
+       "team": 6549264
+      },
+      {
+       "team": 6549263
+      }
+     ],
+     "from_turn": 3,
+     "_region": "left",
+     "to_turn": 4
+    },
+    {
+     "spot": 66749,
+     "teams": [
+      {
+       "team": 6549265
+      },
+      {
+       "team": 6549266
+      },
+      {
+       "team": 6549267
+      }
+     ],
+     "from_turn": 5,
+     "_region": "left"
     }
    ]
   },

@@ -53,8 +53,9 @@ MANIFEST = BUILD_DIR / "manifest.json"
 # buffed tiles outside the shown 3x3 are dropped, and a skin's live2d row is added for custom art with a base look; 10: each
 # layer of a map's map_information has its three parts; 11: fog and background settings have no more layers than
 # the map); 12: supply and repair points without durability get the game's usual uses; 13: 0 counts as
-# empty there).
-BUILD_REVISION = 13
+# empty there; 14: every new mod map has a clear-prize row, clear rewards, and a boss team for its picture;
+# 15: portals without a look get the game's teleporter look, and the manifest lists the new maps).
+BUILD_REVISION = 15
 STORY_CUE = re.compile(r"<(?!/?Speaker\b)[^<>]+>[^<>|;]*")
 
 
@@ -653,6 +654,79 @@ def write_catchdata(lines):
     return bytes(b ^ stc.CATCHDATA_KEY[i % len(stc.CATCHDATA_KEY)] for i, b in enumerate(packed))
 
 
+# A map's first-clear prize. The client's mission screen looks each map up in catchdata
+# mission_event_prize_info and reports "MissionEventPrize中未找到Mission" for one it can't find
+# (SpecialMissionSpotInfo.Init), so every new mod map gets a row: prize 0 (none) unless its map_rules
+# "clear_reward" (prize-table fields: mp, ammo, mre, part, core, gem, gun_id, item_ids "id-n,...", ...)
+# asks for one, which gets its own prize row (gfserver/missions._first_clear_reward mails it).
+CLEAR_PRIZE_TABLE = "mission_event_prize_info"
+CLEAR_PRIZE_FROM = 9500001
+CLEAR_REWARD_FIELDS = ("user_exp", "mp", "ammo", "mre", "part", "core", "gem", "gun_id", "item_ids", "equip_ids",
+                       "fairy_ids", "gift", "furniture", "coins")
+
+
+def clear_prizes(mods, tables, lines):
+    """Add each new mod map's mission_event_prize_info row (and prize row) to its mod, after id clashes are fixed."""
+    found = next((json.loads(l)[CLEAR_PRIZE_TABLE] for l in lines if l.lstrip().startswith('{"%s"' % CLEAR_PRIZE_TABLE)), [])
+    have = {str(r["mission_id"]) for r in found}
+    template = next((r for r in found if str(r.get("prize_id")) == "0"), None)
+    if template is None:
+        return
+    base_maps = {str(r["id"]) for r in tables.get("mission", ())}
+    used = {str(r["id"]) for r in tables.get("prize", ())} | {
+        str(r.get("id")) for m in mods for r in m["tables"].get("prize", [])}
+    fresh = (i for i in range(CLEAR_PRIZE_FROM, 10 ** 7) if str(i) not in used)
+    for m in mods:
+        mine = {str(r.get("mission_id")) for r in m["catchdata"].get(CLEAR_PRIZE_TABLE, [])}
+        for r in sorted(m["tables"].get("mission", []), key=lambda r: int(r["id"])):
+            mid = str(r["id"])
+            if r.get("_delete") or mid in base_maps or mid in have or mid in mine:
+                continue
+            want = (m.get("map_rules") or {}).get(mid, {}).get("clear_reward") or {}
+            want = {k: v for k, v in want.items() if k in CLEAR_REWARD_FIELDS and str(v).strip() not in ("", "0")}
+            prize = 0
+            if want:
+                prize = next(fresh)
+                name = m["text"].get("mission-1%07d" % int(mid)) or f"map {mid}"
+                m["tables"].setdefault("prize", []).append(
+                    dict(want, id=prize, name="prize-1%07d" % prize, content="prize-2%07d" % prize))
+                m["text"].setdefault("prize-1%07d" % prize, f"Cleared {name.strip()}")
+                m["text"].setdefault("prize-2%07d" % prize, f"The reward for clearing {name.strip()}.")
+            m["catchdata"].setdefault(CLEAR_PRIZE_TABLE, []).append(dict(template, mission_id=mid, prize_id=str(prize)))
+            have.add(mid)
+
+
+def auto_boss(tables, changed, base_missions, rules):
+    """A new mod map without a boss team gets one, for the picture on its mission list button: the client shows
+    its boss team leader's Pics/Icons/Mission/<code> and nothing with no boss team (MissionSelectionMissionBarController
+    .refreshPanel, MissionInfo.boss). 2,504 game maps name one without a kill-the-boss goal; most are ordinary
+    enemies. A team led by a boss (enemy type 1) first, else the first team on its nodes or in its spawns."""
+    if not {"spot", "enemy_team", "enemy_character_type"} <= set(tables):
+        return []
+    base = {str(r["id"]) for r in base_missions}
+    teams = {int(r["id"]): r for r in tables["enemy_team"]}
+    kinds = {int(r["id"]): int(r.get("type") or 0) for r in tables["enemy_character_type"]}
+    spots = {}
+    for sp in tables["spot"]:
+        if int(sp.get("enemy_team_id") or 0):
+            spots.setdefault(int(sp["mission_id"]), []).append((int(sp["id"]), int(sp["enemy_team_id"])))
+    out = []
+    for r in tables["mission"]:
+        mid = str(r["id"])
+        if mid not in changed["mission"] or mid in base or str(r.get("boss_team_id") or "").strip(" 0"):
+            continue
+        found = [t for _, t in sorted(spots.get(int(mid), []))]
+        for rule in (rules.get(mid) or {}).get("spawns") or []:
+            found += [int(t["team"]) for t in rule.get("teams") or [] if str(t.get("team", "")).lstrip("-").isdigit()]
+        found = [t for t in dict.fromkeys(found) if t in teams]
+        if not found:
+            continue
+        boss = next((t for t in found if kinds.get(int(teams[t].get("enemy_leader") or 0)) == 1), found[0])
+        r["boss_team_id"] = str(boss)
+        out.append(f"map {mid}: boss team {boss} (for its mission list picture)")
+    return out
+
+
 def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
     """Merge mods into the base package; write <out>/stc/*, the zip and manifest.json.
 
@@ -681,6 +755,11 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
             need |= set(COPY_TABLES)
     if _base_looks(mods):
         need |= {"live2d", "gun"}
+    if any((r or {}).get("clear_reward") for m in mods for r in (m.get("map_rules") or {}).values()):
+        need.add("prize")
+    if any(not r.get("_delete") and not str(r.get("boss_team_id") or "").strip(" 0")
+           for m in mods for r in m["tables"].get("mission", [])):
+        need |= {"mission", "spot", "enemy_team", "enemy_character_type"}       # auto_boss
     tables = {}
     for t in sorted(need):
         tid, fields = schema[t]
@@ -694,6 +773,10 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
 
     problems = fix_clashes(mods, tables, schema, save=write and Path(out_dir) == BUILD_DIR)
     problems += overlaps(mods, tables, schema)
+    lines = None
+    if any(not r.get("_delete") for m in mods for r in m["tables"].get("mission", [])):
+        lines = read_catchdata(files["catchdata.dat"])
+        clear_prizes(mods, tables, lines)
     originals = {t: tables[t] for t in touched}
     changed = {}
     for m in mods:
@@ -703,9 +786,13 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
             log(f"  {m['name']}: {t} {len(keys)} row(s)")
 
     copies = copy_maps(_copied_missions(mods), tables, changed)
+    if "mission" in changed:
+        for msg in auto_boss(tables, changed, originals.get("mission", ()), _merged_map_rules(mods)):
+            log(f"  {msg}")
     if "spot" in changed:
         changed["spot"] |= two_sided_lines(tables["spot"], changed["spot"])
         changed["spot"] |= supply_uses(tables["spot"], changed["spot"])
+        changed["spot"] |= portal_looks(tables["spot"], changed["spot"])
     for r in tables.get("mission", ()) if "mission" in changed else ():
         if str(r["id"]) in changed["mission"] and r.get("map_information"):
             full = full_map_information(r["map_information"])
@@ -721,10 +808,9 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
     if looks:
         changed.setdefault("live2d", set()).update(looks)
 
-    lines = None
     cd_changed = {}
     if any(m["catchdata"] for m in mods):
-        lines = read_catchdata(files["catchdata.dat"])
+        lines = lines or read_catchdata(files["catchdata.dat"])
         parsed = [json.loads(l) for l in lines]
         names = {next(iter(d)): i for i, d in enumerate(parsed)}
         for m in mods:
@@ -803,6 +889,8 @@ def build(mods=None, out_dir=BUILD_DIR, log=print, write=True, load_table=None):
         "map_skill_rules": skill_rules,
         "banners": banners,
         "copies": copies,
+        "new_missions": sorted(int(k) for k in changed.get("mission", ())
+                               if str(k) not in {str(r["id"]) for r in originals.get("mission", ())}),
         "build_revision": BUILD_REVISION,
         "problems": problems,
     }
@@ -995,6 +1083,33 @@ def supply_uses(spots, keys):
         default = SPOT_USES.get(int(r.get("type") or 0))
         if default and str(r["id"]) in keys and str(r.get("durability") or "").strip() in ("", "0"):
             r["durability"] = default
+            out.add(str(r["id"]))
+    return out
+
+
+PORTAL_LOOK = "1008,1009,1010"        # mission_effect_config: the game's teleporter entrance ...
+PORTAL_EXIT_LOOK = "1011,1009,1012"   # ... and exit (Mod Studio map.js PORTAL_LOOK / PORTAL_EXIT_LOOK)
+
+
+def portal_looks(spots, keys):
+    """Changed nodes with a portal (auto_teleport "<to,...>|<marker>|<sides>:<from,...>") and no look (spot_effect) get
+    the game's teleporter look, and the nodes they lead to the exit look, so portals saved before the studio set
+    looks show in game. Returns the keys of the rows changed."""
+    keys, out = {str(k) for k in keys}, set()
+    by_id = {str(r["id"]): r for r in spots}
+    exits = set()
+    for r in spots:
+        text = str(r.get("auto_teleport") or "").strip()
+        if str(r["id"]) not in keys or not text or text == "0":
+            continue
+        exits |= {x for x in text.split("|")[0].split(",") if x.strip().isdigit()}
+        if not str(r.get("spot_effect") or "").strip(" 0"):
+            r["spot_effect"] = PORTAL_LOOK
+            out.add(str(r["id"]))
+    for x in exits:
+        r = by_id.get(x.strip())
+        if r is not None and not str(r.get("spot_effect") or "").strip(" 0") and not str(r.get("auto_teleport") or "").strip(" 0"):
+            r["spot_effect"] = PORTAL_EXIT_LOOK
             out.add(str(r["id"]))
     return out
 
@@ -1284,6 +1399,11 @@ def stale():
         return bool(mods)
     return (m.get("digest") != digest(mods) or [x["name"] for x in m["mods"]] != [x["name"] for x in mods]
             or (bool(mods) and m.get("build_revision", 2) != BUILD_REVISION))
+
+
+def new_mission(mission_id):
+    """The map is one a mod made (not a game map a mod changed)."""
+    return int(mission_id) in ((manifest() or {}).get("new_missions") or ())
 
 
 def map_rules(mission_id):
@@ -1586,15 +1706,24 @@ def _equips():
     return {int(r["id"]) for r in stc.table("equip")}
 
 
-def sangvis_life(sangvis_id):
-    """Whole-unit HP at level 100, 5 stars, size 5 and max resolution (doc/stc-guide/10):
-    ceil((res_hp + 139 x ratio_hp x eat x 110 x adv_hp x class_hp / 1e8 / formation) x models)."""
+def sangvis_life(sangvis_id, unit=None):
+    """Whole-unit HP (doc/stc-guide/10; exact for every unit of a recorded save), of a save record's level, stars,
+    size and resolution, else at level 100, 5 stars, size 5 and max resolution:
+    ceil((res_hp + (level + 39) x ratio_hp x eat x size x adv_hp x class_hp / 1e8 / formation) x models)."""
+    from . import missions
     row = _sangvis()[sangvis_id]
+    unit = unit or {}
     cls = next(r for r in stc.table("sangvis_type") if r["id"] == row["type"])
-    adv = next(r for r in stc.table("sangvis_advance") if r["lv"] == 5)
-    res = max((r for r in stc.table("sangvis_resolution") if r["group_id"] == row["resolution"]),
-              key=lambda r: r["lv"], default={"resolution_hp": 0, "resolution_number": 1})
-    per = (139 * float(row["ratio_hp"] or 0) * float(row["eat_ratio"] or 0) * 110 * float(adv["advance_hp"])
+    stars = int(unit.get("sangvis_advance") or 5)
+    adv = next((r for r in stc.table("sangvis_advance") if r["lv"] == stars), {"advance_hp": 0})
+    own = [r for r in stc.table("sangvis_resolution") if r["group_id"] == row["resolution"]]
+    lv = int(unit["sangvis_resolution_level"]) if unit.get("sangvis_resolution_level") not in (None, "") else None
+    res = (next((r for r in own if r["lv"] == lv), None) if lv is not None else max(own, key=lambda r: r["lv"], default=None)) \
+        or {"resolution_hp": 0, "resolution_number": 1}
+    shapes = dict(x.split(":") for x in missions._game_config("sangvis_shape_val", "0:100").split(",") if ":" in x)
+    size = float(shapes.get(str(unit.get("sangvis_shape_n", 5)), 100))
+    level = min(100, int(unit.get("sangvis_level") or 100))
+    per = ((level + 39) * float(row["ratio_hp"] or 0) * float(row["eat_ratio"] or 0) * size * float(adv["advance_hp"])
            * float(cls["basic_hp"]) / 1e8 / max(1, int(row["formation"] or 1)))
     return math.ceil(round((float(res["resolution_hp"] or 0) + per) * int(res["resolution_number"] or 1), 6))
 
@@ -1624,11 +1753,11 @@ def new_sangvis_record(state, sangvis_id, uid):
         "skill3": "1" if int(row["skill3"] or 0) else "0", "skill_advance": "1",
         "chip1": "0", "chip2": "0", "can_click": "0",
         "favor": "0", "favor_toplimit": "1000000", "max_favor": "1000000",
-        # APPROXIMATION: level-1 HP formula unknown; ratio_hp is the closest per-unit number.
-        "life": str(max(1, int(row["ratio_hp"] or 0))),
+        "life": "0",
         "sign": "0", "soul_bond": "0", "soul_bond_time": "0", "skin": "0", "special_effect": "0",
         "is_locked": "0", "is_collect": "0",
     }
+    rec["life"] = str(max(1, sangvis_life(sangvis_id, rec)))
     state.setdefault("sangvis_with_user_info", []).append(rec)
     collected = state.setdefault("sangvis_capture_collect_info", [])
     if str(sangvis_id) not in collected:

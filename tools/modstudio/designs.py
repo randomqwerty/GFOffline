@@ -214,13 +214,20 @@ def _get(mod_name, kind, eid):
         texts = {f: w.text_of(text, row.get(f)) for f in ("name", "mission_describe")}
         open_ = mod is not None and w.get_grant(mod, "missions", eid) is not None
         spawns = rules["spawns"] if "spawns" in rules else _default_spawns(eid)
+        reveal = dict(rules["reveal"], custom=True) if isinstance(rules.get("reveal"), dict) else {"custom": False}
         d = dict(models.map_design(row, spots, spawns, texts, open_), icon=rules.get("icon") or "",
-                 move_order=rules.get("move_order") or {})
+                 move_order=rules.get("move_order") or {}, reveal=reveal, events=rules.get("events") or [],
+                 supply_flags=_flag_batches(rules.get("supply_flags")) or _default_flags(eid),
+                 clear_reward=_reward_design(rules.get("clear_reward")))
         if rules.get("default_ai") in models.MAP_AI_WORDS:
             d["base_ai"] = rules["default_ai"]
         if d.get("score") is not None:
             d["score"]["defeat"] = int(rules.get("defeat_points", d["score"].get("echelon_out") or 0))
+            d["score"]["line"] = [int(x) for x in rules.get("supply_line") or []]
+            d["score"]["line_each"] = bool(rules.get("supply_line_each"))
         flags = _flags(mod, "mission", eid)
+        from gfserver import missions
+        d["server_rules"] = missions.server_rules(eid) if flags["in_base"] else {}
         if not flags["in_base"] and not str(row.get("integration_switch") or "").strip():
             d["repair"] = True      # maps made before the repair switch was set: allow it unless turned off
         return dict(d, kind=kind, **flags)
@@ -230,6 +237,10 @@ def _get(mod_name, kind, eid):
         members = [gia[x] for x in str(row.get("guns") or "").split(",") if x.strip() in gia]
         d = models.ally_design(row, members, w.text_of(text, row.get("name")))
         return dict(d, kind=kind, **_flags(mod, "ally_team", eid))
+    if kind == "environment":
+        row = w.world_index("fight_environment_skill")[str(eid)]
+        d = models.env_design(row, {f: w.text_of(text, row.get(f)) for f in ("name", "desc")})
+        return dict(d, kind=kind, **_flags(mod, "fight_environment_skill", eid))
     if kind == "building":
         row = w.world_index("building")[str(eid)]
         d = models.building_design(row, {f: w.text_of(text, row.get(f)) for f in ("name", "des")})
@@ -288,9 +299,9 @@ def new(kind, template=None, gun_type=1):
         d.update(copy=int(template) if t else 90001, id=w.free_ids("enemy_character_type")[0])
         if not t:
             d["name"] = ""
-    elif kind in ("ally", "building"):
-        table = "ally_team" if kind == "ally" else "building"
-        src = template if t else 1
+    elif kind in ("ally", "building", "environment"):
+        table = {"ally": "ally_team", "building": "building", "environment": "fight_environment_skill"}[kind]
+        src = template if t else (706 if kind == "environment" else 1)
         d = get(None, kind, src)
         d.update(copy=int(src), id=w.free_ids(table)[0])
         if not t:
@@ -314,12 +325,28 @@ def new(kind, template=None, gun_type=1):
                 s["id"] = int(remap[str(s["id"])])
                 s["route"] = w._remap_list(s.get("route"), remap)
                 s["map_route"] = w._remap_list(s.get("map_route"), remap)
+                if s.get("auto_teleport"):      # exits and from-nodes; the map marker between them is no node
+                    parts = str(s["auto_teleport"]).split("|")
+                    s["auto_teleport"] = "|".join(w._remap_list(x, remap) if i != 1 else x for i, x in enumerate(parts))
             for r in d["spawns"]:
                 for k in ("spot", "after_destroyed"):
                     if r.get(k) is not None:
                         r[k] = int(remap.get(str(r[k]), r[k]))
                 if r.get("spots"):
                     r["spots"] = [int(remap.get(str(x), x)) for x in r["spots"]]
+            # rules naming nodes follow them onto the copy's own ids
+            new = lambda xs: [int(remap.get(str(x), x)) for x in xs or []]
+            for ev in d.get("events") or []:
+                ev["nodes"] = new(ev.get("nodes"))
+                if ev.get("at"):
+                    ev["at"] = new(ev["at"])
+            for key in ("never",):
+                if (d.get("reveal") or {}).get(key):
+                    d["reveal"][key] = new(d["reveal"][key])
+            for area in (d.get("reveal") or {}).get("areas") or []:
+                area.update(keys=new(area.get("keys")), nodes=new(area.get("nodes")))
+            for batch in d.get("supply_flags") or []:
+                batch["nodes"] = new(batch.get("nodes"))
         else:
             row = w.blank_entity("map")["row"]
             d = dict(models.map_design(row, [], [], {}, True), copy=None)
@@ -366,7 +393,7 @@ def _base_row(table, design):
     if table == "squad":
         return dict(idx[str(HOC_TEMPLATE.get(int(design.get("type") or 1), 1))])
     return dict(idx[{"sangvis": "1001", "enemy_character_type": "90001", "enemy_team": "1", "ally_team": "1", "building": "1",
-                     "fairy": str(FAIRY_TEMPLATE)}[table]])
+                     "fairy": str(FAIRY_TEMPLATE), "fight_environment_skill": "706"}[table]])
 
 
 def _resolution_of(row):
@@ -374,6 +401,36 @@ def _resolution_of(row):
 
 
 # ---------------------------------------------------------------------------- save
+
+def _flag_batches(flags):
+    """map_rules "supply_flags" (one batch, or a list) as the editor's list of batches."""
+    return [b for b in (flags if isinstance(flags, list) else [flags]) if isinstance(b, dict) and b.get("nodes")]
+
+
+def _default_flags(mid):
+    """A game map's own supply flags (the stc's random_line_spot, RALLY_MOVES), as the editor shows them."""
+    from gfserver import missions
+    nodes = [x for x in missions._ids((missions._missions().get(int(mid)) or {}).get("random_line_spot")) if x]
+    moves = list((missions.RALLY_MOVES.get(int(mid)) or {}).get("turns") or ()) if nodes else []
+    return [{"nodes": nodes, "count": 1, "moves": moves}] if nodes else []
+
+
+def _event_links(d):
+    """{node: {linked node}} for the map's "link" events (gfserver/missions._own_events), both ends."""
+    out = {}
+    for ev in d.get("events") or []:
+        if isinstance(ev, dict) and ev.get("do") == "link":
+            nodes = [str(x) for x in ev.get("nodes") or [] if str(x).isdigit()]
+            for a, b in zip(nodes, nodes[1:]):
+                out.setdefault(a, set()).add(b)
+                out.setdefault(b, set()).add(a)
+    return out
+
+
+def _with_links(spot, drawn):
+    have = [x for x in str(spot.get("map_route") or spot.get("route") or "").split(",") if x.strip()]
+    return ",".join(have + sorted((drawn.get(str(spot["id"])) or set()) - set(have), key=int))
+
 
 def _default_spawns(mid):
     """A game map's own spawns, as the server plays them without a mod (gfserver/missions.py: its shipped
@@ -407,6 +464,107 @@ def _check_deploy(d):
     from gfserver import mods
     raise mods.ModError("The map needs somewhere to deploy: a Command Post or heliport held by Griffin, "
                         "or an allied force on your side.")
+
+
+def _check_supply_hq(d):
+    """A supply line runs from a supply flag to a Command Post held by Griffin (gfserver/missions._supply_lines), so a
+    map with supply flags needs one."""
+    spots = d.get("spots") or []
+    flags = bool(_flag_batches(d.get("supply_flags"))) or any(int(s.get("type") or 0) == 6 for s in spots)
+    if flags and not any(int(s.get("type") or 0) == 1 and int(s.get("belong") or 0) == 1 for s in spots):
+        from gfserver import mods
+        raise mods.ModError("The map has supply flags but no Command Post held by Griffin, so no supply line can be "
+                            "joined. Add one, or take the supply flags out.")
+
+
+def _check_flag_nodes(d, original):
+    """Supply flags stand only on regular nodes, and no event changes a flag node's kind (the flag would be lost).
+    Game maps and their copies keep the game's flags, some on rally points (10342) or a heliport (11320)."""
+    from gfserver import mods
+    types = {int(s["id"]): int(s.get("type") or 0) for s in d.get("spots") or [] if s.get("id") not in (None, "")}
+    flags = {int(x) for b in _flag_batches(d.get("supply_flags")) for x in b["nodes"]}
+    if not original and not d.get("copy"):
+        odd = sorted(x for x in flags if types.get(x) != 2)
+        if odd:
+            raise mods.ModError("Supply flags can only be on regular nodes. Change these nodes to regular ones, or take "
+                                f"them out of Initial Supply Lines: {', '.join(map(str, odd))}.")
+    for i, ev in enumerate(d.get("events") or [], 1):
+        hit = sorted(flags & {int(x) for x in (ev.get("nodes") or [])}) if isinstance(ev, dict) and ev.get("do") == "kind" else []
+        if hit:
+            raise mods.ModError(f"Event {i} changes the kind of supply flag nodes ({', '.join(map(str, hit))}). "
+                                "Supply flag nodes can't change kind: take them out of the event or out of Initial Supply Lines.")
+
+
+def _portal(text):
+    """A spot's auto_teleport (gfserver/missions._portals) as (to, map marker, sides, from), or None: no portal, or only
+    the way-back note ("0:<from>") the game keeps on a portal's far end."""
+    parts = str(text or "").split("|")
+    if len(parts) < 2:
+        return None
+    to = [int(x) for x in parts[0].split(",") if x.strip().isdigit() and int(x)]
+    sides, _, froms = (parts[2] if len(parts) > 2 else "1").partition(":")
+    return (to, int(parts[1]) if parts[1].strip().isdigit() else 0,
+            [int(x) for x in sides.split(",") if x.strip().isdigit()] or [1],
+            [int(x) for x in froms.split(",") if x.strip().isdigit() and int(x)])
+
+
+# A map's clear reward: the editor's {"mp", ..., "gem", "gun_id", "items": [{"id", "count"}]} and the map_rules
+# "clear_reward" prize fields (item_ids "id-count,...")
+REWARD_RES = ("mp", "ammo", "mre", "part", "core", "gem")
+
+
+def _reward_design(rule):
+    rule = rule or {}
+    items = []
+    for part in str(rule.get("item_ids") or "").split(","):
+        i, _, n = part.partition("-")
+        if i.strip().isdigit() and int(i):
+            items.append({"id": int(i), "count": int(n) if n.strip().isdigit() else 1})
+    gun = str(rule.get("gun_id") or "0").split("-")[0]
+    return dict({k: int(rule.get(k) or 0) for k in REWARD_RES}, gun_id=int(gun) if gun.isdigit() else 0, items=items)
+
+
+def _reward_rule(d):
+    d = d or {}
+    out = {}
+    for k in REWARD_RES:
+        n = int(d.get(k) or 0)
+        if n < 0:
+            raise mods.ModError("Clear reward amounts can't be below 0.")
+        if n:
+            out[k] = n
+    if int(d.get("gun_id") or 0):
+        out["gun_id"] = str(int(d["gun_id"]))
+    items = [f"{int(it['id'])}-{max(1, int(it.get('count') or 1))}" for it in d.get("items") or [] if int(it.get("id") or 0)]
+    if items:
+        out["item_ids"] = ",".join(items)
+    return out
+
+
+def _check_layers(d):
+    """Every node on one of the map's layers (map_information's), every portal to a node of the map."""
+    from gfserver import mods
+    spots = d.get("spots") or []
+    layers = max(str(d.get("frame") or "").count(";") + 1, 1)
+    have = {int(s["id"]) for s in spots}
+    if d.get("copy"):       # a copy saved before its portals were renumbered names the source's nodes (the build swaps them)
+        have |= {int(r["id"]) for r in w.world_table("spot") if str(r.get("mission_id")) == str(d["copy"])}
+    for s in spots:
+        n = int(s.get("map_num") or 0)
+        if not 0 <= n < layers:
+            raise mods.ModError(f"Node {s['id']} is on layer {n + 1}, but the map has {layers} layer(s).")
+        p = _portal(s.get("auto_teleport"))
+        if p is None:
+            continue
+        to, _, sides, froms = p
+        if not to:
+            raise mods.ModError(f"Node {s['id']}'s portal sends units nowhere: pick where it leads.")
+        for x in to + froms:
+            if x not in have or x == int(s["id"]):
+                raise mods.ModError(f"Node {s['id']}'s portal names node {x}, " +
+                                    ("itself." if x == int(s["id"]) else "which isn't on this map."))
+        if not set(sides) <= {0, 1, 2}:
+            raise mods.ModError(f"Node {s['id']}'s portal: unknown side in {sides}.")
 
 
 def save(mod_name, kind, d, force=False):
@@ -500,6 +658,12 @@ def _save(mod_name, kind, d):
                 w.put_rows(mod, "gun_in_ally", [w.strip_row(r, "gun_in_ally") for r in rows], remove_keys=mine)
                 row["guns"] = ",".join(str(r["id"]) for r in rows)
             _save_row(mod, mod_name, "ally_team", row, d.get("copy"))
+        elif kind == "environment":
+            if int(d.get("skill") or 0) and not any(int(r["skill_group_id"]) == int(d["skill"]) for r in w.world_table("battle_skill_config")):
+                raise ValueError(f"battle skill {d['skill']} not found")
+            row = w.coerce_row("fight_environment_skill", models.env_row(d, _base_row("fight_environment_skill", d)))
+            w.own_texts("fight_environment_skill", row, {"name": d.get("name", ""), "desc": d.get("desc", "")}, mod)
+            _save_row(mod, mod_name, "fight_environment_skill", row, d.get("copy"))
         elif kind == "building":
             row = w.coerce_row("building", models.building_row(d, _base_row("building", d)))
             w.own_texts("building", row, {"name": d.get("name", ""), "des": d.get("desc", "")}, mod)
@@ -530,7 +694,11 @@ def _save(mod_name, kind, d):
             w.put_rows(mod, "enemy_in_team", out + deletes, remove_keys=mine)
         elif kind == "map":
             _check_deploy(d)
+            _check_layers(d)
             original = str(d.get("id")) in {str(r["id"]) for r in w.base().table("mission")}
+            if not original:
+                _check_supply_hq(d)
+            _check_flag_nodes(d, original)
             if not original:        # a game map that is changed stays where it is in the game
                 campaign(mod_name, create=True)
                 mod = w.load_mod(mod_name)
@@ -541,7 +709,9 @@ def _save(mod_name, kind, d):
                 _place_map(mod, mid, d.get("sub"))
             w.own_texts("mission", row, {"name": d.get("name", ""), "mission_describe": d.get("subtitle", "")}, mod)
             _save_row(mod, mod_name, "mission", row, d.get("copy"))
-            spots = [w.coerce_row("spot", dict({k: v for k, v in s.items() if k not in ("win", "ally_side")}, mission_id=mid))
+            drawn = _event_links(d)       # links events open are drawn from the start, both ends (the game's map_route)
+            spots = [w.coerce_row("spot", dict({k: v for k, v in s.items() if k not in ("win", "ally_side")}, mission_id=mid,
+                                               **({"map_route": _with_links(s, drawn)} if str(s.get("id")) in drawn else {})))
                      for s in d.get("spots") or []]
             missing = [s for s in spots if not s["id"]]
             for s, n in zip(missing, w.free_ids("spot", len(missing))):
@@ -554,8 +724,14 @@ def _save(mod_name, kind, d):
             deletes = [{"id": int(k), "_delete": True} for k, r in others.items() if int(r["mission_id"]) == mid and k not in keep]
             w.put_rows(mod, "spot", stored + deletes, remove_keys=old)
             rules = {}
-            if d.get("spawns") and (not original or d["spawns"] != _default_spawns(mid)):
-                rules["spawns"] = d["spawns"]       # a game map left with its own spawns keeps following them
+            spawns = d.get("spawns") or []
+            # a mod's own map always says what spawns (an empty list: none, not the server's heliport fallback);
+            # a game map left with its own spawns keeps following them
+            if not original or spawns != _default_spawns(mid):
+                rules["spawns"] = spawns
+            reward = _reward_rule(d.get("clear_reward"))
+            if reward and not original:
+                rules["clear_reward"] = reward      # gfserver/mods.clear_prizes gives it a prize row
             if d.get("icon"):
                 rules["icon"] = str(d["icon"])      # tools/build_mods.py gives the boss's icon path this image
             if str(d.get("base_ai")) in models.MAP_AI_WORDS:
@@ -563,6 +739,12 @@ def _save(mod_name, kind, d):
             sc = d.get("score")
             if sc and int(sc.get("defeat", sc.get("echelon_out")) or 0) != int(sc.get("echelon_out") or 0):
                 rules["defeat_points"] = abs(int(sc["defeat"]))     # a lost echelon, apart from one withdrawn
+            if sc:
+                line = [abs(int(x)) for x in sc.get("line") or [] if str(x).strip().lstrip("-").isdigit()]
+                if line:
+                    rules["supply_line"] = line     # gfserver/missions._supply_line_score: points by turns held
+                if sc.get("line_each"):
+                    rules["supply_line_each"] = True    # each supply line scores on its own
             sides = {str(s["id"]): int(src["ally_side"]) for s, src in zip(spots, d.get("spots") or [])
                      if int(s.get("ally_team_id") or 0) and src.get("ally_side") not in (None, "")}
             if sides:
@@ -570,6 +752,17 @@ def _save(mod_name, kind, d):
             order = w.clean_move_order(d.get("move_order"), mid)
             if order:
                 rules["move_order"] = order
+            nodes = {int(sp["id"]) for sp in spots}
+            reveal = w.clean_reveal(d.get("reveal"), nodes)
+            if reveal:
+                rules["reveal"] = reveal        # gfserver/missions._own_reveal
+            events = w.clean_events(d.get("events"), nodes, len(w.clean_supply_flags(d.get("supply_flags"), nodes)))
+            if events:
+                rules["events"] = events        # gfserver/missions._own_events
+            flags = w.clean_supply_flags(d.get("supply_flags"), nodes)
+            if flags and flags != _default_flags(mid):
+                # gfserver/missions._rally_plans: one batch as itself (as before batches), several as a list
+                rules["supply_flags"] = flags[0] if len(flags) == 1 else flags
             if rules:
                 mod["meta"].setdefault("map_rules", {})[str(mid)] = rules
             else:

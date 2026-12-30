@@ -743,7 +743,7 @@ function lineCard(e, i, cat, rerender) {
   const l = e.lines[i];
   const move = (d) => { const j = i + d; if (j < 0 || j >= e.lines.length) return; [e.lines[i], e.lines[j]] = [e.lines[j], e.lines[i]]; dirty(); rerender(); };
   const head = h("div", { class: "sc-line-head" }, h("b", {}, `Line ${i + 1}`),
-    l.fixed_chars !== undefined ? h("span", { class: "pill warn", title: "The game wrote who is on this line with a typo. It's kept as the game has it unless you change who is on stage or speaking." }, "kept as the game wrote it") : null,
+    l.fixed_chars !== undefined ? h("span", { class: "pill warn", title: "Who is on this line is written in a way the editor doesn't show (a name with no picture, or a typo). It's kept as written unless you change who is on stage or speaking." }, "kept as the game wrote it") : null,
     h("div", { class: "row" },
       h("button", { class: "small", title: "Move up", onclick: () => move(-1) }, "↑"),
       h("button", { class: "small", title: "Move down", onclick: () => move(1) }, "↓"),
